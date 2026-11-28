@@ -1187,3 +1187,38 @@ async def test_recent_rest_budget_and_on_demand_full_message(monkeypatch):
     invalid = client.get(path, params={"after": 1, "after_id": "stale", "max_bytes": 4096}).json()
     assert invalid["window_offset"] == -1
     assert invalid["turns"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [{}, {"history_protocol": "2", "limit": "15"}])
+async def test_a_broker_without_its_full_history_is_answered_from_the_durable_log(
+    monkeypatch: pytest.MonkeyPatch, params: dict
+) -> None:
+    """A broker that restarted without rebuilding its conversation says so.
+
+    Its turns are only what it saw since, and it was served because it answered: the
+    design session of 2026-11-28 showed two human turns in one app and the whole run in
+    another. Every reader now gets the durable log, even while the broker streams.
+    """
+    event_log = InMemorySessionEventLog()
+    client, repository = _build_client(
+        Session(name="x", model="m", status=SessionStatus.STOPPED), event_log
+    )
+    session = await _running_session(repository)
+    await event_log.append(_longer_crash_frames(session.id))
+    expected = rebuild_turns(await event_log.read_after(session.id, after_seq=0)).turns
+
+    partial = {**_renderable_streaming_live_body(), "history_incomplete": True}
+    live_response, mock_client = _patch_live_pod(partial)
+    live_response.status_code = 200
+    with monkeypatch.context() as m:
+        client_cls = MagicMock()
+        client_cls.return_value.__aenter__.return_value = mock_client
+        m.setattr("volundr.adapters.inbound.rest.httpx.AsyncClient", client_cls)
+        resp = client.get(_CONV_PATH.format(sid=session.id), params=params)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    mock_client.get.assert_awaited_once()
+    assert [turn["id"] for turn in body["turns"]] == [turn["id"] for turn in expected]
+    assert body["turns"] != partial["turns"]

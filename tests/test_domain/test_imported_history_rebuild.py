@@ -7,9 +7,8 @@ from uuid import UUID
 import httpx
 import pytest
 
-from niuu.domain.transcript_rebuild import rebuild_turns
+from niuu.domain.transcript_rebuild import collapse_terminal_runs, rebuild_turns
 from niuu.domain.transcript_reducer import (
-    is_per_connect_ephemeral,
     is_read_path_excluded,
     reduce_frames,
 )
@@ -181,9 +180,13 @@ async def test_stopped_database_rebuild_equals_broker_hydration_after_new_live_t
             return httpx.Response(200, json={"latest_seq": rows[-1].seq})
         after = int(request.url.params["after"])
         limit = int(request.url.params["limit"])
-        raw_page = [row for row in rows if row.seq > after][:limit]
-        seeds = request.url.params.get("include_seeds") == "true"
-        excluded = is_per_connect_ephemeral if seeds else is_read_path_excluded
+        # Forge's kind-filtered read: the stored rows of those kinds, each page's terminal
+        # runs collapsed when asked (rest_session_log.replay_log).
+        kinds = set(request.url.params.get_list("kind"))
+        assert kinds, "the broker's restart read names the kinds it folds"
+        stored = [row for row in rows if row.seq > after and row.kind in kinds][:limit]
+        if request.url.params.get("collapse_terminal_runs") == "true":
+            stored = collapse_terminal_runs(stored)
         page = [
             {
                 "session_id": str(row.session_id),
@@ -192,8 +195,7 @@ async def test_stopped_database_rebuild_equals_broker_hydration_after_new_live_t
                 "payload": row.payload,
                 "ts": row.ts.isoformat(),
             }
-            for row in raw_page
-            if not excluded(row.kind, row.payload)
+            for row in stored
         ]
         return httpx.Response(200, json=page)
 

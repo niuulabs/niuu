@@ -7,6 +7,7 @@ to the broker the way Forge's WebSocket frame, the mesh and a room relay hand it
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -545,14 +546,14 @@ class TestRestart:
 
         assert after._peer_messages_waiting() is True
 
-    async def test_terminal_frames_past_the_budget_do_not_cost_the_restarted_inbox(
+    async def test_terminal_frames_past_the_budget_cost_neither_inbox_nor_conversation(
         self, tmp_path
     ) -> None:
         """An interactive coordinator restarts over Forge's real log route.
 
-        Its log is mostly terminal frames (sneid-coordinator's was ~1 GB of them). They
-        overflow the conversation budget, but the inbox is read with Forge's kind filter,
-        so the restarted coordinator still holds its waiting message and takes new ones.
+        Its log is mostly terminal frames (sneid-coordinator's was ~1 GB of them). The inbox
+        is read with Forge's kind filter, and the conversation with it too, its pane repaints
+        collapsed, so neither read reaches a budget far below the log's size.
         """
         cap_telemetry.reset_cap_hits()
         before = _inbox_broker(tmp_path, activity="active")
@@ -580,10 +581,12 @@ class TestRestart:
 
             await after._hydrate_conversation_history()
 
+        assert sum(len(json.dumps(frame)) for frame in terminal) > 64 * 1024
         assert after._peer_inbox_restore_failure is None
         assert after._peer_messages_waiting() is True
-        assert cap_telemetry.cap_hit_counts() == {"history_hydration_max_bytes": 1}
-        assert cap_telemetry.degraded_counts() == {"skuld.history.conversation": 1}
+        assert cap_telemetry.cap_hit_counts() == {}
+        assert cap_telemetry.degraded_counts() == {}
+        assert after._history_incomplete is False
         acceptance = await _accept(after, _message("msg-2"))
         assert acceptance.duplicate is False
 

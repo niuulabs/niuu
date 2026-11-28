@@ -42,6 +42,22 @@ def _sanitize_log(value: object) -> str:
     return str(value).replace("\n", "\\n").replace("\r", "\\r")
 
 
+def _history_rest_repair(protocol2: bool, reason: str, *, head_seq: int, content: str) -> dict:
+    """The control that sends a client to the REST history instead of a WebSocket replay.
+
+    A protocol-2 client takes ``history_gap``; an older one the ``error`` coded
+    ``conversation_history_too_large``, which every client already repairs through REST.
+    """
+    if protocol2:
+        return history_gap(reason, head_seq=head_seq)
+    return {
+        "type": "error",
+        "code": "conversation_history_too_large",
+        "content": content,
+        PER_CONNECT_MARKER: True,
+    }
+
+
 class WebSocketLifecycleMixin:
     """Own browser and CLI WebSocket connection handling."""
 
@@ -426,7 +442,19 @@ class WebSocketLifecycleMixin:
             # included in history cannot also be buffered as post-snapshot deltas.
             snapshot = None
             gap = None
-            if not no_history:
+            if not no_history and self._history_incomplete:
+                # This process could not rebuild the conversation from the durable log, so
+                # its turns are partial. Replaying them would replace a client's full history;
+                # the gap sends it to the durable history through Forge's REST read instead.
+                logger.info("WebSocket conversation replay requires REST: history incomplete")
+                gap = _history_rest_repair(
+                    protocol2,
+                    "history_incomplete",
+                    head_seq=self._event_log_seq,
+                    content="This session's gateway restarted without its full history. "
+                    "Reload history through REST.",
+                )
+            elif not no_history:
                 try:
                     if protocol2:
                         await wait_history_quiet(self)
@@ -470,23 +498,13 @@ class WebSocketLifecycleMixin:
                         )
                 except (ConversationSnapshotTooLargeError, TimeoutError) as exc:
                     logger.warning("WebSocket conversation replay requires REST: %s", exc)
-                    if protocol2:
-                        gap = history_gap(
-                            "snapshot_race"
-                            if isinstance(exc, TimeoutError)
-                            else "snapshot_too_large",
-                            head_seq=self._event_log_seq,
-                        )
-                    else:
-                        gap = {
-                            "type": "error",
-                            "code": "conversation_history_too_large",
-                            "content": (
-                                "Conversation history is too large for WebSocket replay. "
-                                "Reload history through REST."
-                            ),
-                            PER_CONNECT_MARKER: True,
-                        }
+                    gap = _history_rest_repair(
+                        protocol2,
+                        "snapshot_race" if isinstance(exc, TimeoutError) else "snapshot_too_large",
+                        head_seq=self._event_log_seq,
+                        content="Conversation history is too large for WebSocket replay. "
+                        "Reload history through REST.",
+                    )
             if protocol2:
                 self._channels.add(channel)
             if snapshot is not None:

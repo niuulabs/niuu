@@ -499,6 +499,14 @@ async def _warm_durable_count(
         _DURABLE_WARMING.discard(sid_str)
 
 
+class BrokerHistoryIncompleteError(ValueError):
+    """A live broker answered that its conversation lacks the durable history.
+
+    Its conversation read carries ``history_incomplete`` after a restart that could not
+    rebuild the conversation from the event log; the route then serves the durable log.
+    """
+
+
 def _live_transcript_is_renderable(payload: object) -> bool:
     """True if a live-pod conversation result is worth returning verbatim.
 
@@ -5594,6 +5602,13 @@ def create_router(
                     # Broker round-trip: build + (source) elide + serialize + localhost transfer +
                     # JSON parse. For an old broker that ignores `detail` this is the FULL payload.
                     fetch_ms = (time.perf_counter() - t_fetch) * 1000.0
+                    if isinstance(live, dict) and live.get("history_incomplete"):
+                        # The broker restarted without rebuilding its conversation from the
+                        # durable log, so its turns are only what it saw since. The durable
+                        # log is the whole history: every client is served that one.
+                        raise BrokerHistoryIncompleteError(
+                            "the session's broker restarted without its full history"
+                        )
                     if isinstance(live, dict) and (
                         _live_transcript_is_renderable(live)
                         or live.get("history_protocol") == 2

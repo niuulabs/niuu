@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from niuu.cap_telemetry import record_cap_hit
 from niuu.domain.text_projection import projection_revision
-from niuu.domain.transcript_rebuild import rebuild_turns
+from niuu.domain.transcript_rebuild import REBUILD_KINDS, collapse_terminal_runs, rebuild_turns
 from volundr.domain.models import LocalMountSource
 from volundr.domain.services.attachments_index import (
     FOLD_EXCLUDED_KINDS,
@@ -23,7 +23,6 @@ from volundr.domain.services.attachments_index import (
 )
 from volundr.domain.services.durable_turn_tail import DurableTurnTail, TurnTailFold
 from volundr.domain.services.shallow_transcript import (
-    REBUILD_KINDS,
     SETTLED_KINDS,
     ElideTurn,
     ShallowTranscriptFold,
@@ -785,7 +784,12 @@ class SessionArchiveService:
     async def _read_kinds_range(
         self, session_id: UUID, after_seq: int, upto_seq: int, kinds: frozenset[str]
     ) -> list:
-        """Durable frames of ``kinds`` with ``after_seq < seq <= upto_seq``, ordered by seq."""
+        """Durable frames of ``kinds`` with ``after_seq < seq <= upto_seq``, ordered by seq.
+
+        Every caller folds the rows with the rebuild, so each page drops the terminal
+        frames the next row repaints over (``collapse_terminal_runs``): the same turns,
+        without holding an interactive session's whole pane history.
+        """
         assert self._event_log_repository is not None
         out: list = []
         while after_seq < upto_seq:
@@ -797,7 +801,7 @@ class SessionArchiveService:
             )
             if not page:
                 return out
-            out.extend(row for row in page if row.seq <= upto_seq)
+            out.extend(collapse_terminal_runs([row for row in page if row.seq <= upto_seq]))
             after_seq = page[-1].seq
         return out
 

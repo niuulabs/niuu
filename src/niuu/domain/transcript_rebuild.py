@@ -35,12 +35,71 @@ Data-safety contract (see the Bug-2 spec §8):
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from niuu.domain.conversation_timeline import project_timeline, timeline
-from niuu.domain.text_projection import apply_repair_markers, repair_legacy_turns
-from niuu.domain.transcript_reducer import Frame, apply_steering_frames, reduce_frames
+from niuu.domain.text_projection import REPAIR_KIND, apply_repair_markers, repair_legacy_turns
+from niuu.domain.transcript_reducer import (
+    CONVERSATIONAL_KINDS,
+    GAP_KINDS,
+    STEERING_FRAME_KINDS,
+    Frame,
+    apply_steering_frames,
+    is_per_connect_ephemeral,
+    reduce_frames,
+)
+
+TURN_ROW_KIND = "conversation.turn"
+"""A settled turn the broker saved; authoritative over the raw frames it covers."""
+
+HISTORY_IMPORT_KIND = "history_import"
+"""The boundary after an imported native history."""
+
+TERMINAL_FRAME_KINDS = frozenset({"terminal_frame", "terminal_snapshot"})
+"""Pane repaints of an interactive session: the last-resort source of a reply."""
+
+REBUILD_KINDS = (
+    CONVERSATIONAL_KINDS
+    | STEERING_FRAME_KINDS
+    | GAP_KINDS
+    | {TURN_ROW_KIND, HISTORY_IMPORT_KIND, REPAIR_KIND}
+)
+"""Every kind :func:`rebuild_turns` reads. All others (hooks, session chrome, telemetry)
+leave its output unchanged, so a reader may ask the log for only these."""
+
+
+def collapse_terminal_runs[RowT: Frame](rows: Sequence[RowT]) -> list[RowT]:
+    """``rows`` without the terminal frames the next row repaints over.
+
+    The reducer keeps only the newest pane of an open turn (``apply_tmux_rows`` overwrites
+    it and ``touch`` keeps the latest ts and seq), so of two plain terminal frames in a row
+    the first never reaches a rebuilt turn: ``rebuild_turns`` gives the same turns either
+    way. An interactive session's log is mostly such frames (5,613 of 7,489 rows and 52 of
+    56 MiB on one design session, 2026-11-28), and reading them all overran a restarting
+    broker's history budget.
+
+    A frame is plain only when the reducer treats it as one more repaint: no request id (a
+    folded one is skipped), no native import (an import boundary flushes on it), and not a
+    per-connect handshake (skipped). Any other row ends the run. The last row is always
+    kept, so a page that ends mid-run keeps one frame more, never one fewer.
+    """
+    return [
+        row
+        for row, following in zip(rows, rows[1:], strict=False)
+        if not (_plain_repaint(row) and _plain_repaint(following))
+    ] + list(rows[-1:])
+
+
+def _plain_repaint(row: Frame) -> bool:
+    if row.kind not in TERMINAL_FRAME_KINDS or row.request_id:
+        return False
+    payload = row.payload if isinstance(row.payload, dict) else {}
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict) and "native_import" in metadata:
+        return False
+    return not is_per_connect_ephemeral(row.kind, payload)
 
 
 @dataclass
@@ -61,7 +120,7 @@ def rebuild_turns(entries: list[Frame]) -> RebuildResult:
     # marker. Later live conversation.turn rows cover only the post-import tail;
     # treating those seeds as authoritative for ALL earlier rows would erase
     # the recovered conversation as soon as the resumed agent completes a turn.
-    import_marker = next((row for row in rows if row.kind == "history_import"), None)
+    import_marker = next((row for row in rows if row.kind == HISTORY_IMPORT_KIND), None)
     if import_marker is not None:
         imported = reduce_frames([row for row in rows if row.seq < import_marker.seq])
         live = rebuild_turns([row for row in rows if row.seq > import_marker.seq])
@@ -71,7 +130,7 @@ def rebuild_turns(entries: list[Frame]) -> RebuildResult:
             partial=imported.partial or live.partial or bool(metadata.get("partial")),
         )
 
-    sdk_turn_rows = [r for r in rows if r.kind == "conversation.turn"]
+    sdk_turn_rows = [r for r in rows if r.kind == TURN_ROW_KIND]
     folded_request_ids = {r.request_id for r in sdk_turn_rows if r.request_id}
 
     # ---- PASS 1: conversation.turn rows are AUTHORITATIVE (SDK happy path + seed user) ----

@@ -636,6 +636,10 @@ async def get_conversation_history(
             else None
         ),
     }
+    if broker._history_incomplete:
+        # A restart could not rebuild the conversation from the durable log; these turns
+        # are only what this process saw. Forge serves the durable history instead.
+        result["history_incomplete"] = True
     if history_protocol != 2:
         if cursor:
             raise HTTPException(400, "cursor requires history_protocol=2")

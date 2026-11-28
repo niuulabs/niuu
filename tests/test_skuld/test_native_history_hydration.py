@@ -8,9 +8,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from fastapi import WebSocketDisconnect
+from fastapi import FastAPI, WebSocketDisconnect
 
 from niuu import cap_telemetry
+from niuu.domain.transcript_rebuild import REBUILD_KINDS
 from niuu.ports.cli.transport import TransportCapabilities
 from skuld.broker import Broker, ConversationTurn
 from skuld.config import SkuldSettings
@@ -20,9 +21,12 @@ from skuld.history_hydration import (
     merge_history_turns,
     read_durable_head,
 )
+from tests.test_adapters.test_rest_session_log import InMemoryLog, allow_log_access
 from tests.test_skuld.workflow_support import MEMBER_MESH, MEMBER_STEPS, PERSONA
+from volundr.adapters.inbound.rest_session_log import create_session_log_router
 
 _SID = "native-recovered-session"
+_FORGE_SID = "5f0c8a52-9d1e-4b7a-8c3f-2a6e1d4b9c70"  # Forge's routes take a UUID
 _TS = "2026-09-08T07:43:04+00:00"
 
 
@@ -42,11 +46,11 @@ def _history():
     ]
 
 
-def _broker(tmp_path, persona=None, **settings):
+def _broker(tmp_path, persona=None, session_id=_SID, **settings):
     broker = Broker(
         SkuldSettings(
             session={
-                "id": _SID,
+                "id": session_id,
                 "workspace_dir": str(tmp_path),
                 "resume_session_id": "native-thread",
                 "persona": persona,
@@ -81,18 +85,17 @@ def _client(rows=None, *, head=10, pages=None, fail_after=None, delay=0):
         assert request.url.params["show_internal"] == "true"
         if fail_after is not None and after >= fail_after:
             return httpx.Response(503)
+        # Both restart reads use Forge's kind filter; an empty page is the end.
         kinds = request.url.params.get_list("kind")
-        if kinds:
-            # The broker's state read: Forge's kind filter, an empty page is the end.
-            limit = int(request.url.params["limit"])
-            kept = [row for row in rows if row["seq"] > after and row["kind"] in kinds]
-            return httpx.Response(200, json=kept[:limit])
+        assert kinds, "a restart read must name the kinds it folds"
+        limit = int(request.url.params["limit"])
+        kept = [row for row in rows if row["seq"] > after and row["kind"] in kinds]
+        if request.url.params.get("collapse_terminal_runs") != "true":
+            return httpx.Response(200, json=kept[:limit])  # the state read
+        # The conversation read: only the kinds the rebuild folds, terminal runs collapsed.
+        assert set(kinds) >= REBUILD_KINDS
         seen.append(after)
-        page = (
-            pages.get(after, [])
-            if pages is not None
-            else [row for row in rows if row["seq"] > after]
-        )
+        page = pages.get(after, []) if pages is not None else kept[:limit]
         return httpx.Response(200, json=page)
 
     return httpx.AsyncClient(
@@ -118,19 +121,61 @@ async def test_empty_cache_hydrates_native_prefix_without_reemitting_events(tmp_
     cached = json.loads(broker._conversation_history_path().read_text())
     assert cached["turns"] == [asdict(turn) for turn in broker._conversation_turns]
     assert seen == [0, 9]  # the filtered import marker at head is not visible
+    assert broker._history_incomplete is False
 
 
-async def test_filtered_empty_and_short_pages_do_not_end_hydration(tmp_path):
+async def test_the_conversation_is_read_in_kind_filtered_pages_up_to_an_empty_one(tmp_path):
     broker = _broker(tmp_path, history_hydration_page_size=2)
-    rows = _history()
-    pages = {0: [], 2: [], 4: [], 6: [rows[0]], 7: [rows[1]], 8: [rows[2]], 9: []}
-    client, seen = _client(pages=pages)
+    client, seen = _client()
     async with client:
         broker._http_client = client
         await broker._hydrate_conversation_history()
 
-    assert seen == [0, 2, 4, 6, 7, 8, 9]
+    assert seen == [0, 8, 9]
     assert len(broker._conversation_turns) == 2
+    assert broker._history_incomplete is False
+
+
+async def test_a_restart_reads_a_long_interactive_log_within_its_byte_budget(tmp_path):
+    """Pane repaints are most of an interactive log; Forge sends only the ones that count.
+
+    A design session's restart read 52 MiB of terminal frames against a 64 MiB budget and
+    came back with only the human turns (2026-11-28). Over Forge's real log route the
+    same restart reads the conversation inside a budget far below the log's size.
+    """
+    screen = {"type": "terminal_frame", "rows": ["x" * 400] * 20}
+    user, assistant, result = _history()
+    repaints = [{"seq": seq, "kind": "terminal_frame", "payload": screen} for seq in range(9, 49)]
+    app = FastAPI()
+    repo = InMemoryLog()
+    app.include_router(create_session_log_router(repo, session_service=allow_log_access(app)))
+    async with httpx.AsyncClient(
+        base_url="http://forge.test", transport=httpx.ASGITransport(app=app)
+    ) as client:
+        stored = await client.post(
+            f"/api/v1/forge/sessions/{_FORGE_SID}/log",
+            json={
+                "entries": [
+                    *(
+                        {"seq": row["seq"], "kind": row["kind"], "payload": row["payload"]}
+                        for row in (user, assistant)
+                    ),
+                    *repaints,
+                    {"seq": 49, "kind": result["kind"], "payload": result["payload"]},
+                ]
+            },
+        )
+        assert stored.status_code == 201
+        broker = _broker(tmp_path, session_id=_FORGE_SID, history_hydration_max_bytes=64 * 1024)
+        broker._http_client = client
+        await broker._hydrate_conversation_history()
+
+    assert len(json.dumps(repaints)) > 64 * 1024
+    assert [turn.content for turn in broker._conversation_turns] == [
+        "Review Forge",
+        "Original work",
+    ]
+    assert broker._history_incomplete is False
 
 
 async def test_frozen_head_excludes_new_frames_after_read_started(tmp_path):
@@ -208,6 +253,8 @@ async def test_incomplete_hydration_preserves_existing_cache(tmp_path, failure, 
     assert broker._conversation_history_path().read_bytes() == saved_bytes
     assert broker._event_log_buffer == []
     assert "degraded [skuld.history." in caplog.text
+    # Its reads now say the history is partial, so clients take Forge's durable one.
+    assert broker._history_incomplete is True
 
 
 async def test_unconfigured_resume_does_not_fetch_history(tmp_path):

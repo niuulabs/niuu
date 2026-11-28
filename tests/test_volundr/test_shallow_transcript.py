@@ -19,7 +19,7 @@ import pytest
 from niuu.cap_telemetry import cap_hit_counts, reset_cap_hits
 from niuu.domain.conversation_timeline import TIMELINE_KEY, observation
 from niuu.domain.text_projection import REPAIR_KIND, repair_legacy_turn, repair_marker
-from niuu.domain.transcript_rebuild import rebuild_turns
+from niuu.domain.transcript_rebuild import REBUILD_KINDS, rebuild_turns
 from niuu.domain.transcript_reducer import assistant_turn_id, reduce_frames
 from skuld.conversation_shallow import elide_turn, elide_turns
 from tests.test_domain.test_session_archive_service import InMemorySessionEventLog
@@ -31,7 +31,6 @@ from tests.test_volundr.test_conversation_db_fallback import (
 from volundr.domain.models import Session, SessionLogEntry, SessionStatus
 from volundr.domain.services import SessionArchiveService
 from volundr.domain.services import session_archive as archive_mod
-from volundr.domain.services.shallow_transcript import REBUILD_KINDS
 
 _NOW = datetime(2026, 11, 22, 18, 22, tzinfo=UTC)
 _KNOB = "conversation_durable_fold_max_pending"

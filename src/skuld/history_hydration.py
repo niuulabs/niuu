@@ -9,7 +9,7 @@ import httpx
 
 from niuu.cap_telemetry import record_cap_hit
 from niuu.domain.text_projection import REPAIR_KEY, projection_digest, repair_legacy_turn
-from niuu.domain.transcript_rebuild import rebuild_turns
+from niuu.domain.transcript_rebuild import REBUILD_KINDS, rebuild_turns
 
 
 @dataclass(frozen=True)
@@ -104,6 +104,8 @@ async def fetch_durable_state_frames(
     page_size: int,
     max_frames: int,
     max_bytes: int,
+    collapse_terminal_runs: bool = False,
+    what: str = "Durable session state",
 ) -> list[_HistoryFrame]:
     """Every frame of *kinds* up to *head*, read with Forge's kind filter.
 
@@ -115,6 +117,9 @@ async def fetch_durable_state_frames(
     """
     wanted = kinds | _GAP_KINDS
     params = [("show_internal", "true"), *(("kind", k) for k in sorted(wanted))]
+    if collapse_terminal_runs:
+        # A Forge without the option returns every terminal frame: the same turns, larger.
+        params.append(("collapse_terminal_runs", "true"))
     async with asyncio.timeout(timeout_seconds):
         frames: list[_HistoryFrame] = []
         consumed = 0
@@ -125,7 +130,7 @@ async def fetch_durable_state_frames(
                 path,
                 remaining=max_bytes - consumed,
                 params=[*params, ("after", cursor), ("limit", page_size)],
-                what="Durable session state",
+                what=what,
             )
             consumed += size
             if not isinstance(page, list):
@@ -144,7 +149,7 @@ async def fetch_durable_state_frames(
                     )
                 frames.append(_history_frame(row, session_id=session_id))
                 if len(frames) > max_frames:
-                    raise HistoryBudgetExceededError(MAX_FRAMES_KNOB, "Durable session state")
+                    raise HistoryBudgetExceededError(MAX_FRAMES_KNOB, what)
         return frames
 
 
@@ -159,52 +164,30 @@ async def fetch_durable_history(
     max_frames: int,
     max_bytes: int,
 ) -> list[dict]:
-    """Fold a frozen log horizon; filtered pages never imply end-of-log.
+    """The conversation of the log up to a frozen *head*, folded with Forge's rebuild.
 
-    Reads the reducer seeds too and folds with Forge's own ``rebuild_turns``:
-    a room participant's reply is stored only as a ``conversation.turn`` seed,
-    so the public wire view alone loses every Ravn answer a session gave.
-
-    Raw rows are paged before the server removes per-connect frames.
-    An empty page can safely advance by the requested raw page size: its rows
-    were all excluded and strictly increasing integer seqs bound their end.
-    A short visible page must likewise be followed until the frozen head.
+    Reads only the kinds ``rebuild_turns`` folds (``REBUILD_KINDS``, the reducer seeds
+    included: a room participant's reply is stored only as a ``conversation.turn`` seed)
+    and asks Forge to drop the terminal frames the next row repaints over, which fold to
+    the same turns. An interactive session's log is mostly pane repaints, and reading
+    them all is what overran ``history_hydration_max_bytes`` on a restart. These are the
+    rows Forge folds for its own conversation reads, so a restarted broker and Forge
+    hold one history.
     """
-    async with asyncio.timeout(timeout_seconds):
-        frames = []
-        consumed = 0
-        cursor = 0
-        while cursor < head:
-            page, size = await _read_json(
-                client,
-                path,
-                remaining=max_bytes - consumed,
-                params={
-                    "after": cursor,
-                    "limit": page_size,
-                    "show_internal": "true",
-                    "include_seeds": "true",
-                },
-                what="Durable conversation history",
-            )
-            consumed += size
-            if not isinstance(page, list):
-                raise ValueError("Durable history page must be an array")
-            if not page:
-                cursor += page_size
-                continue
-            previous = cursor
-            for row in page:
-                previous = _row_seq(row, session_id=session_id, previous=previous)
-                if previous > head:
-                    continue
-                frames.append(_history_frame(row, session_id=session_id))
-                if len(frames) > max_frames:
-                    raise HistoryBudgetExceededError(
-                        MAX_FRAMES_KNOB, "Durable conversation history"
-                    )
-            cursor = previous
-        return rebuild_turns(frames).turns
+    frames = await fetch_durable_state_frames(
+        client,
+        session_id=session_id,
+        path=path,
+        kinds=REBUILD_KINDS,
+        head=head,
+        timeout_seconds=timeout_seconds,
+        page_size=page_size,
+        max_frames=max_frames,
+        max_bytes=max_bytes,
+        collapse_terminal_runs=True,
+        what="Durable conversation history",
+    )
+    return rebuild_turns(frames).turns
 
 
 def merge_history_turns(durable: list[dict], local: list[dict]) -> list[dict]:

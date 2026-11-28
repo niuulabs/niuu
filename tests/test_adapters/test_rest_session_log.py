@@ -741,6 +741,38 @@ class TestKindFilter:
         assert resp.status_code == 422
         assert "show_internal" in resp.json()["detail"]
 
+    def test_collapsed_pages_keep_the_last_repaint_of_each_run_and_the_page_end(self):
+        """The broker's conversation read: the repaints a rebuild overwrites stay home."""
+        client, _ = _client()
+        sid = self._logged(client)
+        params = [
+            ("show_internal", "true"),
+            ("kind", "peer_message"),
+            ("kind", "terminal_frame"),
+            ("collapse_terminal_runs", "true"),
+        ]
+
+        rows = client.get(f"/api/v1/forge/sessions/{sid}/log", params=params).json()
+        page = client.get(
+            f"/api/v1/forge/sessions/{sid}/log", params=[*params, ("limit", "3")]
+        ).json()
+
+        assert [row["seq"] for row in rows] == [1, 5, 7]
+        # A page cut mid-run keeps its last row, so the reader's cursor still advances.
+        assert [row["seq"] for row in page] == [1, 3]
+
+    def test_collapsing_requires_a_kind_read(self):
+        client, _ = _client()
+        sid = self._logged(client)
+
+        resp = client.get(
+            f"/api/v1/forge/sessions/{sid}/log",
+            params={"show_internal": "true", "collapse_terminal_runs": "true"},
+        )
+
+        assert resp.status_code == 422
+        assert "collapse_terminal_runs requires kind" in resp.json()["detail"]
+
     def test_cannot_be_combined_with_seeds(self):
         client, _ = _client()
         sid = self._logged(client)

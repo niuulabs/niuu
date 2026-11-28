@@ -35,15 +35,17 @@ from typing import TYPE_CHECKING, Any
 
 from niuu.domain.conversation_timeline import TIMELINE_KEY
 from niuu.domain.text_projection import REPAIR_KIND, is_legacy_text_turn
-from niuu.domain.transcript_rebuild import rebuild_turns
+from niuu.domain.transcript_rebuild import (
+    HISTORY_IMPORT_KIND,
+    TURN_ROW_KIND,
+    rebuild_turns,
+)
 from niuu.domain.transcript_reducer import (
-    CONVERSATIONAL_KINDS,
     GAP_KINDS,
     STEERING_FRAME_KINDS,
     assistant_turn_id,
     reduce_frames,
 )
-from volundr.domain.services.attachments_index import HISTORY_IMPORT_KIND, TURN_ROW_KIND
 
 if TYPE_CHECKING:
     from volundr.domain.models import SessionLogEntry
@@ -56,10 +58,6 @@ _MARKER_KINDS = STEERING_FRAME_KINDS | GAP_KINDS | {HISTORY_IMPORT_KIND, REPAIR_
 SETTLED_KINDS = _MARKER_KINDS | {TURN_ROW_KIND, _RESULT_KIND}
 """The rows before the last settled turn that can still change the transcript. ``result``
 rows are only looked at (see :meth:`ShallowTranscriptFold.needs_whole_log`), never kept."""
-
-REBUILD_KINDS = CONVERSATIONAL_KINDS | _MARKER_KINDS | {TURN_ROW_KIND}
-"""Every kind the rebuild reads. All others (hooks, session chrome, telemetry) leave its
-output unchanged, so the live tail is read without them."""
 
 _STEERING_KEYS = ("id", "uuid", "steering_state", "accepted_at")
 

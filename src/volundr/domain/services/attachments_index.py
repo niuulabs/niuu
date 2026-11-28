@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from niuu.domain.conversation_timeline import timeline
-from niuu.domain.transcript_rebuild import rebuild_turns
+from niuu.domain.transcript_rebuild import HISTORY_IMPORT_KIND, TURN_ROW_KIND, rebuild_turns
 
 if TYPE_CHECKING:
     from volundr.domain.models import SessionLogEntry
@@ -74,8 +74,6 @@ _DATA_URL_RE = re.compile(r"^data:(image/[A-Za-z0-9.+-]+);base64,")
 _IMAGE_BLOCK_TYPES = frozenset({"image", "input_image", "output_image", "image_url", "Image"})
 
 
-TURN_ROW_KIND = "conversation.turn"
-HISTORY_IMPORT_KIND = "history_import"
 FOLD_EXCLUDED_KINDS = frozenset({"terminal_frame", "terminal_snapshot", "claude_hook"})
 """Frames that never carry a tool block: tmux pane paints and hook notifications.
 

@@ -666,6 +666,10 @@ class Broker(
         self._pending_attention: dict[str, str] = {}
         self._activity_heartbeat_task: asyncio.Task[None] | None = None
         self._conversation_turns: list[ConversationTurn] = []
+        # Set when a restart could not rebuild the conversation from the durable log: the
+        # cache then holds only what this process saw, so reads say so and clients take the
+        # durable history through Forge instead of this partial one.
+        self._history_incomplete = False
         # User ids of every person who has spoken in this session, restored from the
         # local history and the durable log. More than one means the model is told who
         # said each message (see _author_prefix).
@@ -5046,6 +5050,7 @@ class Broker(
             if self._settings.peer_inbox.enabled:
                 self._refuse_peer_messages_after_failed_restore(exc)
             self._voice_history_unrestored(exc)
+            self._history_incomplete = True
             record_degraded(
                 "skuld.history.state",
                 f"session {self.session_id}: the broker's state (peer inbox, controls, "
@@ -5075,10 +5080,12 @@ class Broker(
                     "The durable history of this workflow step host could not be restored; "
                     "refusing to start without knowing which step is open"
                 ) from exc
+            self._history_incomplete = True
             record_degraded(
                 "skuld.history.conversation",
                 f"session {self.session_id}: the conversation could not be rebuilt from the "
-                f"durable event log ({type(exc).__name__}: {exc}); serving the local cache",
+                f"durable event log ({type(exc).__name__}: {exc}); conversation reads are "
+                "marked history_incomplete and clients load the durable history through Forge",
             )
             return
         # Direct cache replacement, never _append_turn: replayed frames are

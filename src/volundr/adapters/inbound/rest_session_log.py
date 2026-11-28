@@ -40,6 +40,7 @@ from niuu.domain.services.token_scope import (
     FORGE_SESSION_READ_SCOPE,
     require_scope,
 )
+from niuu.domain.transcript_rebuild import collapse_terminal_runs as collapse_terminal_runs_of
 from niuu.domain.transcript_reducer import is_per_connect_ephemeral, is_read_path_excluded
 from skuld.channels import filter_internal_blocks
 from volundr.adapters.inbound.forge_session_auth import require_bound_session
@@ -529,6 +530,15 @@ def create_session_log_router(
                 "cannot be combined with include_seeds."
             ),
         ),
+        collapse_terminal_runs: bool = Query(
+            default=False,
+            description=(
+                "Rebuild read, with `kind`: drop each terminal frame the next row of the page "
+                "repaints over. The conversation rebuild keeps only the newest pane, so it "
+                "folds the page to the same turns, and an interactive session's log is "
+                "mostly such frames. The last row of a page is always returned."
+            ),
+        ),
     ) -> list[SessionLogEntryResponse]:
         """Replay the session transcript from a cursor (full fidelity), gated by the
         same internal-visibility filter as the live and replay read paths."""
@@ -538,6 +548,11 @@ def create_session_log_router(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="include_seeds requires show_internal=true",
+            )
+        if collapse_terminal_runs and not kind:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="collapse_terminal_runs requires kind",
             )
         if kind:
             if not show_internal or include_seeds:
@@ -550,6 +565,9 @@ def create_session_log_router(
             rows = await log_repository.read_after_kinds(
                 session_id, after_seq=after, limit=limit, kinds=frozenset(kind)
             )
+            if collapse_terminal_runs:
+                # The page keeps its last row, so a reader's cursor still advances by it.
+                rows = collapse_terminal_runs_of(rows)
             return [SessionLogEntryResponse.from_entry(e) for e in rows]
         entries = await log_repository.read_after(session_id, after_seq=after, limit=limit)
         # Drop frames that were never on the canonical shared wire from the RAW
