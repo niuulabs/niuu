@@ -1540,6 +1540,13 @@ class SessionResponse(BaseModel):
     id: UUID = Field(description="Unique session identifier")
     name: str = Field(description="Human-readable session name")
     model: str = Field(description="LLM model identifier")
+    session_definition: str | None = Field(
+        default=None,
+        description=(
+            "Session definition the session was launched with (e.g. skuldClaudeInteractive): "
+            "which agent runtime it runs, also when it names no model"
+        ),
+    )
     persona_name: str = Field(default="", description="Persona attached at launch")
     workflow_run_id: str | None = Field(
         default=None,
@@ -1810,6 +1817,7 @@ class SessionResponse(BaseModel):
             coordination=session.coordination,
             name=session.name,
             model=session.effective_model,
+            session_definition=session.session_definition,
             persona_name=session_persona_name(session.workload_config),
             workflow_run_id=session.workload_config.get(WORKFLOW_RUN_ID_KEY),
             workflow_member=session.workload_config.get(WORKFLOW_MEMBER_KEY),

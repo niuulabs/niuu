@@ -217,6 +217,20 @@ class TestSessionResponse:
         assert response.tokens_used == 1000
         assert response.pod_name == "volundr-abc123"
         assert session.created_at.isoformat() in response.created_at
+        assert response.session_definition is None
+
+    def test_from_session_names_the_definition_without_a_model(self):
+        """A session launched without a model still says which runtime it runs."""
+        session = Session(
+            name="interactive",
+            model="",
+            source=GitSource(repo="", branch="main"),
+            session_definition="skuldClaudeInteractive",
+        )
+        response = SessionResponse.from_session(session, people_count=1)
+        assert response.model == ""
+        assert response.session_definition == "skuldClaudeInteractive"
+        assert response.model_dump()["session_definition"] == "skuldClaudeInteractive"
 
     def test_from_session_carries_the_launch_stages(self):
         """The stages of the latest launch ride on the session, as JSON."""

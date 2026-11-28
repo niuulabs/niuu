@@ -608,14 +608,16 @@ function PodEntry({
                     {!invited && ownerName ? ` · ${ownerName}` : ''}
                   </span>
                 )}
-                <span
-                  className="forge-session-harness"
-                  data-harness={harness}
-                  title={originBadge ? `Imported from ${originBadge}` : session.model}
-                  data-testid={originBadge ? `session-origin-badge-${session.id}` : undefined}
-                >
-                  {modelLabel}
-                </span>
+                {modelLabel && (
+                  <span
+                    className="forge-session-harness"
+                    data-harness={harness}
+                    title={originBadge ? `Imported from ${originBadge}` : session.model}
+                    data-testid={originBadge ? `session-origin-badge-${session.id}` : undefined}
+                  >
+                    {modelLabel}
+                  </span>
+                )}
                 {unit && (
                   <span
                     className="forge-session-row__unit"
