@@ -91,10 +91,13 @@ export const WORKFLOW_PANEL_HEIGHT = {
   keyboardStep: 20,
 } as const;
 
-/** The model a row names: its own, else the harness that runs it. */
+const HARNESS_NAMES = { claude: 'Claude', codex: 'Codex' } as const;
+
+/** The model a row names: its own, else the harness that runs it, else nothing. */
 export function sessionModelLabel(
   session: Pick<Session, 'model' | 'sessionDefinition' | 'origin'>,
-): string {
+): string | undefined {
   if (session.model) return readableModel(session.model);
-  return sessionHarness(session) === 'claude' ? 'Claude' : 'Codex';
+  const harness = sessionHarness(session);
+  return harness ? HARNESS_NAMES[harness] : undefined;
 }
