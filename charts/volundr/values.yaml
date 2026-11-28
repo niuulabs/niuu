@@ -1761,13 +1761,16 @@ sessionDefinitions:
         # -- Session image tag
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       # -- Image pull secrets for session pods
       imagePullSecrets:
@@ -1894,13 +1897,16 @@ sessionDefinitions:
         # -- Session image tag
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       # -- Image pull secrets for session pods
       imagePullSecrets:
@@ -2011,13 +2017,16 @@ sessionDefinitions:
         repository: ghcr.io/niuulabs/skuld
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       imagePullSecrets:
         - ghcr-pull-secret
@@ -2108,13 +2117,16 @@ sessionDefinitions:
         repository: ghcr.io/niuulabs/skuld
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       imagePullSecrets:
         - ghcr-pull-secret
@@ -2198,13 +2210,16 @@ sessionDefinitions:
         repository: ghcr.io/niuulabs/skuld
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       imagePullSecrets:
         - ghcr-pull-secret

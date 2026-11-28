@@ -1002,9 +1002,10 @@ git -C "$WORKSPACE" remote set-url origin "$REPO_URL"
             "requests": {"memory": "256Mi", "cpu": "100m"},
             "limits": {"memory": "2Gi", "cpu": "1000m"},
         }
+        # Devrunner only hosts the web terminal; the agent's work runs in Skuld.
         devrunner_res = {
-            "requests": {"memory": "512Mi", "cpu": "100m"},
-            "limits": {"memory": "4Gi", "cpu": "2000m"},
+            "requests": {"memory": "32Mi", "cpu": "10m"},
+            "limits": {"memory": "512Mi", "cpu": "500m"},
         }
 
         # Apply user-specified devrunner overrides (CPU, memory, GPU)
@@ -1760,7 +1761,8 @@ git -C "$WORKSPACE" remote set-url origin "$REPO_URL"
         """The Skuld container's requests and limits: the defaults, then the launch's."""
         resources = {
             "requests": {"memory": "256Mi", "cpu": "100m"},
-            "limits": {"memory": "1Gi", "cpu": "500m"},
+            # The agent CLI and everything it runs are processes of this container.
+            "limits": {"memory": "4Gi", "cpu": "2000m"},
         }
         configured = values.get("resources", {})
         for kind in ("requests", "limits"):

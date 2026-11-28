@@ -101,6 +101,25 @@ class TestValuesDefaults:
         skuld = values_yaml["sessionDefinitions"]["skuldClaude"]
         assert "session" in skuld["labels"]
 
+    def test_agent_session_definitions_give_skuld_the_memory(self, values_yaml):
+        """The agent CLI and everything it runs live in the Skuld container.
+
+        skuldClaudeInteractive became the default definition while still at 1Gi, and its
+        sessions were OOM-killed mid-turn (2026-11-28) with an idle 4Gi devrunner beside them.
+        """
+        skuld_chart = yaml.safe_load((CHART_DIR.parent / "skuld" / "values.yaml").read_text())
+        terminal = skuld_chart["localServices"]["devrunner"]["resources"]["limits"]
+        assert terminal == {"memory": "512Mi", "cpu": "500m"}
+        agents = {
+            name: definition
+            for name, definition in values_yaml["sessionDefinitions"].items()
+            if isinstance(definition, dict) and definition.get("helm", {}).get("chart") == "skuld"
+        }
+        assert {"skuldClaude", "skuldClaudeInteractive", "skuldCodex"} <= agents.keys()
+        for name, definition in agents.items():
+            limits = definition["defaults"]["resources"]["limits"]
+            assert limits == {"memory": "4Gi", "cpu": "2"}, name
+
     def test_skuld_claude_interactive_session_definition_enabled(self, values_yaml):
         """Test skuld-claude-interactive session definition is enabled."""
         skuld = values_yaml["sessionDefinitions"]["skuldClaudeInteractive"]

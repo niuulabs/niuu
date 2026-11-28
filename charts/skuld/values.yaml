@@ -63,18 +63,20 @@ image:
   # -- Image pull policy
   pullPolicy: Always
 
-# Resource limits for the Skuld broker container
+# Resources of the Skuld container. The agent CLI (Claude Code, Codex, ...), its MCP servers
+# and every command the agent runs are processes of this container, so it carries the
+# session's budget; devrunner only hosts the web terminal.
 resources:
   requests:
-    # -- Broker CPU request
+    # -- Skuld memory request
     memory: "256Mi"
-    # -- Broker memory request
+    # -- Skuld CPU request
     cpu: "100m"
   limits:
-    # -- Broker memory limit (includes Claude CLI child process)
+    # -- Skuld memory limit (the broker, the agent CLI and everything the agent runs)
     memory: "4Gi"
-    # -- Broker CPU limit
-    cpu: "1"
+    # -- Skuld CPU limit (the broker, the agent CLI and everything the agent runs)
+    cpu: "2"
 
 # Nginx entry point (routes all traffic internally)
 # All external traffic enters via nginx on port 8080 and is routed
@@ -122,17 +124,19 @@ localServices:
       tag: "latest"
       # -- Devrunner image pull policy
       pullPolicy: Always
+    # Devrunner only hosts the web terminal; the agent's work runs in the Skuld container.
+    # A definition whose work does run here (a GPU devrunner image) sets its own budget.
     resources:
       requests:
         # -- Devrunner memory request
-        memory: "512Mi"
+        memory: "32Mi"
         # -- Devrunner CPU request
-        cpu: "100m"
+        cpu: "10m"
       limits:
-        # -- Devrunner memory limit
-        memory: "4Gi"
-        # -- Devrunner CPU limit
-        cpu: "2000m"
+        # -- Devrunner memory limit (the web terminal's shell)
+        memory: "512Mi"
+        # -- Devrunner CPU limit (the web terminal's shell)
+        cpu: "500m"
 
 # Service configuration
 service:

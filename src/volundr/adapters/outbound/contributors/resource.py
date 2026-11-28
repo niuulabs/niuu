@@ -63,8 +63,8 @@ class ResourceContributor(SessionContributor):
         values: dict[str, Any] = {}
 
         # Build per-container resource overrides matching the Helm chart layout.
-        # CPU/memory requests+limits go to the workload containers (devrunner
-        # gets the full user budget, skuld keeps defaults).
+        # CPU/memory requests+limits go to both workload containers: Skuld, where
+        # the agent CLI and everything it runs live, and devrunner.
         # GPU limits always go to devrunner; when gpu_timeslice is enabled,
         # GPU limits are also set on skuld so both containers share the GPU
         # via NVIDIA time-slicing.

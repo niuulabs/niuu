@@ -136,10 +136,10 @@ These values are set by Volundr's Flux pod manager for a unit root, not by the u
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `resources.requests.memory` | string | `"256Mi"` | Broker memory request |
-| `resources.requests.cpu` | string | `"100m"` | Broker CPU request |
-| `resources.limits.memory` | string | `"1Gi"` | Broker memory limit |
-| `resources.limits.cpu` | string | `"500m"` | Broker CPU limit |
+| `resources.requests.memory` | string | `"256Mi"` | Skuld memory request |
+| `resources.requests.cpu` | string | `"100m"` | Skuld CPU request |
+| `resources.limits.memory` | string | `"4Gi"` | Skuld memory limit (the broker, the agent CLI and everything the agent runs) |
+| `resources.limits.cpu` | string | `"2"` | Skuld CPU limit (the broker, the agent CLI and everything the agent runs) |
 
 ### Nginx (Traffic Router)
 
@@ -169,10 +169,10 @@ Optional sidecar that hosts the session's terminal, a WebSocket-based shell.
 | `localServices.devrunner.image.repository` | string | `"ghcr.io/niuulabs/devrunner"` | Devrunner image repository |
 | `localServices.devrunner.image.tag` | string | `"latest"` | Devrunner image tag |
 | `localServices.devrunner.image.pullPolicy` | string | `"Always"` | Devrunner image pull policy |
-| `localServices.devrunner.resources.requests.memory` | string | `"512Mi"` | Devrunner memory request |
-| `localServices.devrunner.resources.requests.cpu` | string | `"100m"` | Devrunner CPU request |
-| `localServices.devrunner.resources.limits.memory` | string | `"4Gi"` | Devrunner memory limit |
-| `localServices.devrunner.resources.limits.cpu` | string | `"2000m"` | Devrunner CPU limit |
+| `localServices.devrunner.resources.requests.memory` | string | `"32Mi"` | Devrunner memory request |
+| `localServices.devrunner.resources.requests.cpu` | string | `"10m"` | Devrunner CPU request |
+| `localServices.devrunner.resources.limits.memory` | string | `"512Mi"` | Devrunner memory limit (the web terminal's shell) |
+| `localServices.devrunner.resources.limits.cpu` | string | `"500m"` | Devrunner CPU limit (the web terminal's shell) |
 
 ### Service
 

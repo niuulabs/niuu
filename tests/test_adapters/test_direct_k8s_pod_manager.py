@@ -541,9 +541,11 @@ class TestResourceOverrides:
         manifest = pod_manager._build_deployment_manifest(sample_session, spec)
         containers = {c["name"]: c for c in manifest["spec"]["template"]["spec"]["containers"]}
         # Defaults should be present
-        assert containers["devrunner"]["resources"]["requests"]["memory"] == "512Mi"
-        assert containers["devrunner"]["resources"]["limits"]["cpu"] == "2000m"
-        assert containers["skuld"]["resources"]["limits"]["memory"] == "1Gi"
+        # The agent runs in Skuld, so Skuld carries the budget; devrunner hosts the terminal.
+        assert containers["devrunner"]["resources"]["requests"]["memory"] == "32Mi"
+        assert containers["devrunner"]["resources"]["limits"]["memory"] == "512Mi"
+        assert containers["skuld"]["resources"]["limits"]["memory"] == "4Gi"
+        assert containers["skuld"]["resources"]["limits"]["cpu"] == "2000m"
         assert containers["nginx"]["resources"]["requests"]["cpu"] == "10m"
 
     def test_user_cpu_memory_applied_to_devrunner(
