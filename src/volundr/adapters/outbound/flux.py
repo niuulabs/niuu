@@ -75,6 +75,7 @@ _POD_LEVEL_VALUES: tuple[str, ...] = (
     "persistence.emptyDir",
     "persistence.existingClaim",
     "persistence.mountPath",
+    "persistence.scratch",
     "secretManifest",
 )
 

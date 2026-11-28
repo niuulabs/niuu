@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 
 # Regex to extract session ID from PVC name
 _SESSION_ID_RE = re.compile(r"volundr-session-(.+)-workspace")
+# A home claim name suffix, and a top-level home entry a migration leaves out.
+_CLAIM_SUFFIX_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+_HOME_ENTRY_RE = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._-]+$")
 
 
 def _storage_bytes(quantity: str) -> Decimal:
@@ -116,9 +119,20 @@ class K8sStorageAdapter(StoragePort):
         file_browser_lifetime_seconds: int = 600,
         file_browser_timeout_seconds: float = 20,
         pvc_labels: dict[str, str] | None = None,
+        home_claim_suffix: str = "home",
+        home_migrate_from_suffix: str = "",
+        home_migration_exclude: list[str] | None = None,
+        home_migration_timeout_seconds: float = 1800,
         **_extra: object,
     ) -> None:
         """``pvc_labels`` are added to every PVC this adapter creates.
+
+        A user's home claim is ``volundr-user-<id>-<home_claim_suffix>``. To move
+        homes to other storage, give the new homes a new suffix and set
+        ``home_migrate_from_suffix`` to the old one: the first time a user's
+        home is provisioned under the new name, the old home is copied into it
+        (top-level entries in ``home_migration_exclude`` are left out) before
+        the session starts. The old claim is kept.
 
         A runtime that admits only labelled volumes needs them: OpenShell mounts
         a session's home and workspace claims only when they carry the labels
@@ -129,6 +143,27 @@ class K8sStorageAdapter(StoragePort):
             raise ValueError("home_size_gb must be positive")
         if file_browser_lifetime_seconds <= 0 or file_browser_timeout_seconds <= 0:
             raise ValueError("Home file browser lifetime and timeout must be positive")
+        for suffix in filter(None, (home_claim_suffix, home_migrate_from_suffix)):
+            if not _CLAIM_SUFFIX_RE.match(suffix):
+                raise ValueError(f"Home claim suffix {suffix!r} is not a valid name part")
+        if not home_claim_suffix:
+            raise ValueError("home_claim_suffix must not be empty")
+        if home_migrate_from_suffix == home_claim_suffix:
+            raise ValueError("home_migrate_from_suffix must differ from home_claim_suffix")
+        exclude = list(home_migration_exclude or [])
+        for entry in exclude:
+            if not _HOME_ENTRY_RE.match(entry):
+                raise ValueError(f"home_migration_exclude entry {entry!r} is not a plain name")
+        if home_migrate_from_suffix and not file_browser_image:
+            raise ValueError(
+                "home_migrate_from_suffix needs file_browser_image: the copy runs in that image"
+            )
+        if home_migration_timeout_seconds <= 0:
+            raise ValueError("home_migration_timeout_seconds must be positive")
+        self._home_claim_suffix = home_claim_suffix
+        self._home_migrate_from_suffix = home_migrate_from_suffix
+        self._home_migration_exclude = exclude
+        self._home_migration_timeout = home_migration_timeout_seconds
         self._home_size_gb = home_size_gb
         self._pvc_labels = {str(key): str(value) for key, value in (pvc_labels or {}).items()}
         self._file_browser_image = file_browser_image
@@ -167,8 +202,8 @@ class K8sStorageAdapter(StoragePort):
         self._api_client = client.CoreV1Api()
         return self._api_client
 
-    def _home_pvc_name(self, user_id: str) -> str:
-        return f"volundr-user-{user_id}-home"
+    def _home_pvc_name(self, user_id: str, suffix: str | None = None) -> str:
+        return f"volundr-user-{user_id}-{suffix or self._home_claim_suffix}"
 
     def _workspace_pvc_name(self, session_id: str) -> str:
         return f"volundr-session-{session_id}-workspace"
@@ -341,6 +376,20 @@ class K8sStorageAdapter(StoragePort):
                     logger.info("Expanded home PVC %s to %s GiB", name, desired)
             else:
                 raise
+
+        if self._home_migrate_from_suffix:
+            from volundr.adapters.outbound.k8s_home_migration import migrate_home
+
+            await migrate_home(
+                api,
+                namespace=self._namespace,
+                user_id=user_id,
+                source=self._home_pvc_name(user_id, self._home_migrate_from_suffix),
+                target=name,
+                image=self._file_browser_image,
+                exclude=self._home_migration_exclude,
+                timeout=self._home_migration_timeout,
+            )
 
         return PVCRef(name=name, namespace=self._namespace)
 

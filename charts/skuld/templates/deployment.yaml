@@ -24,14 +24,15 @@ A unit root hosts its members as containers of this pod: each is rendered from i
 {{- fail (printf "unit.checkoutFrom %q is not one of the members" $unit.checkoutFrom) }}
 {{- end }}
 {{- end }}
-{{- if and .Values.homeVolume.enabled .Values.homeVolume.persistentTmp }}
-{{- $id := include "skuld.sessionId" . }}
+{{- $scratchVolume := include "skuld.scratchVolume" . }}
+{{- if $scratchVolume }}
+{{- $id := include "skuld.workspaceOwnerId" . }}
 {{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" $id) }}
-{{- fail "persistentTmp requires a non-empty, path-safe session id" }}
+{{- fail "persistent scratch requires a non-empty, path-safe session id" }}
 {{- end }}
 {{- range .Values.extraContainers }}
 {{- if not (regexMatch "^[a-z0-9][a-z0-9-]*$" .name) }}
-{{- fail "persistentTmp requires valid Kubernetes container names" }}
+{{- fail "persistent scratch requires valid Kubernetes container names" }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -112,7 +113,7 @@ spec:
         fsGroup: {{ .Values.securityContext.fsGroup }}
         fsGroupChangePolicy: {{ .Values.securityContext.fsGroupChangePolicy }}
       {{- include "skuld.imagePullSecrets" . | nindent 6 }}
-      {{- if or $checkout.Values.git.repoUrl .Values.homeVolume.enabled .Values.extraInitContainers }}
+      {{- if or $checkout.Values.git.repoUrl .Values.homeVolume.enabled $scratchVolume .Values.extraInitContainers }}
       initContainers:
         {{- if .Values.homeVolume.enabled }}
         - name: home-setup
@@ -222,7 +223,9 @@ spec:
               readOnly: true
             {{- end }}
         {{- end }}
-        {{- if and .Values.homeVolume.enabled .Values.homeVolume.persistentTmp }}
+        {{- if $scratchVolume }}
+        {{- $tmpDir := printf "/scratch/%s" (include "skuld.scratchTmpDir" .) }}
+        {{- $cacheDir := printf "/scratch/%s" (include "skuld.scratchCacheDir" .) }}
         - name: scratch-setup
           image: "{{ .Values.git.image.repository }}:{{ .Values.git.image.tag }}"
           securityContext:
@@ -236,20 +239,26 @@ spec:
               # Kubelet may create subPath directories as root before init runs.
               # Hand back only these directories, never traverse retained files.
               TARGET_OWNER="{{ .Values.securityContext.runAsUser }}:{{ .Values.securityContext.fsGroup }}"
-              mkdir -p /home/tmp/cache "/home/tmp/sessions/{{ include "skuld.sessionId" . }}"
-              chown -h "$TARGET_OWNER" /home/tmp /home/tmp/cache /home/tmp/sessions "/home/tmp/sessions/{{ include "skuld.sessionId" . }}"
+              mkdir -p "{{ $cacheDir }}" "{{ $tmpDir }}"
+              {{- if eq $scratchVolume "home" }}
+              chown -h "$TARGET_OWNER" /scratch/tmp /scratch/tmp/sessions
+              {{- else }}
+              # The session directory also holds the workspace the clone writes as the user.
+              chown -h "$TARGET_OWNER" "/scratch/{{ include "skuld.workspaceOwnerId" . }}"
+              {{- end }}
+              chown -h "$TARGET_OWNER" "{{ $cacheDir }}" "{{ $tmpDir }}"
               {{- $names := concat (list "skuld" "devrunner") $memberNames }}
               {{- range .Values.extraContainers }}
               {{- $names = append $names .name }}
               {{- end }}
               {{- range $names }}
-              mkdir -p "/home/tmp/sessions/{{ include "skuld.sessionId" $ }}/{{ . }}"
-              chown -h "$TARGET_OWNER" "/home/tmp/sessions/{{ include "skuld.sessionId" $ }}/{{ . }}"
-              chmod 1777 "/home/tmp/sessions/{{ include "skuld.sessionId" $ }}/{{ . }}"
+              mkdir -p "{{ $tmpDir }}/{{ . }}"
+              chown -h "$TARGET_OWNER" "{{ $tmpDir }}/{{ . }}"
+              chmod 1777 "{{ $tmpDir }}/{{ . }}"
               {{- end }}
           volumeMounts:
-            - name: home
-              mountPath: /home
+            - name: {{ $scratchVolume }}
+              mountPath: /scratch
         {{- end }}
         {{- if $checkout.Values.git.repoUrl }}
         {{- include "skuld.gitCloneInit" $checkout | nindent 8 }}
@@ -300,12 +309,12 @@ spec:
         {{- include "skuld.brokerContainer" . | nindent 8 }}
         {{- range .Values.extraContainers }}
         {{- $container := deepCopy . }}
-        {{- if and $.Values.homeVolume.enabled $.Values.homeVolume.persistentTmp }}
+        {{- if $scratchVolume }}
         {{- $scratchMounts := include "skuld.scratchMounts" (dict "root" $ "container" $container.name) | fromYamlArray }}
         {{- $mounts := $container.volumeMounts | default list }}
         {{- range $mounts }}
         {{- if or (eq .mountPath "/tmp") (eq .mountPath "/var/cache/niuu") }}
-        {{- fail "persistentTmp conflicts with an extra container scratch mount" }}
+        {{- fail "persistent scratch conflicts with an extra container scratch mount" }}
         {{- end }}
         {{- end }}
         {{- $_ := set $container "volumeMounts" (concat $mounts $scratchMounts) }}

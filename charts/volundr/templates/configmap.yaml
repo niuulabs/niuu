@@ -35,6 +35,11 @@ data:
       {{- toYaml . | nindent 6 }}
     {{- end }}
 
+    {{- with .Values.config.workspaceRetention }}
+    workspace_retention:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+
     server_host: {{ .Values.config.serverHost | default "127.0.0.1" | quote }}
     server_public_host: {{ .Values.config.serverPublicHost | default "127.0.0.1" | quote }}
     server_port: {{ .Values.service.targetPort | default 8080 }}
@@ -817,7 +822,15 @@ data:
           {{- $_ := set $kwargs "home_excluded_workload_types" ($root.Values.storage.home.excludeWorkloadTypes | default list) }}
         {{- end }}
         {{- if not (hasKey $kwargs "home_colocate") }}
-          {{- $_ := set $kwargs "home_colocate" (eq ($root.Values.storage.home.accessMode | default "") "ReadWriteOnce") }}
+          {{- /* The user home claims' access mode is the storage adapter's; storage.home is the chart's own claim. */}}
+          {{- $homeAccessMode := $root.Values.storage.home.accessMode | default "" }}
+          {{- with ($root.Values.storageAdapter.kwargs | default dict).home_access_mode }}
+            {{- $homeAccessMode = . }}
+          {{- end }}
+          {{- $_ := set $kwargs "home_colocate" (eq $homeAccessMode "ReadWriteOnce") }}
+        {{- end }}
+        {{- if not (hasKey $kwargs "scratch_volume") }}
+          {{- $_ := set $kwargs "scratch_volume" $root.Values.storage.scratchVolume }}
         {{- end }}
       {{- end }}
       - adapter: {{ $contributor.adapter | quote }}

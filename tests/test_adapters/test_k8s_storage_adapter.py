@@ -493,3 +493,33 @@ async def test_an_already_labelled_home_is_not_patched(mock_core_api):
     await adapter.provision_user_storage("user-1", StorageQuota())
 
     mock_core_api.patch_namespaced_persistent_volume_claim.assert_not_awaited()
+
+
+async def test_provisioning_a_new_home_runs_the_migration(monkeypatch):
+    calls = []
+
+    async def fake_migrate(api, **kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr("volundr.adapters.outbound.k8s_home_migration.migrate_home", fake_migrate)
+    adapter = K8sStorageAdapter(
+        namespace="skuld",
+        home_claim_suffix="home-nfs",
+        home_migrate_from_suffix="home",
+        home_migration_exclude=["tmp"],
+        file_browser_image="skuld:dev",
+    )
+    adapter._api_client = AsyncMock()
+    ref = await adapter.provision_user_storage("user-1", StorageQuota())
+    assert ref.name == "volundr-user-user-1-home-nfs"
+    assert calls == [
+        {
+            "namespace": "skuld",
+            "user_id": "user-1",
+            "source": "volundr-user-user-1-home",
+            "target": "volundr-user-user-1-home-nfs",
+            "image": "skuld:dev",
+            "exclude": ["tmp"],
+            "timeout": 1800,
+        }
+    ]

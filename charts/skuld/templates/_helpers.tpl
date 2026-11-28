@@ -216,20 +216,56 @@ imagePullSecrets:
 {{- end -}}
 {{- end }}
 
-{{/* User-owned scratch: temporary files are isolated; caches survive new sessions. */}}
+{{/*
+Which volume holds the session's scratch (/tmp per container and tool caches):
+"home" (the user's home claim: caches shared by the user's sessions), "sessions"
+(the session's workspace volume, beside the workspace), or "" (none: pod-local
+/tmp). Asking for both is refused.
+*/}}
+{{- define "skuld.scratchVolume" -}}
+{{- $home := and .Values.homeVolume.enabled .Values.homeVolume.persistentTmp -}}
+{{- $sessions := and .Values.persistence.enabled .Values.persistence.scratch -}}
+{{- if and $home $sessions -}}
+{{- fail "homeVolume.persistentTmp and persistence.scratch both place /tmp: choose one" -}}
+{{- end -}}
+{{- if $home -}}home{{- else if $sessions -}}sessions{{- end -}}
+{{- end }}
+
+{{/*
+Scratch paths inside the scratch volume, relative to its root: `tmp` holds one
+directory per container, `cache` the tool caches.
+*/}}
+{{- define "skuld.scratchTmpDir" -}}
+{{- if eq (include "skuld.scratchVolume" .) "sessions" -}}
+{{- printf "%s/tmp" (include "skuld.workspaceOwnerId" .) -}}
+{{- else -}}
+{{- printf "tmp/sessions/%s" (include "skuld.workspaceOwnerId" .) -}}
+{{- end -}}
+{{- end }}
+
+{{- define "skuld.scratchCacheDir" -}}
+{{- if eq (include "skuld.scratchVolume" .) "sessions" -}}
+{{- printf "%s/cache" (include "skuld.workspaceOwnerId" .) -}}
+{{- else -}}
+tmp/cache
+{{- end -}}
+{{- end }}
+
+{{/* Scratch mounts: temporary files are isolated per container; caches per scratch volume. */}}
 {{- define "skuld.scratchMounts" -}}
-{{- if and .root.Values.homeVolume.enabled .root.Values.homeVolume.persistentTmp }}
-- name: home
+{{- $volume := include "skuld.scratchVolume" .root }}
+{{- if $volume }}
+- name: {{ $volume }}
   mountPath: /tmp
-  subPath: {{ printf "tmp/sessions/%s/%s" (include "skuld.workspaceOwnerId" .root) .container | quote }}
-- name: home
+  subPath: {{ printf "%s/%s" (include "skuld.scratchTmpDir" .root) .container | quote }}
+- name: {{ $volume }}
   mountPath: /var/cache/niuu
-  subPath: tmp/cache
+  subPath: {{ include "skuld.scratchCacheDir" .root | quote }}
 {{- end }}
 {{- end }}
 
 {{- define "skuld.scratchEnv" -}}
-{{- if and .Values.homeVolume.enabled .Values.homeVolume.persistentTmp }}
+{{- if include "skuld.scratchVolume" . }}
 - name: TMPDIR
   value: /tmp
 - name: XDG_CACHE_HOME

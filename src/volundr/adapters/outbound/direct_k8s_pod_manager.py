@@ -1148,8 +1148,30 @@ git -C "$WORKSPACE" remote set-url origin "$REPO_URL"
             ],
         }
 
-        if home_enabled and home_vol.get("persistentTmp"):
-            self._add_persistent_scratch(pod_spec, session)
+        home_scratch = bool(home_enabled and home_vol.get("persistentTmp"))
+        workspace_scratch = bool(spec.values.get("persistence", {}).get("scratch"))
+        if home_scratch and workspace_scratch:
+            raise ValueError(
+                "homeVolume.persistentTmp and persistence.scratch both place /tmp: choose one"
+            )
+        if home_scratch:
+            self._add_persistent_scratch(
+                pod_spec,
+                volume="home",
+                tmp_dir=f"tmp/sessions/{session.id}",
+                cache_dir="tmp/cache",
+                owned_parents=("tmp", "tmp/sessions"),
+            )
+        elif workspace_scratch:
+            # The workspace volume is mounted at /volundr; the workspace is
+            # sessions/<id>/workspace on it, the scratch sits beside it.
+            self._add_persistent_scratch(
+                pod_spec,
+                volume="workspace",
+                tmp_dir=f"sessions/{session.id}/tmp",
+                cache_dir=f"sessions/{session.id}/cache",
+                owned_parents=("sessions", f"sessions/{session.id}"),
+            )
 
         if node_selector:
             pod_spec["nodeSelector"] = node_selector
@@ -1306,8 +1328,15 @@ git -C "$WORKSPACE" remote set-url origin "$REPO_URL"
         )
 
     @staticmethod
-    def _add_persistent_scratch(pod_spec: dict[str, Any], session: Session) -> None:
-        """Keep temporary files and reusable caches on the owner's home volume."""
+    def _add_persistent_scratch(
+        pod_spec: dict[str, Any],
+        *,
+        volume: str,
+        tmp_dir: str,
+        cache_dir: str,
+        owned_parents: tuple[str, ...],
+    ) -> None:
+        """Keep temporary files and caches on *volume*: the home or the session's workspace."""
         cache_env = {
             "TMPDIR": "/tmp",
             "XDG_CACHE_HOME": "/var/cache/niuu",
@@ -1317,30 +1346,30 @@ git -C "$WORKSPACE" remote set-url origin "$REPO_URL"
             "PIP_CACHE_DIR": "/var/cache/niuu/pip",
             "UV_CACHE_DIR": "/var/cache/niuu/uv",
         }
-        session_tmp = shlex.quote(f"/home/tmp/sessions/{session.id}")
+        owned = " ".join(shlex.quote(f"/scratch/{d}") for d in (*owned_parents, cache_dir, tmp_dir))
         setup = [
             "umask 007",
-            f"mkdir -p /home/tmp/cache {session_tmp}",
-            f"chown -h 1000:1000 /home/tmp /home/tmp/cache /home/tmp/sessions {session_tmp}",
+            f"mkdir -p {shlex.quote(f'/scratch/{cache_dir}')} {shlex.quote(f'/scratch/{tmp_dir}')}",
+            f"chown -h 1000:1000 {owned}",
         ]
         for container in pod_spec["containers"]:
             if container["name"] == "nginx":
                 continue
-            subpath = f"tmp/sessions/{session.id}/{container['name']}"
+            subpath = f"{tmp_dir}/{container['name']}"
             mounts = list(container.get("volumeMounts", []))
             container["volumeMounts"] = mounts
             if any(m["mountPath"] in ("/tmp", "/var/cache/niuu") for m in mounts):
                 raise ValueError("persistentTmp conflicts with an existing scratch mount")
             mounts.extend(
                 [
-                    {"name": "home", "mountPath": "/tmp", "subPath": subpath},
-                    {"name": "home", "mountPath": "/var/cache/niuu", "subPath": "tmp/cache"},
+                    {"name": volume, "mountPath": "/tmp", "subPath": subpath},
+                    {"name": volume, "mountPath": "/var/cache/niuu", "subPath": cache_dir},
                 ]
             )
             env = container.setdefault("env", [])
             existing = {e["name"] for e in env}
             env.extend({"name": k, "value": v} for k, v in cache_env.items() if k not in existing)
-            target = shlex.quote(f"/home/{subpath}")
+            target = shlex.quote(f"/scratch/{subpath}")
             setup.extend(
                 [f"mkdir -p {target}", f"chown -h 1000:1000 {target}", f"chmod 1777 {target}"]
             )
@@ -1348,11 +1377,11 @@ git -C "$WORKSPACE" remote set-url origin "$REPO_URL"
         pod_spec["initContainers"].insert(
             0,
             {
-                "name": "home-permissions",
+                "name": f"{volume}-permissions",
                 "image": "busybox:latest",
-                "command": ["sh", "-ec", "chown 1000:1000 /home"],
+                "command": ["sh", "-ec", "chown 1000:1000 /scratch"],
                 "securityContext": {"runAsUser": 0, "allowPrivilegeEscalation": False},
-                "volumeMounts": [{"name": "home", "mountPath": "/home"}],
+                "volumeMounts": [{"name": volume, "mountPath": "/scratch"}],
             },
         )
         pod_spec["initContainers"].insert(
@@ -1366,7 +1395,7 @@ git -C "$WORKSPACE" remote set-url origin "$REPO_URL"
                     "runAsNonRoot": False,
                     "allowPrivilegeEscalation": False,
                 },
-                "volumeMounts": [{"name": "home", "mountPath": "/home"}],
+                "volumeMounts": [{"name": volume, "mountPath": "/scratch"}],
             },
         )
 

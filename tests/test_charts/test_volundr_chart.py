@@ -1934,6 +1934,41 @@ class TestStorageContributorHomePlacement:
         assert kwargs["home_colocate"] is True
         assert kwargs["home_excluded_workload_types"] == ["batch"]
 
+    def test_the_adapters_home_access_mode_decides_colocation(self):
+        # storage.home is the chart's own claim; user homes follow the adapter.
+        shared = self._storage_kwargs(
+            "--set",
+            "storage.home.accessMode=ReadWriteOnce",
+            "--set",
+            "storageAdapter.kwargs.home_access_mode=ReadWriteMany",
+        )
+        assert shared["home_colocate"] is False
+        pinned = self._storage_kwargs(
+            "--set",
+            "storageAdapter.kwargs.home_access_mode=ReadWriteOnce",
+        )
+        assert pinned["home_colocate"] is True
+
+    def test_scratch_volume_defaults_to_home_and_follows_storage(self):
+        assert self._storage_kwargs()["scratch_volume"] == "home"
+        kwargs = self._storage_kwargs("--set", "storage.scratchVolume=workspace")
+        assert kwargs["scratch_volume"] == "workspace"
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is required")
+class TestWorkspaceRetentionConfig:
+    def test_off_unless_configured(self):
+        assert "workspace_retention" not in _rendered_configmap()
+
+    def test_configured_retention_reaches_the_config(self):
+        config = _rendered_configmap(
+            "--set",
+            "config.workspaceRetention.enabled=true",
+            "--set",
+            "config.workspaceRetention.stopped_for_days=30",
+        )
+        assert config["workspace_retention"] == {"enabled": True, "stopped_for_days": 30}
+
 
 def _rendered_volundr_deployment(*extra_args: str) -> dict:
     command = ["helm", "template", "test", str(CHART_DIR), *BIFROST_URL, *extra_args]

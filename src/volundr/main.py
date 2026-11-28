@@ -7,6 +7,7 @@ import os
 import urllib.parse
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -256,6 +257,7 @@ from volundr.domain.services.telegram_ingress import TelegramIngressService
 from volundr.domain.services.tracker import TrackerService
 from volundr.domain.services.tracker_factory import TrackerFactory
 from volundr.domain.services.workspace import WorkspaceService
+from volundr.domain.services.workspace_retention import WorkspaceRetentionService
 from volundr.external_modules import load_external_module_manifests
 from volundr.infrastructure.database import database_pool
 from volundr.integration_definitions import load_integration_definition_configs
@@ -580,6 +582,32 @@ async def _reconcile_liveness_loop(
             break
         except Exception:
             logger.exception("Liveness reconciliation iteration failed")
+
+
+async def _workspace_retention_loop(
+    retention: WorkspaceRetentionService,
+    *,
+    interval_seconds: int,
+) -> None:
+    """Periodically delete the workspace volumes of sessions that ended long ago."""
+    logger.info("Workspace retention started, interval=%ds", interval_seconds)
+    while True:
+        try:
+            sweep = await retention.sweep()
+            if sweep.due or sweep.failed:
+                logger.info(
+                    "Workspace retention: %d due, %d deleted, %d failed",
+                    sweep.due,
+                    len(sweep.deleted),
+                    len(sweep.failed),
+                )
+            await asyncio.sleep(interval_seconds)
+        except asyncio.CancelledError:
+            logger.info("Workspace retention task cancelled")
+            break
+        except Exception:
+            logger.exception("Workspace retention sweep failed")
+            await asyncio.sleep(interval_seconds)
 
 
 async def _reconcile_active_loop(
@@ -2345,6 +2373,21 @@ def create_app(
             # Workspace management — PVCs are the source of truth
             workspace_service = WorkspaceService(storage_adapter)
             app.state.workspace_service = workspace_service
+            retention_task: asyncio.Task | None = None
+            if settings.workspace_retention.enabled:
+                retention = settings.workspace_retention
+                retention_task = asyncio.create_task(
+                    _workspace_retention_loop(
+                        WorkspaceRetentionService(
+                            storage_adapter,
+                            repository,
+                            stopped_for=timedelta(days=retention.stopped_for_days),
+                            orphaned_for=timedelta(days=retention.orphaned_for_days),
+                            max_deletions=retention.max_deletions_per_sweep,
+                        ),
+                        interval_seconds=retention.check_interval_seconds,
+                    )
+                )
 
             if settings.integrations.seed_connections:
                 await _seed_configured_integrations(
@@ -2753,6 +2796,12 @@ def create_app(
                     await background_task
                 except asyncio.CancelledError:
                     pass  # Expected: task cancellation during shutdown
+                if retention_task is not None:
+                    retention_task.cancel()
+                    try:
+                        await retention_task
+                    except asyncio.CancelledError:
+                        pass  # Expected: task cancellation during shutdown
                 if liveness_task is not None:
                     liveness_task.cancel()
                     try:

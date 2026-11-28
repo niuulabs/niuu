@@ -787,6 +787,32 @@ class EventPipelineConfig(BaseModel):
     otel: OtelConfig = Field(default_factory=OtelConfig)
 
 
+class WorkspaceRetentionConfig(BaseModel):
+    """Delete the workspace volumes of sessions that ended long ago.
+
+    A session's workspace claim (and, with ``scratch_volume: workspace``, its
+    /tmp and caches) is kept when the session stops so it can be resumed. With
+    this on, a periodic sweep deletes the workspace of every session that has
+    been stopped, failed or archived for ``stopped_for_days``; a session
+    resumed after that starts with a fresh workspace. A workspace claim whose
+    session row no longer exists is deleted ``orphaned_for_days`` after it was
+    created. Off by default: deleting a workspace cannot be undone.
+    """
+
+    enabled: bool = Field(default=False)
+    stopped_for_days: float = Field(default=30, gt=0)
+    orphaned_for_days: float = Field(default=30, gt=0)
+    check_interval_seconds: int = Field(default=3600, ge=60)
+    max_deletions_per_sweep: int = Field(
+        default=25,
+        ge=1,
+        description=(
+            "Cap per sweep, so a backlog drains over several sweeps instead of "
+            "deleting hundreds of volumes at once."
+        ),
+    )
+
+
 class SessionLivenessConfig(BaseModel):
     """Liveness reconciliation for running sessions (INV-9).
 
@@ -3974,6 +4000,7 @@ class Settings(BaseSettings):
     archive_store: ArchiveStoreConfig = Field(default_factory=ArchiveStoreConfig)
     event_pipeline: EventPipelineConfig = Field(default_factory=EventPipelineConfig)
     session_liveness: SessionLivenessConfig = Field(default_factory=SessionLivenessConfig)
+    workspace_retention: WorkspaceRetentionConfig = Field(default_factory=WorkspaceRetentionConfig)
     replay: ReplayConfig = Field(default_factory=ReplayConfig)
     sleipnir: SleipnirConfig = Field(default_factory=SleipnirConfig)
     push: PushNotificationConfig = Field(default_factory=PushNotificationConfig)

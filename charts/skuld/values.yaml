@@ -185,6 +185,11 @@ persistence:
   existingClaim: "volundr-sessions"
   # -- Mount path for the sessions PVC
   mountPath: "/volundr/sessions"
+  # -- Keep /tmp (one per container) and tool caches on this volume, beside the
+  # workspace: they belong to this session alone, survive the pod being
+  # replaced, and go when the workspace volume is deleted. Exclusive with
+  # homeVolume.persistentTmp.
+  scratch: false
 
 # Persistent home directory (shared across all sessions for a user)
 # Stores CLI config dirs (.claude/, .codex/, etc.) and shell config.
@@ -193,6 +198,7 @@ persistence:
 homeVolume:
   # -- Store /tmp per session/container and shared caches in the user home PVC.
   # Enable only with a suitably sized home claim (64 GiB recommended).
+  # Exclusive with persistence.scratch.
   persistentTmp: false
   # -- Enable persistent home volume
   enabled: false

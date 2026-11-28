@@ -191,6 +191,11 @@ storage:
     # ReadWriteOnce home, every pod that mounts it must share one node;
     # leaving a workload type out lets it schedule anywhere.
     excludeWorkloadTypes: []
+  # -- Where a session's persistent scratch (/tmp per container and tool
+  # caches) lives: "home" (the user's home claim, shared by all of the user's
+  # sessions) or "workspace" (the session's own workspace claim, beside the
+  # workspace; it is deleted with the workspace).
+  scratchVolume: home
 
 # Tool-result image preview cache (config.preview_cache_dir). The root
 # filesystem is read-only, so this needs a writable mount; previews are
@@ -1608,6 +1613,11 @@ oauth:
 
 # Application configuration
 config:
+  # -- Workspace retention (config.workspace_retention): delete the workspace
+  # volumes of sessions stopped, failed or archived for `stopped_for_days`.
+  # Empty keeps it off. Keys: enabled, stopped_for_days, orphaned_for_days,
+  # check_interval_seconds, max_deletions_per_sweep.
+  workspaceRetention: {}
   # Project checkout roots are paths mounted in the Forge API container.
   projects:
     enabled: true
