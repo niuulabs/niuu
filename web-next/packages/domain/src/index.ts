@@ -77,6 +77,7 @@ export {
   FORGE_NOTIFICATION_LINK_KINDS,
   FORGE_NOTIFICATION_TOOL_NAME,
   FORGE_NOTIFICATION_SPEAK_PRIORITIES,
+  FORGE_QUESTION_ACTIONS,
   isForgeNotificationKind,
   isForgeNotificationSeverity,
   isForgeNotificationSource,
@@ -84,6 +85,9 @@ export {
   parseForgeNotificationLinks,
   parseForgeNotificationPayload,
   parseForgeNotificationSpeak,
+  parseForgeNotificationAsk,
+  parseForgeAboutQuestion,
+  questionReferenceNotificationId,
   severityRank,
   type ForgeNotificationKind,
   type ForgeNotificationSeverity,
@@ -93,6 +97,12 @@ export {
   type ForgeNotificationPayload,
   type ForgeNotificationSpeak,
   type ForgeNotificationSpeakPriority,
+  type ForgeNotificationAboutQuestion,
+  type ForgeNotificationAsk,
+  type ForgeAskItem,
+  type ForgeAskOption,
+  type ForgeAskDefault,
+  type ForgeQuestionAction,
 } from './forge-notification';
 
 export {

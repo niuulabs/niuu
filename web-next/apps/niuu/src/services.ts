@@ -979,7 +979,7 @@ function buildSplitVolundrService(
     importExternalSession: (provider, externalId, name) =>
       forge.importExternalSession(provider, externalId, name),
     getMessages: (sessionId) => forge.getMessages(sessionId),
-    sendMessage: (sessionId, content) => forge.sendMessage(sessionId, content),
+    sendMessage: (sessionId, content, options) => forge.sendMessage(sessionId, content, options),
     subscribeMessages: (sessionId, callback) => forge.subscribeMessages(sessionId, callback),
     getLogs: (sessionId, limit) => forge.getLogs(sessionId, limit),
     subscribeLogs: (sessionId, callback) => forge.subscribeLogs(sessionId, callback),

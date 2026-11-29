@@ -2030,6 +2030,20 @@ describe('buildVolundrHttpAdapter', () => {
     expect(delivery).toEqual({ status: 'delivered', requestId: 'req-1', sessionId: 's1' });
   });
 
+  it('sendMessage sends a stable request id when the caller gives one', async () => {
+    const client = makeClient();
+    client.post.mockResolvedValue({
+      status: 'delivered',
+      session_id: 's1',
+      request_id: 'answer-1',
+    });
+    await buildVolundrHttpAdapter(client).sendMessage('s1', 'hello', { requestId: 'answer-1' });
+    expect(client.post).toHaveBeenCalledWith('/sessions/s1/messages', {
+      content: 'hello',
+      request_id: 'answer-1',
+    });
+  });
+
   it('sendMessage reads a 202 as pending, never as delivered', async () => {
     const client = makeClient();
     client.post.mockResolvedValue({

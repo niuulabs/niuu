@@ -8,7 +8,7 @@ import { SessionStartupProgress } from './SessionStartupProgress';
 import { useNavigate } from '@tanstack/react-router';
 import { useOptionalService, useService } from '@niuulabs/plugin-sdk';
 import { usePluginEnabled } from '@niuulabs/shell';
-import { getAuthHeaders } from '@niuulabs/query';
+import { ApiClientError, getAuthHeaders } from '@niuulabs/query';
 import {
   Dialog,
   DialogContent,
@@ -27,6 +27,7 @@ import {
   ErrorState,
   LoadingState,
   SessionChat,
+  type ForgeQuestionAnswerer,
   type ISessionHistoryLocator,
   type ChatMessage,
   ChatConnectionsContext,
@@ -262,6 +263,19 @@ export function fileChangeCount(
 ): number | undefined {
   if (!files) return undefined;
   return files.added + files.modified + files.deleted;
+}
+
+/** Why Forge didn't take an answer to a question, in the card's words. */
+function questionAnswerRefusal(error: unknown): string {
+  if (error instanceof ApiClientError && error.status === 409)
+    return 'This question already has a different answer, sent from another tab or device.';
+  const detail =
+    error instanceof ApiClientError && error.detail
+      ? error.detail
+      : error instanceof Error
+        ? error.message
+        : String(error);
+  return `Forge didn't take the answer: ${detail}`;
 }
 
 function WorkflowHumanGateCard({
@@ -3469,6 +3483,18 @@ function LiveSessionDetailPageInner({
     }),
     [chat.personAnswers, chat.personAnswerErrors, chat.personAnswersSending, chat.sendPersonAnswer],
   );
+  // A question the agent asked in a notification is answered on its card: a message to this
+  // session under the question's own request id, so a retry never sends it twice.
+  const answerQuestion = useCallback<ForgeQuestionAnswerer>(
+    async ({ content, requestId }) => {
+      try {
+        return (await volundr.sendMessage(sessionId, content, { requestId })).status;
+      } catch (error) {
+        throw new Error(questionAnswerRefusal(error), { cause: error });
+      }
+    },
+    [volundr, sessionId],
+  );
   // Each Forge host has its own preview domain: ask the one that runs this session.
   const previewInstanceId = liveSession?.instanceId ?? instanceId;
   const livePreviewQuery = useQuery({
@@ -4724,6 +4750,7 @@ function LiveSessionDetailPageInner({
                             viewerId={viewerId}
                             roomApprover={mayAnswerGates}
                             personQuestions={personQuestions}
+                            onAnswerQuestion={readOnly ? undefined : answerQuestion}
                             streamingContent={chat.streamingContent}
                             streamingParts={chat.streamingParts}
                             streamingModel={chat.streamingModel}

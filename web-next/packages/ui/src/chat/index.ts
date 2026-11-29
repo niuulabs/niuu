@@ -160,6 +160,21 @@ export {
   isPersonQuestionTurn,
 } from './personQuestions';
 export type { PersonQuestion, PersonQuestionAnswer, PersonQuestionsState } from './personQuestions';
+export {
+  ForgeQuestionsProvider,
+  useForgeQuestions,
+  forgeAnswerMessage,
+  forgeAnswerRequestId,
+  forgeAskReply,
+  forgeQuestionStatuses,
+} from './forgeQuestions';
+export type {
+  ForgeQuestionAnswerer,
+  ForgeQuestionClosure,
+  ForgeQuestionDelivery,
+  ForgeQuestionStatus,
+  ForgeQuestionsState,
+} from './forgeQuestions';
 export { PersonQuestionCard } from './components/PersonQuestionCard';
 export type { PersonQuestionCardProps } from './components/PersonQuestionCard';
 export { classifyRelayedTurn } from './components/ChatMessages/relayedTurn';

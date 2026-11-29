@@ -60,6 +60,132 @@ export interface ForgeNotificationPayload {
   body: string;
   links: ForgeNotificationLink[];
   correlationId: string | null;
+  /** The notice is a question to the person (contract §12). */
+  question?: boolean;
+  /** The earlier question this notice refers to, and what it does to it. */
+  aboutQuestion?: ForgeNotificationAboutQuestion;
+  /** The question's structured items, when the agent gave any. */
+  ask?: ForgeNotificationAsk;
+}
+
+/** What a notice does to an earlier question (`about_question.action`). */
+export const FORGE_QUESTION_ACTIONS = [
+  'remind',
+  'replace',
+  'relay',
+  'resolved',
+  'withdrawn',
+] as const;
+export type ForgeQuestionAction = (typeof FORGE_QUESTION_ACTIONS)[number];
+
+/** `about_question`: the question reference (`question:<host>:<notification id>`) and the action. */
+export interface ForgeNotificationAboutQuestion {
+  id: string;
+  action: ForgeQuestionAction;
+}
+
+/** One choice of an ask item. */
+export interface ForgeAskOption {
+  label: string;
+  description: string | null;
+  /** The asking agent recommends it (`recommended: true`, or an older `… (Recommended)` label). */
+  recommended: boolean;
+}
+
+/** What happens if the person does not answer, and when (`option` may be `none`). */
+export interface ForgeAskDefault {
+  option: string;
+  /** An ISO-8601 timestamp, or a duration from the notification (`PT4H`). */
+  after: string;
+}
+
+/** An answerable question, or an action the person reports done. */
+export interface ForgeAskItem {
+  id: string;
+  kind: 'question' | 'action';
+  text: string;
+  header: string | null;
+  options: ForgeAskOption[];
+  /** Several options may be chosen (questions only; default false). */
+  multiSelect: boolean;
+  /** A typed answer is accepted (default true). */
+  allowText: boolean;
+  default: ForgeAskDefault | null;
+  deadline: string | null;
+}
+
+export interface ForgeNotificationAsk {
+  items: ForgeAskItem[];
+}
+
+/** The label suffix older producers used to mark a recommendation. */
+const RECOMMENDED_SUFFIX = '(recommended)';
+
+function parseAskOption(value: unknown): ForgeAskOption | null {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  const label = typeof raw.label === 'string' ? raw.label.trim() : '';
+  if (!label) return null;
+  return {
+    label,
+    description: optionalString(raw.description),
+    recommended: raw.recommended === true || label.toLowerCase().endsWith(RECOMMENDED_SUFFIX),
+  };
+}
+
+function parseAskItem(value: unknown): ForgeAskItem | null {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  const id = optionalString(raw.id);
+  const text = typeof raw.text === 'string' ? raw.text.trim() : '';
+  const kind = raw.kind === 'action' ? 'action' : raw.kind === 'question' ? 'question' : null;
+  if (!id || !text || !kind) return null;
+  const options = Array.isArray(raw.options)
+    ? raw.options.map(parseAskOption).filter((option): option is ForgeAskOption => !!option)
+    : [];
+  const fallback =
+    raw.default && typeof raw.default === 'object'
+      ? (raw.default as Record<string, unknown>)
+      : null;
+  const defaultOption = optionalString(fallback?.option);
+  const defaultAfter = optionalString(fallback?.after);
+  return {
+    id,
+    kind,
+    text,
+    header: optionalString(raw.header),
+    options,
+    multiSelect: kind === 'question' && raw.multi_select === true,
+    // A question with no options can only be answered in words.
+    allowText: raw.allow_text !== false || (kind === 'question' && options.length === 0),
+    default: defaultOption && defaultAfter ? { option: defaultOption, after: defaultAfter } : null,
+    deadline: optionalString(raw.deadline),
+  };
+}
+
+/** A notice's `ask`, or `null` when it has no item a person could answer. */
+export function parseForgeNotificationAsk(value: unknown): ForgeNotificationAsk | null {
+  if (!value || typeof value !== 'object') return null;
+  const items = (value as Record<string, unknown>).items;
+  if (!Array.isArray(items)) return null;
+  const parsed = items.map(parseAskItem).filter((item): item is ForgeAskItem => !!item);
+  return parsed.length ? { items: parsed } : null;
+}
+
+/** A notice's `about_question`, or `null` when it has none (or it is malformed). */
+export function parseForgeAboutQuestion(value: unknown): ForgeNotificationAboutQuestion | null {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  const id = optionalString(raw.id);
+  if (!id || !includes(FORGE_QUESTION_ACTIONS, raw.action)) return null;
+  return { id, action: raw.action as ForgeQuestionAction };
+}
+
+/** The notification id a question reference names (`question:<host>:<notification id>`). */
+export function questionReferenceNotificationId(reference: string): string | null {
+  if (!reference.startsWith('question:')) return null;
+  const id = reference.slice(reference.lastIndexOf(':') + 1);
+  return id || null;
 }
 
 function oneOf<T extends string>(values: readonly T[], value: unknown, fallback: T): T {
@@ -138,7 +264,20 @@ export function parseForgeNotificationPayload(input: unknown): ForgeNotification
     body: typeof raw.body === 'string' ? raw.body : '',
     links: parseForgeNotificationLinks(raw.links),
     correlationId: optionalString(raw.correlation_id ?? raw.correlationId),
+    ...questionSignals(raw),
   };
+}
+
+function questionSignals(
+  raw: Record<string, unknown>,
+): Pick<ForgeNotificationPayload, 'question' | 'aboutQuestion' | 'ask'> {
+  const out: Pick<ForgeNotificationPayload, 'question' | 'aboutQuestion' | 'ask'> = {};
+  if (raw.question === true) out.question = true;
+  const about = parseForgeAboutQuestion(raw.about_question ?? raw.aboutQuestion);
+  if (about) out.aboutQuestion = about;
+  const ask = parseForgeNotificationAsk(raw.ask);
+  if (ask) out.ask = ask;
+  return out;
 }
 
 const NOTIFY_CALL_NAMES = new Set([

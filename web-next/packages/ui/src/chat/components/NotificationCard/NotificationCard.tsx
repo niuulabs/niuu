@@ -10,6 +10,7 @@ import {
   NotificationKindIcon,
   notificationTone,
 } from './notificationPresentation';
+import { NotificationAnswer } from './NotificationAnswer';
 
 /** DOM id of an inline card, so `#notification-<id>` deep links land on the turn. */
 export function notificationAnchorId(notificationId: string): string {
@@ -139,6 +140,9 @@ export function NotificationCard({ notification, className }: NotificationCardPr
               </li>
             ))}
           </ul>
+        )}
+        {notificationId && (notification.question || notification.ask) && (
+          <NotificationAnswer notification={notification} />
         )}
       </div>
     </article>
