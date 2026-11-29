@@ -1487,23 +1487,23 @@ async def test_native_work_after_stop_rearms_completion_watchdog(tmp_path: Path)
         await transport.handle_claude_hook(
             {"hook_event_name": "Stop", "last_assistant_message": "first done"}
         )
-        transport._turn_max_seconds = 0.01
+        transport._stop_grace_s = 0.01
         await transport.handle_claude_hook(
             {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "next"}
         )
         assert transport._turn_done is not previous
-        await _wait_until(lambda: any(e.get("stop_reason") == "timeout" for e in events))
+        await _wait_until(lambda: any(e.get("stop_reason") == "stop_missing" for e in events))
         assert not transport.is_turn_active
     finally:
         await transport.stop()
 
 
 @pytest.mark.asyncio
-async def test_turn_max_clock_pauses_while_a_prompt_waits_for_the_human(tmp_path: Path) -> None:
+async def test_an_idle_prompt_menu_never_ends_the_turn(tmp_path: Path) -> None:
     transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
     events = await _collect_events(transport)
     try:
-        transport._turn_max_seconds = 0.4
+        transport._stop_grace_s = 0.4
         await transport.handle_claude_hook(
             {"hook_event_name": "UserPromptSubmit", "prompt": "review the diff"}
         )
@@ -1525,15 +1525,15 @@ async def test_turn_max_clock_pauses_while_a_prompt_waits_for_the_human(tmp_path
             }
         )
         [rid] = list(transport._pending_tty_prompts)
-        await asyncio.sleep(1.2)  # three times the turn's max duration
+        await asyncio.sleep(1.2)  # three times the grace, with the pane showing no work
         assert transport.is_turn_active
         assert rid in transport._pending_tty_prompts
         assert not any(e["type"] in {"result", "ask_user_resolved"} for e in events)
 
-        transport._pending_tty_prompts.clear()  # answered: the turn clock resumes
+        transport._pending_tty_prompts.clear()  # answered: idle time counts again
         resumed = time.monotonic()
-        await _wait_until(lambda: any(e.get("stop_reason") == "timeout" for e in events))
-        assert time.monotonic() - resumed >= 0.2  # the wait never counted as turn time
+        await _wait_until(lambda: any(e.get("stop_reason") == "stop_missing" for e in events))
+        assert time.monotonic() - resumed >= 0.2  # the wait never counted as idle time
         assert not transport.is_turn_active
     finally:
         await transport.stop()

@@ -70,11 +70,11 @@ requires that session's normal controlled restart.
 ## A turn with no completion signal (LEX-1670)
 
 A tmux turn normally ends with Claude's `Stop` hook, or with the idle-prompt
-recovery when a `Stop` is missing. `SKULD__TMUX_TURN_MAX_SECONDS` (3600 by default)
-bounds how long the transport waits for either. Time spent waiting on a question or
-permission menu does not count toward it.
+recovery when a `Stop` is missing. Nothing ends a turn on a clock: while the main
+pane's footer shows Claude working (`esc to interrupt`: thinking, a tool, a shell,
+compaction), the turn stays open, however long it runs.
 
-A turn can pass that bound and still be healthy. Two cases have been seen:
+A `Stop` can still go missing. Two cases have been seen:
 
 - The main agent replies and then waits on background agents. Claude sends no `Stop`
   while it waits.
@@ -82,20 +82,33 @@ A turn can pass that bound and still be healthy. Two cases have been seen:
   correlate long pasted prompts. After `/clear` changed Claude's session id, such a
   broker treated every main-pane hook as a sub-agent's.
 
-When the bound is reached, the turn ends with `stop_reason: timeout` and
-`is_error: false`. It carries the last message it displayed (MessageDisplay), or
-else the reply the terminal shows. It is never an empty error result: that used to
-replace the reply in the Forge conversation with "The agent stopped with an error."
+So the transport checks the footer once per `SKULD__TMUX_PANE_POLL_INTERVAL_SECONDS`.
+When it has shown Claude idle for `SKULD__TMUX_STOP_GRACE_SECONDS` (120 by default,
+longer than the minute after which Claude sends its own `idle_prompt`), the turn ends
+with `stop_reason: stop_missing` and `is_error: false`. Time spent waiting on a
+question or permission menu never counts as idle. A pane that cannot be captured
+counts as working, with an error log: only a terminal that shows Claude idle ends
+the turn.
 
-The hit is loud in two ways:
+The turn carries the last message it displayed (MessageDisplay), or else the reply
+the terminal shows. It is never an empty error result: that used to replace the
+reply in the Forge conversation with "The agent stopped with an error."
 
+The missing signal is loud in three ways:
+
+- it is counted as degraded on `skuld.tmux.stop_missing`;
 - an error-level log line naming the knob;
-- a durable `system` frame with `subtype: turn_cap_reached`, plus `knob`,
-  `turn_max_seconds` and `had_text`, which you can count in the session log.
+- a durable `system` frame with `subtype: turn_stop_missing`, plus `knob`,
+  `stop_grace_seconds`, `idle_seconds` and `had_text`, which you can count in the
+  session log.
 
 If a `Stop` arrives later with the same text, it is dropped as an echo. If it
 carries new text, that text is recorded as well. Only a `StopFailure` (an API error)
 or the process exiting still ends a turn as an error.
+
+The one-hour `SKULD__TMUX_TURN_MAX_SECONDS` this replaces ended healthy work: on
+2026-11-29 a boiler design turn ran 1 h 43 min of back-to-back SolidCraft builds and
+renders, and was ended as a timeout at the hour while the agent kept going.
 
 ### Stale tmux sessions are never adopted
 

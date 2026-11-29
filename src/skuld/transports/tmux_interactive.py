@@ -125,11 +125,20 @@ _KEY_ALIASES = {
 # PermissionRequest hook still fires, but only the question menu is on screen.
 _NO_GATE_PERMISSION_MODES = frozenset({"auto", "bypassPermissions"})
 
-#: The env knob (and constructor kwarg ``turn_max_seconds``) bounding how long a turn
-#: may run without a completion signal before Forge stops waiting for it.
-TURN_MAX_SECONDS_ENV = "SKULD__TMUX_TURN_MAX_SECONDS"
-#: ``system`` frame subtype recording that a turn reached that bound.
-TURN_CAP_SUBTYPE = "turn_cap_reached"
+#: The env knob (and constructor kwarg ``stop_grace_s``): how long the terminal must show
+#: Claude idle, with no completion signal, before the turn is ended without one. It is
+#: never how long a turn may work: while Claude shows it is working, the turn stays open.
+STOP_GRACE_SECONDS_ENV = "SKULD__TMUX_STOP_GRACE_SECONDS"
+#: ``system`` frame subtype recording that a turn ended without its completion signal.
+STOP_MISSING_SUBTYPE = "turn_stop_missing"
+#: ``stop_reason`` of a turn ended that way.
+STOP_MISSING_REASON = "stop_missing"
+#: The degraded-path name such a turn is counted under (``niuu.cap_telemetry``).
+STOP_MISSING_PATH = "skuld.tmux.stop_missing"
+#: Claude Code's footer while a turn is in progress (thinking, a tool, a shell, compaction).
+_WORKING_FOOTER = "esc to interrupt"
+#: Bottom rows that hold the spinner, the composer box and the status footer.
+_FOOTER_ROWS = 8
 #: tmux session option recording which broker binding (hook URL + secret) its Claude uses.
 HOOK_BINDING_OPTION = "@skuld_hook_binding"
 #: ``system`` frame subtype recording that a stale tmux session was replaced at start.
@@ -384,7 +393,7 @@ class TmuxInteractiveTransport(CLITransport):
         resume_session_id: str = "",
         turn_idle_timeout_s: float | None = None,
         turn_no_output_timeout_s: float | None = None,
-        turn_max_seconds: float | None = None,
+        stop_grace_s: float | None = None,
         pane_poll_interval_s: float | None = None,
         frame_interval_s: float | None = None,
         model_gateway_url: str = "",
@@ -470,7 +479,9 @@ class TmuxInteractiveTransport(CLITransport):
         self._turn_no_output_timeout_s = self._float_env(
             "SKULD__TMUX_TURN_NO_OUTPUT_TIMEOUT_SECONDS", turn_no_output_timeout_s, 30.0
         )
-        self._turn_max_seconds = self._float_env(TURN_MAX_SECONDS_ENV, turn_max_seconds, 3600.0)
+        # Claude sends its own idle_prompt notification after a minute at the prompt; the
+        # grace leaves it room to end the turn first, from native evidence.
+        self._stop_grace_s = self._float_env(STOP_GRACE_SECONDS_ENV, stop_grace_s, 120.0)
         self._pane_poll_interval_s = self._float_env(
             "SKULD__TMUX_PANE_POLL_INTERVAL_SECONDS", pane_poll_interval_s, 1.0
         )
@@ -1756,11 +1767,11 @@ class TmuxInteractiveTransport(CLITransport):
             last = self._last_result or {}
             if (
                 not self._turn_active
-                and last.get("stop_reason") == "timeout"
+                and last.get("stop_reason") == STOP_MISSING_REASON
                 and self._normalize_prompt(self._coerce_str(payload.get("last_assistant_message")))
                 == self._normalize_prompt(str(last.get("result") or ""))
             ):
-                # The capped turn already carried this exact text.
+                # The turn ended without its Stop already carried this exact text.
                 return True
             if (
                 not self._turn_active
@@ -4588,42 +4599,63 @@ class TmuxInteractiveTransport(CLITransport):
             await self._emit_synthetic_delta(delta)
 
     async def _watch_turn_completion(self, done: asyncio.Event) -> None:
-        # Time a human spends on a pending question or permission is not turn time: the
-        # native CLI is blocked on its menu, and ending the turn would drop the only
-        # answerable record of that menu (and report the session idle) while it waits.
-        waited = 0.0
-        waiting_since: float | None = None
+        # A turn lasts as long as Claude works on it: there is no clock on it. What this
+        # watches for is a completion signal that never comes (a Stop the transport could
+        # not attribute, a main agent idle while background agents run): the terminal
+        # shows Claude idle, yet the turn is still open. Time a human spends on a pending
+        # question or permission is not idle time: the native CLI is blocked on its menu,
+        # and ending the turn would drop the only answerable record of that menu.
+        idle_since: float | None = None
+        next_check = 0.0
+        check_every = min(self._pane_poll_interval_s, self._stop_grace_s)
         try:
             while not done.is_set():
                 now = time.monotonic()
                 if self._pending_tty_prompts:
-                    if waiting_since is None:
-                        waiting_since = now
+                    idle_since = None
                     await asyncio.sleep(0.2)
                     continue
-                if waiting_since is not None:
-                    waited += now - waiting_since
-                    waiting_since = None
-                if self._hook_events_enabled:
-                    if now - self._turn_started_at - waited >= self._turn_max_seconds:
-                        await self._finish_capped_hook_turn()
+                if not self._hook_events_enabled:
+                    if self._turn_last_output_at is not None:
+                        if now - self._turn_last_output_at >= self._turn_idle_timeout_s:
+                            await self._finish_synthetic_turn(reason="terminal_idle")
+                            return
+                    elif now - self._turn_started_at >= self._turn_no_output_timeout_s:
+                        await self._finish_synthetic_turn(reason="no_terminal_output")
                         return
-                    await asyncio.sleep(0.2)
-                    continue
-                if self._turn_last_output_at is not None:
-                    if now - self._turn_last_output_at >= self._turn_idle_timeout_s:
-                        await self._finish_synthetic_turn(reason="terminal_idle")
-                        return
-                elif now - self._turn_started_at >= self._turn_no_output_timeout_s:
-                    await self._finish_synthetic_turn(reason="no_terminal_output")
-                    return
-                if now - self._turn_started_at - waited >= self._turn_max_seconds:
-                    await self._report_turn_cap(had_text=None)
-                    await self._finish_synthetic_turn(reason="timeout")
+                if now >= next_check:
+                    next_check = now + check_every
+                    if await self._claude_shows_working():
+                        idle_since = None
+                    elif idle_since is None:
+                        idle_since = now
+                if idle_since is not None and now - idle_since >= self._stop_grace_s:
+                    await self._finish_unsignalled_turn(idle_for=now - idle_since)
                     return
                 await asyncio.sleep(0.2)
         except asyncio.CancelledError:
             raise
+
+    async def _claude_shows_working(self) -> bool:
+        """Whether the main pane's footer says a turn is in progress.
+
+        A capture that fails says nothing about Claude, so it counts as working: the turn
+        stays open, and a session whose tmux is gone ends through the process-exit path.
+        """
+        result = await self._run_tmux(
+            "capture-pane", "-p", "-t", self._target_pane(None), check=False
+        )
+        if result.returncode != 0:
+            logger.error(
+                "tmux capture-pane failed (rc=%s) while checking whether Claude is still "
+                "working; keeping the turn open: %s",
+                result.returncode,
+                (result.stderr or "").strip(),
+            )
+            return True
+        rows = self._normalize_terminal_rows(_without_side_panel(result.stdout or ""))
+        footer = [row for row in rows if row.strip()][-_FOOTER_ROWS:]
+        return any(_WORKING_FOOTER in row.lower() for row in footer)
 
     def _estimate_model_usage(self, *, in_chars: int, out_chars: int) -> dict:
         """BUG-2: best-effort token estimate so a COMPLETED tmux turn advances
@@ -4641,28 +4673,29 @@ class TmuxInteractiveTransport(CLITransport):
             }
         }
 
-    async def _report_turn_cap(self, *, had_text: bool | None) -> None:
-        """Make a turn_max_seconds hit loud: an error log and a durable system frame.
+    async def _report_missing_stop(self, *, idle_for: float, had_text: bool) -> None:
+        """Make a turn ended without its completion signal loud: counted, logged at error
+        level and recorded as a durable system frame.
 
-        The cap only stops Forge waiting for a turn whose end it never saw; it does not
-        mean the agent failed, so the turn itself is not marked as an error.
+        Claude is idle, so the agent did not fail and the turn is not marked as an error;
+        what failed is the signal, which is why it is counted.
         """
-        logger.error(
-            "tmux turn reached turn_max_seconds (%.0f s) without a completion signal; "
-            "ending it as a timeout. Raise SKULD__TMUX_TURN_MAX_SECONDS if turns run "
-            "longer, and check the terminal: the agent may still be working.",
-            self._turn_max_seconds,
+        record_degraded(
+            STOP_MISSING_PATH,
+            f"Claude has shown idle for {idle_for:.1f} s with no Stop for this turn; ending "
+            f"it from the terminal. {STOP_GRACE_SECONDS_ENV} sets how long to wait first.",
         )
-        event: dict[str, Any] = {
-            "type": "system",
-            "subtype": TURN_CAP_SUBTYPE,
-            "knob": TURN_MAX_SECONDS_ENV,
-            "turn_max_seconds": self._turn_max_seconds,
-            "metadata": {"source": "tmux_interactive"},
-        }
-        if had_text is not None:
-            event["had_text"] = had_text
-        await self._emit(event)
+        await self._emit(
+            {
+                "type": "system",
+                "subtype": STOP_MISSING_SUBTYPE,
+                "knob": STOP_GRACE_SECONDS_ENV,
+                "stop_grace_seconds": self._stop_grace_s,
+                "idle_seconds": round(idle_for, 1),
+                "had_text": had_text,
+                "metadata": {"source": "tmux_interactive"},
+            }
+        )
 
     def _displayed_turn_text(self) -> str:
         """The last message this turn displayed (or is still flushing), if any."""
@@ -4672,23 +4705,26 @@ class TmuxInteractiveTransport(CLITransport):
         displayed = [text.strip() for text in self._turn_displayed_texts if text.strip()]
         return displayed[-1] if displayed else ""
 
-    async def _finish_capped_hook_turn(self) -> None:
-        """End a hook-mode turn that saw no Stop within turn_max_seconds, keeping its text.
+    async def _finish_unsignalled_turn(self, *, idle_for: float) -> None:
+        """End a turn Claude is idle on but never signalled, keeping its text.
 
-        A Stop can be missing for long, healthy turns: the main agent waiting on
-        background agents, or a Stop the transport could not attribute. The turn ends
-        with the last message it displayed, or else what the terminal shows, never with
-        an empty error that replaces the agent's reply.
+        The turn ends with the last message it displayed, or else what the terminal shows,
+        never with an empty error that replaces the agent's reply.
         """
         if not self._turn_active:
+            return
+        if not self._hook_events_enabled:
+            content = (await self._capture_turn_text()) or self._turn_last_clean_text
+            await self._report_missing_stop(idle_for=idle_for, had_text=bool(content))
+            await self._finish_synthetic_turn(reason=STOP_MISSING_REASON)
             return
         content = (
             self._displayed_turn_text()
             or await self._capture_turn_text()
             or self._turn_last_clean_text
         )
-        await self._report_turn_cap(had_text=bool(content))
-        await self._finish_hook_turn(content=content, reason="timeout")
+        await self._report_missing_stop(idle_for=idle_for, had_text=bool(content))
+        await self._finish_hook_turn(content=content, reason=STOP_MISSING_REASON)
 
     async def _finish_synthetic_turn(self, *, reason: str, is_error: bool = False) -> None:
         if not self._turn_active:

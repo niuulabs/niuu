@@ -1,16 +1,24 @@
-"""LEX-1670: a tmux turn that reaches turn_max_seconds keeps the agent's reply.
+"""A tmux turn ends when Claude stops working, never on a clock.
 
-On 2026-10-29/30 the Forge conversation recorded "The agent stopped with an error."
-for healthy sessions while their terminals showed a complete reply: the hook-mode
-watchdog ended any turn without a Stop hook after an hour with an EMPTY error result.
-A Stop goes missing in two real ways: the main agent waits on background agents after
-replying (lexi-macos), or the Stop is not attributed to the main pane (a broker from
-before #1072 after /clear, niuu-consolidation). The cap now ends the turn with the text
-it displayed (or the terminal shows), not as an error, and says so loudly.
+LEX-1670 (2026-10-29/30): the hook-mode watchdog ended any turn without a Stop hook
+after an hour with an EMPTY error result, so the Forge conversation read "The agent
+stopped with an error." while the terminal showed a complete reply. A Stop goes missing
+in two real ways: the main agent waits on background agents after replying
+(lexi-macos), or the Stop is not attributed to the main pane (a broker from before
+#1072 after /clear, niuu-consolidation).
+
+2026-11-28/29: the same hour still ended healthy work. A boiler design turn ran 1 h 43
+min of back-to-back SolidCraft builds, renders and Stokk uploads; at 60 minutes Skuld
+ended it as a timeout while the agent kept going, and the owner asked "Still going?".
+
+So nothing ends a turn while Claude's footer says it is working. A turn whose Stop never
+comes ends once the terminal has shown Claude idle for the grace period, with the text
+it displayed, not as an error, and counted as a degraded completion signal.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,8 +26,14 @@ from uuid import uuid4
 
 import pytest
 
+from niuu.cap_telemetry import degraded_counts
 from niuu.domain.transcript_rebuild import rebuild_turns
-from skuld.transports.tmux_interactive import TURN_CAP_SUBTYPE, TURN_MAX_SECONDS_ENV
+from skuld.transports.tmux_interactive import (
+    STOP_GRACE_SECONDS_ENV,
+    STOP_MISSING_PATH,
+    STOP_MISSING_SUBTYPE,
+    _TmuxResult,
+)
 from tests.test_skuld.test_tmux_interactive_transport import (
     FakeTmuxInteractiveTransport,
     _collect_events,
@@ -34,8 +48,8 @@ def _results(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [e for e in events if e["type"] == "result"]
 
 
-def _cap_frames(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [e for e in events if e["type"] == "system" and e.get("subtype") == TURN_CAP_SUBTYPE]
+def _missing_stop_frames(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [e for e in events if e["type"] == "system" and e.get("subtype") == STOP_MISSING_SUBTYPE]
 
 
 async def _turn_waiting_on_a_background_agent(transport: FakeTmuxInteractiveTransport) -> None:
@@ -64,11 +78,11 @@ async def _turn_waiting_on_a_background_agent(transport: FakeTmuxInteractiveTran
 
 
 @pytest.mark.asyncio
-async def test_capped_turn_keeps_the_displayed_reply_and_is_not_an_error(tmp_path: Path) -> None:
+async def test_an_unsignalled_idle_turn_keeps_its_reply_and_is_not_an_error(tmp_path: Path) -> None:
     transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
     events = await _collect_events(transport)
     try:
-        transport._turn_max_seconds = 0.05
+        transport._stop_grace_s = 0.05
         await _turn_waiting_on_a_background_agent(transport)
 
         await _wait_until(lambda: bool(_results(events)))
@@ -76,9 +90,9 @@ async def test_capped_turn_keeps_the_displayed_reply_and_is_not_an_error(tmp_pat
         (result,) = _results(events)
         assert result["result"] == REPLY
         assert result["is_error"] is False
-        assert result["stop_reason"] == "timeout"
-        (cap,) = _cap_frames(events)
-        assert cap["knob"] == TURN_MAX_SECONDS_ENV and cap["had_text"] is True
+        assert result["stop_reason"] == "stop_missing"
+        (missing,) = _missing_stop_frames(events)
+        assert missing["knob"] == STOP_GRACE_SECONDS_ENV and missing["had_text"] is True
         assert not transport.is_turn_active
         # The reply was already streamed by MessageDisplay: no twin assistant frame.
         texts = [
@@ -94,7 +108,9 @@ async def test_capped_turn_keeps_the_displayed_reply_and_is_not_an_error(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_capped_turn_falls_back_to_the_terminal_text(tmp_path: Path, monkeypatch) -> None:
+async def test_an_unsignalled_idle_turn_falls_back_to_the_terminal_text(
+    tmp_path: Path, monkeypatch
+) -> None:
     transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
     events = await _collect_events(transport)
 
@@ -103,7 +119,7 @@ async def test_capped_turn_falls_back_to_the_terminal_text(tmp_path: Path, monke
 
     monkeypatch.setattr(transport, "_capture_turn_text", screen)
     try:
-        transport._turn_max_seconds = 0.05
+        transport._stop_grace_s = 0.05
         await transport.handle_claude_hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"})
 
         await _wait_until(lambda: bool(_results(events)))
@@ -116,38 +132,38 @@ async def test_capped_turn_falls_back_to_the_terminal_text(tmp_path: Path, monke
 
 
 @pytest.mark.asyncio
-async def test_capped_turn_without_any_text_is_still_not_an_error(tmp_path: Path) -> None:
+async def test_an_idle_turn_without_any_text_is_still_not_an_error(tmp_path: Path) -> None:
     transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
     events = await _collect_events(transport)
     try:
-        transport._turn_max_seconds = 0.05
+        transport._stop_grace_s = 0.05
         await transport.handle_claude_hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"})
 
         await _wait_until(lambda: bool(_results(events)))
 
         (result,) = _results(events)
         assert result["is_error"] is False and result["result"] == ""
-        assert _cap_frames(events)[0]["had_text"] is False
+        assert _missing_stop_frames(events)[0]["had_text"] is False
     finally:
         await transport.stop()
 
 
 @pytest.mark.asyncio
-async def test_a_late_stop_after_the_cap(tmp_path: Path) -> None:
+async def test_a_late_stop_after_the_turn_ended_without_one(tmp_path: Path) -> None:
     transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
     events = await _collect_events(transport)
     try:
-        transport._turn_max_seconds = 0.05
+        transport._stop_grace_s = 0.05
         await _turn_waiting_on_a_background_agent(transport)
         await _wait_until(lambda: bool(_results(events)))
 
-        # The same reply again: already carried by the capped turn.
+        # The same reply again: already carried by the turn that ended without it.
         await transport.handle_claude_hook(
             {"hook_event_name": "Stop", "last_assistant_message": REPLY}
         )
         assert len(_results(events)) == 1
 
-        # The agent said more after the cap: that text is kept too.
+        # The agent said more afterwards: that text is kept too.
         await transport.handle_claude_hook(
             {"hook_event_name": "Stop", "last_assistant_message": "Background agent done."}
         )
@@ -168,6 +184,114 @@ async def test_a_real_stop_failure_is_still_an_error(tmp_path: Path) -> None:
         (result,) = _results(events)
         assert result["is_error"] is True
         assert result["result"] == "API Error: 529 overloaded"
+    finally:
+        await transport.stop()
+
+
+WORKING = (
+    "● Bash(solidcraft-cli run build/class-a-boiler.v7.json)\n"
+    "  Running 1 shell command · 52m 10s…\n"
+    "✶ Sautéing… (52m 44s · ↓ 915 tokens)\n"
+    "──────────────\n"
+    "❯ \n"
+    "──────────────\n"
+    "  ⏵⏵ bypass permissions on · 1 shell · esc to interrupt · ↓ to manage\n"
+)
+IDLE = (
+    "● Master assembly v7 built (42 occurrences).\n"
+    "✻ Cogitated for 6s · done 2:00 AM · 1 shell still running\n"
+    "──────────────\n"
+    "❯ \n"
+    "──────────────\n"
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_stays_open_while_claude_shows_it_is_working(tmp_path: Path) -> None:
+    transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
+    events = await _collect_events(transport)
+    transport.capture_stdout = WORKING
+    before = degraded_counts().get(STOP_MISSING_PATH, 0)
+    try:
+        transport._stop_grace_s = 0.05
+        await transport.handle_claude_hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"})
+
+        await asyncio.sleep(0.6)  # twelve times the grace, all of it working
+        assert transport.is_turn_active
+        assert not _results(events)
+
+        transport.capture_stdout = IDLE
+        await _wait_until(lambda: bool(_results(events)))
+
+        (result,) = _results(events)
+        assert result["stop_reason"] == "stop_missing" and result["is_error"] is False
+        assert degraded_counts().get(STOP_MISSING_PATH, 0) == before + 1
+        (missing,) = _missing_stop_frames(events)
+        assert missing["idle_seconds"] >= 0
+    finally:
+        await transport.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_working_ends_the_turn_normally(tmp_path: Path) -> None:
+    transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
+    events = await _collect_events(transport)
+    transport.capture_stdout = WORKING
+    try:
+        transport._stop_grace_s = 0.05
+        await transport.handle_claude_hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"})
+        await asyncio.sleep(0.3)
+        await transport.handle_claude_hook(
+            {"hook_event_name": "Stop", "last_assistant_message": REPLY}
+        )
+
+        (result,) = _results(events)
+        assert result["stop_reason"] == "stop" and result["result"] == REPLY
+        assert not _missing_stop_frames(events)
+    finally:
+        await transport.stop()
+
+
+@pytest.mark.asyncio
+async def test_the_footer_text_only_counts_in_the_footer(tmp_path: Path) -> None:
+    """A reply that quotes the footer, scrolled above an idle prompt, is not work."""
+    transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
+    events = await _collect_events(transport)
+    quoted = "● Claude shows 'esc to interrupt' while it works.\n" + "\n".join(
+        f"  line {n}" for n in range(12)
+    )
+    transport.capture_stdout = quoted + "\n" + IDLE
+    try:
+        transport._stop_grace_s = 0.05
+        await transport.handle_claude_hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"})
+
+        await _wait_until(lambda: bool(_results(events)))
+        assert _results(events)[0]["stop_reason"] == "stop_missing"
+    finally:
+        await transport.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_capture_keeps_the_turn_open(tmp_path: Path, monkeypatch) -> None:
+    """A pane that cannot be read says nothing about Claude: it is never taken as idle."""
+    transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
+    events = await _collect_events(transport)
+    fake_run = transport._run_tmux
+
+    async def failing_capture(*args: str, **kwargs: Any) -> _TmuxResult:
+        if args and args[0] == "capture-pane":
+            return _TmuxResult(1, "", "no server running")
+        return await fake_run(*args, **kwargs)
+
+    monkeypatch.setattr(transport, "_run_tmux", failing_capture)
+    try:
+        transport._stop_grace_s = 0.05
+        await transport.handle_claude_hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"})
+
+        await asyncio.sleep(0.4)
+        assert transport.is_turn_active
+        assert not _results(events)
     finally:
         await transport.stop()
 
@@ -202,7 +326,7 @@ async def test_replayed_background_agent_wait_shows_the_reply(tmp_path: Path) ->
     transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
     events = await _collect_events(transport)
     try:
-        transport._turn_max_seconds = 0.05
+        transport._stop_grace_s = 0.05
         await _turn_waiting_on_a_background_agent(transport)
         await _wait_until(lambda: bool(_results(events)))
     finally:
