@@ -308,6 +308,15 @@
   z-index: 12;
   padding: var(--space-2) var(--space-6);
   flex-shrink: 0;
+  /* An open question, a plan and the composer never take more than this share of the chat: the
+     conversation keeps the rest. A percentage of the chat's own height (not of the viewport, whose
+     page header can take a third of a phone): it applies only where the chat has a definite
+     height, and is no limit at all where it grows with its content. */
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 62%;
+  box-sizing: border-box;
   background: linear-gradient(
     to top,
     color-mix(in srgb, var(--color-bg-primary) 100%, transparent) 72%,
@@ -318,10 +327,23 @@
 
 .niuu-chat-input-area-inner {
   max-width: 56rem;
+  width: 100%;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+  min-height: 0;
+}
+
+/* What sits beside the question list (permissions, the plan, the composer) keeps its size; the
+   question list gives way and scrolls inside itself. */
+.niuu-chat-input-area-inner > * {
+  flex-shrink: 0;
+}
+
+.niuu-chat-input-area-inner > .niuu-chat-request-list {
+  flex: 0 1 auto;
+  min-height: 7rem;
 }
 
 .niuu-chat-request-list {
@@ -330,6 +352,7 @@
   gap: var(--space-2);
   max-height: 45dvh;
   overflow-y: auto;
+  overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--color-border) transparent;
 }
