@@ -3129,3 +3129,84 @@
   overflow: visible;
   opacity: 1;
 }
+
+/* ── A phone: the header is one slim bar ──
+   Back, the session's name, its views as icons and More, on one line, so the conversation keeps
+   most of the screen. The toolbar's toggles are in More (see PHONE_HEADER_QUERY). */
+.niuu-live-session__phone-back {
+  display: none;
+}
+@media (max-width: 480px) {
+  .niuu-live-session__header {
+    min-height: 44px;
+    padding: 2px 6px 2px 4px;
+  }
+  .niuu-live-session__head-top {
+    flex-wrap: nowrap;
+    gap: 6px;
+    min-width: 0;
+    width: 100%;
+  }
+  .niuu-live-session__phone-back {
+    display: inline-flex;
+    justify-content: center;
+    min-width: 26px;
+    height: 40px;
+  }
+  .niuu-live-session__phone-back svg {
+    width: 20px;
+    height: 20px;
+  }
+  .niuu-live-session__head-title {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .niuu-live-session__identity {
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+  .niuu-live-session__title {
+    min-width: 0;
+    max-width: none;
+    overflow: hidden;
+    font-size: 14px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .niuu-live-session__project,
+  .niuu-live-session__handle {
+    display: none;
+  }
+  .niuu-live-session__head-top > .niuu-live-session__tabs {
+    flex: 0 0 auto;
+    gap: 0;
+    margin: 0;
+    padding: 2px;
+  }
+  .niuu-live-session__head-top > .niuu-live-session__tabs .niuu-live-session__tab {
+    gap: 0;
+    min-width: 28px;
+    min-height: 0;
+    height: 32px;
+    padding: 0 5px;
+    justify-content: center;
+  }
+  .niuu-live-session__head-top > .niuu-live-session__tabs + .niuu-live-session__toolbar {
+    padding-left: 0;
+  }
+  .niuu-live-session__head-top .niuu-live-session__tab-label {
+    display: none;
+  }
+  .niuu-live-session__head-top > .niuu-live-session__toolbar {
+    flex: 0 0 auto;
+    width: auto;
+    margin-left: 0;
+    padding-left: 0;
+    gap: 2px;
+    overflow: visible;
+  }
+  .niuu-live-session__head-top .niuu-live-session__toolbar-button {
+    min-width: 32px;
+    height: 36px;
+  }
+}

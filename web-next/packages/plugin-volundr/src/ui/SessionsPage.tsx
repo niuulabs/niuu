@@ -2155,6 +2155,11 @@ export function SessionsPage() {
                   onRoomWorkers={handleRoomWorkers}
                   workersInList
                   onDockOpenChange={setDockOpen}
+                  onBackToSessions={() => {
+                    setSelectedSessionId(null);
+                    setOpenProjectId(null);
+                    void navigate({ to: '/volundr/sessions' });
+                  }}
                   onBackToUnread={
                     filter === 'unread'
                       ? () => {
