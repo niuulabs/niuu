@@ -80,9 +80,39 @@ function ProjectSettingsForm({
     if (updated) setFolder(updated.workspace_path ?? trimmedFolder);
   }
 
+  /**
+   * Every Forge that holds the project keeps its own copy under the same id, and the project
+   * stays listed while any copy is active. So archive every active copy, not just this one.
+   */
   async function archive() {
-    const updated = await apply('archive', { status: 'archived' });
-    if (updated) onArchived();
+    setBusy('archive');
+    setError(null);
+    try {
+      const copies = (await volundr.getProjects()).filter(
+        (project) => project.id === current.id && project.status === 'active',
+      );
+      const failed = (
+        await Promise.all(
+          copies.map((copy) =>
+            volundr.updateProject(copy, { status: 'archived' }).then(
+              () => null,
+              (cause: unknown) =>
+                `${copy.instance_name ?? copy.instance_id ?? 'a host'}: ${errorText(cause)}`,
+            ),
+          ),
+        )
+      ).filter((failure): failure is string => failure !== null);
+      await queryClient.invalidateQueries({ queryKey: ['volundr', 'projects'] });
+      if (failed.length > 0) {
+        setError(`Could not archive the project on ${failed.join('; ')}`);
+        return;
+      }
+      onArchived();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(null);
+    }
   }
 
   const connected = current.workspace_path
