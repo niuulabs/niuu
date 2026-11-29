@@ -296,6 +296,28 @@ async def test_a_failed_capture_keeps_the_turn_open(tmp_path: Path, monkeypatch)
         await transport.stop()
 
 
+@pytest.mark.asyncio
+async def test_frames_the_pane_already_produces_need_no_extra_capture(tmp_path: Path) -> None:
+    """While the pane repaints, its frames carry the footer: the watchdog adds no tmux calls."""
+    transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
+    events = await _collect_events(transport)
+    working = transport._normalize_terminal_rows(WORKING)
+    try:
+        transport._stop_grace_s = 0.3
+        await transport.handle_claude_hook({"hook_event_name": "UserPromptSubmit", "prompt": "go"})
+        before = sum(1 for args, _ in transport.commands if args[:1] == ("capture-pane",))
+
+        for _ in range(10):  # a second of repaints, three grace periods
+            transport._observe_footer(transport._target_pane(None), working)
+            await asyncio.sleep(0.1)
+
+        after = sum(1 for args, _ in transport.commands if args[:1] == ("capture-pane",))
+        assert after == before
+        assert transport.is_turn_active and not _results(events)
+    finally:
+        await transport.stop()
+
+
 def _log(session_id, events: list[dict[str, Any]]) -> list[SessionLogEntry]:
     """Durable rows as the broker writes them (one per transport frame)."""
     start = datetime(2026, 10, 29, 10, 25, tzinfo=UTC)

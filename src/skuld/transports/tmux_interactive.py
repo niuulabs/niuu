@@ -692,6 +692,10 @@ class TmuxInteractiveTransport(CLITransport):
 
         self._turn_active = False
         self._turn_started_at = 0.0
+        # What the main pane's footer last said (see _observe_footer): when it first
+        # showed Claude idle, and when the pane was last read at all.
+        self._pane_idle_since: float | None = None
+        self._pane_seen_at = 0.0
         self._turn_last_output_at: float | None = None
         self._turn_stream_started = False
         self._turn_buffer: list[str] = []
@@ -1378,6 +1382,7 @@ class TmuxInteractiveTransport(CLITransport):
         self._turn_done = asyncio.Event()
         self._turn_active = True
         self._turn_started_at = time.monotonic()
+        self._pane_idle_since = None
         self._turn_last_output_at = None
         self._turn_stream_started = False
         self._turn_buffer = []
@@ -4525,6 +4530,9 @@ class TmuxInteractiveTransport(CLITransport):
         if snapshot.returncode != 0:
             return None
         rows = self._normalize_terminal_rows(snapshot.stdout)
+        self._observe_footer(
+            pane.pane_id, self._normalize_terminal_rows(_without_side_panel(snapshot.stdout))
+        )
         seq = self._pane_sequences.get(pane.pane_id, 0) + 1
         self._pane_sequences[pane.pane_id] = seq
         return {
@@ -4605,14 +4613,14 @@ class TmuxInteractiveTransport(CLITransport):
         # shows Claude idle, yet the turn is still open. Time a human spends on a pending
         # question or permission is not idle time: the native CLI is blocked on its menu,
         # and ending the turn would drop the only answerable record of that menu.
-        idle_since: float | None = None
-        next_check = 0.0
-        check_every = min(self._pane_poll_interval_s, self._stop_grace_s)
+        #
+        # The footer is read from the frames the pane already produces as it repaints;
+        # only a pane that has stayed quiet for a whole grace period is captured again.
         try:
             while not done.is_set():
                 now = time.monotonic()
                 if self._pending_tty_prompts:
-                    idle_since = None
+                    self._pane_idle_since = None
                     await asyncio.sleep(0.2)
                     continue
                 if not self._hook_events_enabled:
@@ -4623,28 +4631,39 @@ class TmuxInteractiveTransport(CLITransport):
                     elif now - self._turn_started_at >= self._turn_no_output_timeout_s:
                         await self._finish_synthetic_turn(reason="no_terminal_output")
                         return
-                if now >= next_check:
-                    next_check = now + check_every
-                    if await self._claude_shows_working():
-                        idle_since = None
-                    elif idle_since is None:
-                        idle_since = now
+                idle_since = self._pane_idle_since
                 if idle_since is not None and now - idle_since >= self._stop_grace_s:
                     await self._finish_unsignalled_turn(idle_for=now - idle_since)
                     return
+                if now - max(self._turn_started_at, self._pane_seen_at) >= self._stop_grace_s:
+                    await self._read_footer()
                 await asyncio.sleep(0.2)
         except asyncio.CancelledError:
             raise
 
-    async def _claude_shows_working(self) -> bool:
-        """Whether the main pane's footer says a turn is in progress.
+    def _observe_footer(self, pane_id: str, rows: list[str]) -> None:
+        """Record whether the main pane's footer says a turn is in progress."""
+        if pane_id != self._target_pane(None):
+            return
+        now = time.monotonic()
+        self._pane_seen_at = now
+        footer = [row for row in rows if row.strip()][-_FOOTER_ROWS:]
+        if any(_WORKING_FOOTER in row.lower() for row in footer):
+            self._pane_idle_since = None
+            return
+        if self._pane_idle_since is None:
+            self._pane_idle_since = now
 
-        A capture that fails says nothing about Claude, so it counts as working: the turn
-        stays open, and a session whose tmux is gone ends through the process-exit path.
+    async def _read_footer(self) -> None:
+        """Read the main pane once, when it has produced no frame for a grace period.
+
+        A capture that fails says nothing about Claude, so it is not taken as idle: the
+        turn stays open, and a session whose tmux is gone ends through the process-exit
+        path.
         """
-        result = await self._run_tmux(
-            "capture-pane", "-p", "-t", self._target_pane(None), check=False
-        )
+        target = self._target_pane(None)
+        self._pane_seen_at = time.monotonic()
+        result = await self._run_tmux("capture-pane", "-p", "-t", target, check=False)
         if result.returncode != 0:
             logger.error(
                 "tmux capture-pane failed (rc=%s) while checking whether Claude is still "
@@ -4652,10 +4671,9 @@ class TmuxInteractiveTransport(CLITransport):
                 result.returncode,
                 (result.stderr or "").strip(),
             )
-            return True
+            return
         rows = self._normalize_terminal_rows(_without_side_panel(result.stdout or ""))
-        footer = [row for row in rows if row.strip()][-_FOOTER_ROWS:]
-        return any(_WORKING_FOOTER in row.lower() for row in footer)
+        self._observe_footer(target, rows)
 
     def _estimate_model_usage(self, *, in_chars: int, out_chars: int) -> dict:
         """BUG-2: best-effort token estimate so a COMPLETED tmux turn advances

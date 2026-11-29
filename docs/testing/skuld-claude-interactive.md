@@ -82,8 +82,9 @@ A `Stop` can still go missing. Two cases have been seen:
   correlate long pasted prompts. After `/clear` changed Claude's session id, such a
   broker treated every main-pane hook as a sub-agent's.
 
-So the transport checks the footer once per `SKULD__TMUX_PANE_POLL_INTERVAL_SECONDS`.
-When it has shown Claude idle for `SKULD__TMUX_STOP_GRACE_SECONDS` (120 by default,
+So the transport reads the footer from the frames the pane already produces as it
+repaints, and captures the pane itself only after it has been quiet for a whole grace
+period. When the footer has shown Claude idle for `SKULD__TMUX_STOP_GRACE_SECONDS` (120 by default,
 longer than the minute after which Claude sends its own `idle_prompt`), the turn ends
 with `stop_reason: stop_missing` and `is_error: false`. Time spent waiting on a
 question or permission menu never counts as idle. A pane that cannot be captured
