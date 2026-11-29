@@ -2738,11 +2738,12 @@ export function buildVolundrHttpAdapter(
       return turn;
     },
     getMessages: (sessionId) => loadMessages(sessionId),
-    sendMessage: async (sessionId, content) =>
+    sendMessage: async (sessionId, content, options) =>
       normalizeMessageDelivery(
         sessionId,
         await forgeClient.post<SessionMessageDeliveryPayload>(sessionPath(sessionId, '/messages'), {
           content,
+          ...(options?.requestId ? { request_id: options.requestId } : {}),
         }),
       ),
     subscribeMessages: (sessionId, callback) => {

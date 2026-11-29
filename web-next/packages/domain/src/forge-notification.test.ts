@@ -7,6 +7,7 @@ import {
   parseForgeNotificationLinks,
   parseForgeNotificationPayload,
   parseForgeNotificationSpeak,
+  questionReferenceNotificationId,
   severityRank,
 } from './forge-notification';
 
@@ -119,5 +120,107 @@ describe('forge notification value types', () => {
     expect(isForgeNotifyCall('notify')).toBe(false);
     expect(isForgeNotifyCall('mcp__other__notify')).toBe(false);
     expect(isForgeNotifyCall('Bash', { kind: 'info', title: 'x' })).toBe(false);
+  });
+
+  it('reads a question notice and its ask, with the client defaults for omitted flags', () => {
+    const payload = parseForgeNotificationPayload({
+      notification_id: 'n-q',
+      kind: 'decision',
+      severity: 'info',
+      title: 'Ship today or wait?',
+      question: true,
+      ask: {
+        items: [
+          {
+            id: 'when',
+            kind: 'question',
+            text: 'When should it ship?',
+            header: 'Release',
+            options: [
+              { label: 'Ship today', description: 'Low risk.', recommended: true },
+              { label: 'Wait a day' },
+              { label: 'Split it (Recommended)' },
+              { label: '  ' },
+            ],
+            default: { option: 'Wait a day', after: 'PT4H' },
+          },
+          { id: 'tag', kind: 'action', text: 'Tag the release when it is out.' },
+          { id: 'why', kind: 'question', text: 'Anything else?', allow_text: false },
+          { id: '', kind: 'question', text: 'No id' },
+          { id: 'odd', kind: 'command', text: 'Not a kind' },
+        ],
+      },
+    });
+    expect(payload?.question).toBe(true);
+    expect(payload?.ask?.items).toEqual([
+      {
+        id: 'when',
+        kind: 'question',
+        text: 'When should it ship?',
+        header: 'Release',
+        options: [
+          { label: 'Ship today', description: 'Low risk.', recommended: true },
+          { label: 'Wait a day', description: null, recommended: false },
+          { label: 'Split it (Recommended)', description: null, recommended: true },
+        ],
+        multiSelect: false,
+        allowText: true,
+        default: { option: 'Wait a day', after: 'PT4H' },
+        deadline: null,
+      },
+      {
+        id: 'tag',
+        kind: 'action',
+        text: 'Tag the release when it is out.',
+        header: null,
+        options: [],
+        multiSelect: false,
+        allowText: true,
+        default: null,
+        deadline: null,
+      },
+      {
+        id: 'why',
+        kind: 'question',
+        text: 'Anything else?',
+        header: null,
+        options: [],
+        multiSelect: false,
+        // A question without options can only be answered in words.
+        allowText: true,
+        default: null,
+        deadline: null,
+      },
+    ]);
+  });
+
+  it('reads about_question and leaves the question signals out when absent or malformed', () => {
+    const about = parseForgeNotificationPayload({
+      title: 'Answered',
+      about_question: {
+        id: 'question:host-a:0b9c6c2e-8c0e-4a39-9d8e-3f2f4f0d8a11',
+        action: 'resolved',
+      },
+    });
+    expect(about?.aboutQuestion).toEqual({
+      id: 'question:host-a:0b9c6c2e-8c0e-4a39-9d8e-3f2f4f0d8a11',
+      action: 'resolved',
+    });
+    const plain = parseForgeNotificationPayload({
+      title: 'Plain',
+      question: 'yes',
+      about_question: { id: 'q', action: 'explode' },
+      ask: { items: [] },
+    });
+    expect(plain).not.toHaveProperty('question');
+    expect(plain).not.toHaveProperty('aboutQuestion');
+    expect(plain).not.toHaveProperty('ask');
+  });
+
+  it('takes the notification id out of a question reference', () => {
+    expect(
+      questionReferenceNotificationId('question:host-a:0b9c6c2e-8c0e-4a39-9d8e-3f2f4f0d8a11'),
+    ).toBe('0b9c6c2e-8c0e-4a39-9d8e-3f2f4f0d8a11');
+    expect(questionReferenceNotificationId('notice:abc')).toBeNull();
   });
 });

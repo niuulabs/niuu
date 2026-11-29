@@ -500,8 +500,14 @@ export interface IVolundrService {
   /**
    * Send a user message into a running session. Resolves `delivered` or `pending` (accepted,
    * delivery still being retried; not confirmed); rejects with Forge's `detail` on refusal.
+   * `requestId` makes a retry the same message: Forge delivers it once, and refuses (409) the
+   * same id with different content.
    */
-  sendMessage(sessionId: string, content: string): Promise<SessionMessageDelivery>;
+  sendMessage(
+    sessionId: string,
+    content: string,
+    options?: { requestId?: string },
+  ): Promise<SessionMessageDelivery>;
   subscribeMessages(sessionId: string, callback: (message: VolundrMessage) => void): () => void;
 
   // Logs

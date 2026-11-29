@@ -2083,9 +2083,9 @@ export function createMockVolundrService(): IVolundrService {
       throw new Error(`The mock conversation has no turn ${turnId}`);
     },
     getMessages: async () => [],
-    sendMessage: async (sessionId): Promise<SessionMessageDelivery> => ({
+    sendMessage: async (sessionId, _content, options): Promise<SessionMessageDelivery> => ({
       status: 'delivered',
-      requestId: `mock-request-${Date.now()}`,
+      requestId: options?.requestId ?? `mock-request-${Date.now()}`,
       sessionId,
     }),
     subscribeMessages: () => () => {},
