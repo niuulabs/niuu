@@ -131,6 +131,8 @@ import { useMediaQuery } from './hooks/useMediaQuery';
 
 /** Matches the width below which SessionAttentionPanel.css drops the panel's column. */
 const PANEL_OVERLAY_QUERY = '(max-width: 1100px)';
+/** A phone: the header is one slim bar, and its secondary controls move into More. */
+const PHONE_HEADER_QUERY = '(max-width: 480px)';
 import {
   meshEventsFromTurns,
   participantsFromTurns,
@@ -3261,6 +3263,11 @@ export interface RoomWorkerFocus {
   onRoomWorkers?: (workers: readonly Worker[]) => void;
   /** Opened from the unread list: the header leads back to it, as Lexi's "‹ Unread". */
   onBackToUnread?: () => void;
+  /**
+   * Back to the session list. On a phone the header's slim bar carries it, so the host's own
+   * back row can give way to the conversation.
+   */
+  onBackToSessions?: () => void;
   /** The host lists the workers under the coordinator, so the chat does not repeat them. */
   workersInList?: boolean;
   /** Told when the right dock opens or closes, so the host can make room for it. */
@@ -3277,6 +3284,7 @@ export function LiveSessionDetailPage({
   onFocusWorker,
   onRoomWorkers,
   onBackToUnread,
+  onBackToSessions,
   workersInList = false,
   onDockOpenChange,
 }: {
@@ -3298,6 +3306,7 @@ export function LiveSessionDetailPage({
       onFocusWorker={onFocusWorker}
       onRoomWorkers={onRoomWorkers}
       onBackToUnread={onBackToUnread}
+      onBackToSessions={onBackToSessions}
       workersInList={workersInList}
       onDockOpenChange={onDockOpenChange}
     />
@@ -3314,6 +3323,7 @@ function LiveSessionDetailPageInner({
   onFocusWorker,
   onRoomWorkers,
   onBackToUnread,
+  onBackToSessions,
   workersInList = false,
   onDockOpenChange,
 }: {
@@ -3414,6 +3424,7 @@ function LiveSessionDetailPageInner({
   // Below this width the panel has no room for a column (SessionAttentionPanel.css), so it
   // starts closed and opens over the chat; the saved preference is for wide screens.
   const narrowScreen = useMediaQuery(PANEL_OVERLAY_QUERY);
+  const phone = useMediaQuery(PHONE_HEADER_QUERY);
   const [overlayPanelOpen, setOverlayPanelOpen] = useState(false);
   const setPanelOpen = (open: boolean) =>
     narrowScreen ? setOverlayPanelOpen(open) : setPanelVisibility(open ? 'open' : 'closed');
@@ -4258,6 +4269,59 @@ function LiveSessionDetailPageInner({
     });
   }
 
+  // On a phone the header is one bar: the toolbar's toggles, and stopping the session, are
+  // in More. Starting or restoring one stays on the bar: it is what a stopped session needs.
+  const stateActionInMenu = phone && primaryStateAction?.tone === 'critical';
+  const phoneMenuItems: MoreMenuItem[] = [];
+  if (phone) {
+    for (const port of previewPorts) {
+      phoneMenuItems.push({
+        id: `preview-${port}`,
+        label: `Preview :${port}`,
+        icon: Globe,
+        onSelect: () => openPreviewPane(port),
+      });
+    }
+    if (!shared) {
+      phoneMenuItems.push({
+        id: 'terminal',
+        label: terminalOpen ? 'Hide the terminal' : 'Show the terminal',
+        icon: SquareTerminal,
+        onSelect: toggleTerminal,
+      });
+    }
+    if (panelHasContent && !(attentionItems.length > 0 && !panelShown)) {
+      phoneMenuItems.push({
+        id: 'panel',
+        label: panelShown ? 'Hide session panel' : 'Show session panel',
+        icon: PanelRight,
+        onSelect: () => {
+          dispatchDock({ type: 'hide' });
+          setPanelOpen(!panelShown);
+        },
+      });
+    }
+    if (stateActionInMenu && primaryStateAction) {
+      phoneMenuItems.push({
+        id: 'state-action',
+        label: primaryStateAction.label ?? primaryStateAction.title,
+        icon: primaryStateAction.icon,
+        onSelect: primaryStateAction.onSelect,
+        disabled: actionBusy !== null || primaryStateAction.disabled === true,
+        tone: 'critical',
+      });
+    }
+  }
+  const headerMenuItems = phone
+    ? [
+        ...phoneMenuItems,
+        ...moreMenuItems.map((item, index) =>
+          index === 0 && phoneMenuItems.length > 0 ? { ...item, separated: true } : item,
+        ),
+      ]
+    : moreMenuItems;
+  const backToList = !returnTo && !onBackToUnread ? onBackToSessions : undefined;
+
   if (sessionQuery.isLoading || liveSessionQuery.isLoading) {
     return <LoadingState className="forge-session-loading" label="Loading session…" />;
   }
@@ -4348,7 +4412,11 @@ function LiveSessionDetailPageInner({
       onOpenWorkspaceFile={openFilePane}
       onOpenExternalLink={openLoopbackLink}
     >
-      <div className="niuu:flex niuu:h-full niuu:flex-col" data-testid="live-session-detail-page">
+      <div
+        className="niuu:flex niuu:h-full niuu:flex-col"
+        data-testid="live-session-detail-page"
+        data-shell-compact=""
+      >
         <div className="niuu-live-session__chrome">
           <div className="niuu-live-session__header">
             <div className="niuu-live-session__head-top">
@@ -4373,6 +4441,18 @@ function LiveSessionDetailPageInner({
                 >
                   <ChevronLeft aria-hidden="true" />
                   Unread
+                </button>
+              ) : null}
+              {backToList ? (
+                <button
+                  type="button"
+                  className="niuu-live-session__return-link niuu-live-session__phone-back"
+                  aria-label="Back to Sessions"
+                  title="Sessions"
+                  onClick={backToList}
+                  data-testid="back-to-sessions"
+                >
+                  <ChevronLeft aria-hidden="true" />
                 </button>
               ) : null}
               <span
@@ -4556,6 +4636,7 @@ function LiveSessionDetailPageInner({
                         key={tab.id}
                         id={`tab-${tab.id}`}
                         role="tab"
+                        aria-label={tab.label}
                         aria-selected={tabSelected(tab.id)}
                         onClick={() => openTab(tab.id)}
                         className={cn(
@@ -4572,27 +4653,30 @@ function LiveSessionDetailPageInner({
                 )}
               </div>
               <div className="niuu-live-session__toolbar">
-                {previewPorts.map((port) => (
-                  <button
-                    key={port}
-                    type="button"
-                    className="niuu-live-session__preview-chip"
-                    title={`Open port ${port} in the live preview`}
-                    onClick={() => openPreviewPane(port)}
-                  >
-                    <Globe aria-hidden="true" />
-                    Preview :{port}
-                  </button>
-                ))}
-                <ContextMeter
-                  context={contextMeter}
-                  title={
-                    contextMeter
-                      ? `${formatCount(contextMeter.used)} of ${formatCount(contextMeter.window)} context used`
-                      : undefined
-                  }
-                  cost={costValue}
-                />
+                {!phone &&
+                  previewPorts.map((port) => (
+                    <button
+                      key={port}
+                      type="button"
+                      className="niuu-live-session__preview-chip"
+                      title={`Open port ${port} in the live preview`}
+                      onClick={() => openPreviewPane(port)}
+                    >
+                      <Globe aria-hidden="true" />
+                      Preview :{port}
+                    </button>
+                  ))}
+                {phone ? null : (
+                  <ContextMeter
+                    context={contextMeter}
+                    title={
+                      contextMeter
+                        ? `${formatCount(contextMeter.used)} of ${formatCount(contextMeter.window)} context used`
+                        : undefined
+                    }
+                    cost={costValue}
+                  />
+                )}
                 {/* One Display options menu, as Lexi's: folding, tool calls and the rest. */}
                 {resolvedActiveTab === 'chat' && (
                   <ChatDisplayControls
@@ -4617,7 +4701,7 @@ function LiveSessionDetailPageInner({
                     onLeft={() => void navigate({ to: '/volundr/sessions', replace: true })}
                   />
                 ) : null}
-                {shared ? null : (
+                {shared || phone ? null : (
                   <>
                     <SessionToolbarButton
                       icon={SquareTerminal}
@@ -4633,7 +4717,7 @@ function LiveSessionDetailPageInner({
                     />
                   </>
                 )}
-                {panelHasContent ? (
+                {panelHasContent && (!phone || (attentionItems.length > 0 && !panelShown)) ? (
                   <SessionToolbarButton
                     icon={PanelRight}
                     title={panelShown ? 'Hide session panel' : 'Show session panel'}
@@ -4651,7 +4735,7 @@ function LiveSessionDetailPageInner({
                     }}
                   />
                 ) : null}
-                {primaryStateAction ? (
+                {primaryStateAction && !stateActionInMenu ? (
                   <SessionToolbarButton
                     icon={primaryStateAction.icon}
                     title={primaryStateAction.title}
@@ -4661,7 +4745,7 @@ function LiveSessionDetailPageInner({
                     tone={primaryStateAction.tone}
                   />
                 ) : null}
-                <SessionMoreMenu items={moreMenuItems} />
+                <SessionMoreMenu items={headerMenuItems} />
               </div>
             </div>
           </div>
