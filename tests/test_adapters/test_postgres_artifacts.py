@@ -352,7 +352,14 @@ async def test_deadlocks_are_retryable_at_ingest():
 async def test_scan_log_decodes_payloads():
     pool, _ = _pool()
     ts = datetime(2026, 10, 1, tzinfo=UTC)
-    base = {"session_id": SID, "kind": "claude_hook", "role": None, "request_id": None, "ts": ts}
+    base = {
+        "session_id": SID,
+        "kind": "claude_hook",
+        "role": None,
+        "request_id": None,
+        "ts": ts,
+        "blob_refs": None,
+    }
     pool.fetch.return_value = [
         {**base, "seq": 1, "payload": json.dumps({"type": "claude_hook"})},
         {**base, "seq": 2, "payload": {"type": "claude_hook"}},

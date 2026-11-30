@@ -210,6 +210,7 @@ class TestDetectConflictsPostgresAdapter:
             "role": entry.role,
             "request_id": entry.request_id,
             "payload": entry.payload,
+            "blob_refs": None,
             "ts": entry.ts,
         }
 
@@ -304,6 +305,7 @@ class TestPortAndAdapterAgreeOnConflictRule:
             "role": entry.role,
             "request_id": entry.request_id,
             "payload": entry.payload,
+            "blob_refs": None,
             "ts": entry.ts,
         }
 

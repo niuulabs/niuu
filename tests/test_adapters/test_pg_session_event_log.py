@@ -143,6 +143,7 @@ class TestReadAfter:
                 "role": None,
                 "request_id": "r1",
                 "payload": {"delta": {"text": "x"}},
+                "blob_refs": None,
                 "ts": ts,
             }
         ]
@@ -170,6 +171,7 @@ class TestReadAfter:
                 "role": "user",
                 "request_id": None,
                 "payload": '{"tool_use_id": "abc", "content": "ok"}',
+                "blob_refs": None,
                 "ts": datetime.now(UTC),
             }
         ]
@@ -238,6 +240,7 @@ class TestDetectConflicts:
             "role": entry.role,
             "request_id": entry.request_id,
             "payload": entry.payload,
+            "blob_refs": None,
             "ts": entry.ts,
         }
 

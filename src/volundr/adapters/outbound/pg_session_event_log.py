@@ -3,7 +3,9 @@
 Implements :class:`SessionEventLogRepository`. Writes are idempotent on
 (session_id, seq) via ON CONFLICT DO NOTHING, so the producer (skuld) can retry
 at-least-once without creating duplicates. Reads are cursor-based (seq) so any
-client can resume a full transcript replay.
+client can resume a full transcript replay. Long base64 runs (screenshots, image
+reads) are stored once per session in ``session_event_blobs`` and restored on every
+read; see :mod:`volundr.adapters.outbound._event_blobs`.
 """
 
 import asyncio
@@ -31,7 +33,15 @@ from niuu.domain.work_facts import (
     WORK_HOOKS,
     WORK_KINDS,
 )
+from volundr.adapters.outbound._event_blobs import (
+    INSERT_BLOBS_SQL,
+    externalize,
+    fetch_blobs,
+    hydrate_row,
+    run_pattern,
+)
 from volundr.adapters.outbound._jsonb import dumps_jsonb, force_scrub_json, scrub_text
+from volundr.config import EventLogBlobsConfig
 from volundr.domain.history_import import (
     HistoryImportConflictError,
     HistoryImportSessionNotFoundError,
@@ -70,8 +80,8 @@ _INSERT_SQL = f"""WITH locked_session AS MATERIALIZED (
            SELECT id FROM sessions WHERE id = $1 FOR UPDATE
        ), inserted AS (
            INSERT INTO session_event_log
-           (session_id, seq, kind, role, request_id, payload, ts)
-           SELECT $1, $2, $3, $4, $5, $6, $7
+           (session_id, seq, kind, role, request_id, payload, ts, blob_refs)
+           SELECT $1, $2, $3, $4, $5, $6, $7, $8
            FROM (SELECT COUNT(*) FROM locked_session) AS lock_guard
            ON CONFLICT (session_id, seq) DO NOTHING
            RETURNING session_id, seq, kind, payload, ts
@@ -113,8 +123,10 @@ _INSERT_SQL = f"""WITH locked_session AS MATERIALIZED (
                         OR f.kind = '{TURN_END_KIND}' OR f.hook = '{TURN_END_HOOK}')))))"""
 
 _IMPORT_INSERT_SQL = """INSERT INTO session_event_log
-       (session_id, seq, kind, role, request_id, payload, ts)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)"""
+       (session_id, seq, kind, role, request_id, payload, ts, blob_refs)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"""
+
+_ROW_COLUMNS = "session_id, seq, kind, role, request_id, payload, ts, blob_refs"
 
 _HISTORY_IMPORT_IDLE_STATUSES = frozenset({"created", "stopped", "failed"})
 _HISTORY_IMPORT_CHROME_KINDS = ("init", "capabilities", "available_commands")
@@ -123,9 +135,16 @@ _HISTORY_IMPORT_CHROME_KINDS = ("init", "capabilities", "available_commands")
 class PostgresSessionEventLog(SessionEventLogRepository):
     """PostgreSQL adapter for the full-fidelity session event log."""
 
-    def __init__(self, pool: asyncpg.Pool, *, usage_model_windows: dict[str, int] | None = None):
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        *,
+        usage_model_windows: dict[str, int] | None = None,
+        blobs: EventLogBlobsConfig | None = None,
+    ):
         self._pool = pool
         self._usage_model_windows = dict(usage_model_windows or {})
+        self._blob_runs = run_pattern((blobs or EventLogBlobsConfig()).min_chars)
 
     async def append_projection_repair(
         self, session_id: UUID, marker: dict, *, expected_head: int
@@ -160,18 +179,16 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                 )
                 if row is None:
                     raise ValueError("Projection repair session does not exist")
-                previous = await conn.fetch(
-                    "SELECT seq, payload FROM session_event_log "
+                previous = await self._fetch_entries(
+                    conn,
+                    f"SELECT {_ROW_COLUMNS} FROM session_event_log "
                     "WHERE session_id=$1 AND kind=$2 ORDER BY seq",
                     session_id,
                     REPAIR_KIND,
                 )
                 for existing in previous:
-                    payload = existing["payload"]
-                    if isinstance(payload, str):
-                        payload = json.loads(payload)
-                    if payload == marker:
-                        return existing["seq"]
+                    if existing.payload == marker:
+                        return existing.seq
                 if row["status"] != "stopped":
                     raise ValueError("Projection repair requires a stopped session")
                 head = await conn.fetchval(
@@ -182,8 +199,9 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                     raise ValueError(
                         "Projection repair ledger head changed; create a fresh preview"
                     )
-                seeds = await conn.fetch(
-                    "SELECT payload FROM session_event_log WHERE session_id=$1 "
+                seeds = await self._fetch_entries(
+                    conn,
+                    f"SELECT {_ROW_COLUMNS} FROM session_event_log WHERE session_id=$1 "
                     "AND kind='conversation.turn' AND payload->'turn'->>'id'=ANY($2::text[]) "
                     "ORDER BY seq",
                     session_id,
@@ -191,10 +209,7 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                 )
                 turns = {}
                 for seed in seeds:
-                    payload = seed["payload"]
-                    if isinstance(payload, str):
-                        payload = json.loads(payload)
-                    turn = payload["turn"]
+                    turn = seed.payload["turn"]
                     turns.setdefault(turn["id"], turn)
                 if set(turns) != set(ids):
                     raise ValueError("Projection repair lacks authoritative turn seeds")
@@ -202,11 +217,9 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                 prior_frames = [
                     SessionLogEntry(
                         session_id=session_id,
-                        seq=record["seq"],
+                        seq=record.seq,
                         kind=REPAIR_KIND,
-                        payload=json.loads(record["payload"])
-                        if isinstance(record["payload"], str)
-                        else record["payload"],
+                        payload=record.payload,
                         ts=now,
                     )
                     for record in previous
@@ -229,7 +242,10 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                     for original, replacement in zip(originals, replacements, strict=True)
                 ):
                     raise ValueError("Projection repair failed durable content verification")
-                await conn.execute(_IMPORT_INSERT_SQL, *self._entry_to_args(entry))
+                row_args, blob_args = self._entry_to_args(entry)
+                if blob_args:
+                    await conn.executemany(INSERT_BLOBS_SQL, blob_args)
+                await conn.execute(_IMPORT_INSERT_SQL, *row_args)
                 return entry.seq
 
     async def append(self, entries: list[SessionLogEntry]) -> int:
@@ -240,10 +256,10 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         # avoids deadlocks between multi-session batches, without a global lock.
         # The COUNT guard preserves orphan-log writes (there is deliberately no FK).
         entries = sorted(entries, key=lambda e: (str(e.session_id), e.seq))
-        args = [self._entry_to_args(e) for e in entries]
+        args, blob_args = self._batch_args(entries)
         has_usage = any(observation(e.payload, seq=e.seq, at=e.ts) is not None for e in entries)
         try:
-            await self._append_batch(args, entries, has_usage=has_usage)
+            await self._append_batch(args, blob_args, entries, has_usage=has_usage)
         except asyncpg.exceptions.UntranslatableCharacterError:
             # Defensive: a frame still carried a character Postgres can't store
             # past the primary scrub. Force-scrub the serialized payloads and retry
@@ -251,13 +267,23 @@ class PostgresSessionEventLog(SessionEventLogRepository):
             # this idempotent if some rows already landed).
             logger.warning("session_event_log insert hit untranslatable char; retrying scrubbed")
             scrubbed = [self._force_scrub_args(a) for a in args]
-            await self._append_batch(scrubbed, entries, has_usage=has_usage)
+            await self._append_batch(scrubbed, blob_args, entries, has_usage=has_usage)
         return len(entries)
 
     async def _append_batch(
-        self, args: list[tuple], entries: list[SessionLogEntry], *, has_usage: bool
+        self,
+        args: list[tuple],
+        blob_args: list[tuple],
+        entries: list[SessionLogEntry],
+        *,
+        has_usage: bool,
     ) -> None:
+        # Blobs land before the rows that name them, so a committed row never
+        # references a missing blob; a blob orphaned by a failed row insert is
+        # reused by the producer's retry (same content, same hash).
         if not has_usage:
+            if blob_args:
+                await self._pool.executemany(INSERT_BLOBS_SQL, blob_args)
             await self._pool.executemany(_INSERT_SQL, args)
             return
         # The same session lock protects the durable insert and numeric summary.
@@ -265,6 +291,8 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         # apply it twice. Ordinary frames retain the existing executemany path.
         async with self._pool.acquire() as conn:
             async with conn.transaction():
+                if blob_args:
+                    await conn.executemany(INSERT_BLOBS_SQL, blob_args)
                 await conn.executemany(_INSERT_SQL, args)
                 by_session: dict[UUID, list[int]] = {}
                 for entry in entries:
@@ -378,10 +406,12 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                     "SELECT MAX(seq) FROM session_event_log WHERE session_id = $1", session_id
                 )
                 head = int(head or 0)
-                args = [
-                    self._entry_to_args(replace(entry, seq=head + offset))
-                    for offset, entry in enumerate(entries, start=1)
-                ]
+                args, blob_args = self._batch_args(
+                    [
+                        replace(entry, seq=head + offset)
+                        for offset, entry in enumerate(entries, start=1)
+                    ]
+                )
                 marker = SessionLogEntry(
                     session_id=session_id,
                     seq=head + len(entries) + 1,
@@ -393,7 +423,11 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                     },
                     ts=datetime.now(UTC),
                 )
-                args.append(self._entry_to_args(marker))
+                marker_args, marker_blobs = self._entry_to_args(marker)
+                args.append(marker_args)
+                blob_args.extend(marker_blobs)
+                if blob_args:
+                    await conn.executemany(INSERT_BLOBS_SQL, blob_args)
                 await self._insert_history_batch(conn, args)
         return len(entries)
 
@@ -481,7 +515,7 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         limit: int = 1000,
     ) -> list[SessionLogEntry]:
         rows = await self._pool.fetch(
-            """SELECT session_id, seq, kind, role, request_id, payload, ts
+            f"""SELECT {_ROW_COLUMNS}
                FROM session_event_log
                WHERE session_id = $1 AND seq > $2
                ORDER BY seq ASC
@@ -490,7 +524,7 @@ class PostgresSessionEventLog(SessionEventLogRepository):
             after_seq,
             limit,
         )
-        return [self._row_to_entry(r) for r in rows]
+        return await self._to_entries(self._pool, rows)
 
     async def read_after_excluding(
         self,
@@ -500,7 +534,7 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         exclude_kinds: frozenset[str] = frozenset(),
     ) -> list[SessionLogEntry]:
         rows = await self._pool.fetch(
-            """SELECT session_id, seq, kind, role, request_id, payload, ts
+            f"""SELECT {_ROW_COLUMNS}
                FROM session_event_log
                WHERE session_id = $1 AND seq > $2 AND kind <> ALL($4::text[])
                ORDER BY seq ASC
@@ -510,9 +544,9 @@ class PostgresSessionEventLog(SessionEventLogRepository):
             limit,
             sorted(exclude_kinds),
         )
-        # A single turn row can be 100+ MB of JSON (a turn full of images); decode the
-        # page off the event loop so a cold index fold never stalls other requests.
-        return await asyncio.to_thread(lambda: [self._row_to_entry(r) for r in rows])
+        # A restored turn row can still be 100+ MB of JSON (a turn full of images);
+        # decode the page off the event loop so a cold index fold never stalls others.
+        return await self._to_entries(self._pool, rows, off_loop=True)
 
     async def read_after_kinds(
         self,
@@ -522,7 +556,7 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         kinds: frozenset[str] = frozenset(),
     ) -> list[SessionLogEntry]:
         rows = await self._pool.fetch(
-            """SELECT session_id, seq, kind, role, request_id, payload, ts
+            f"""SELECT {_ROW_COLUMNS}
                FROM session_event_log
                WHERE session_id = $1 AND seq > $2 AND kind = ANY($4::text[])
                ORDER BY seq ASC
@@ -532,20 +566,20 @@ class PostgresSessionEventLog(SessionEventLogRepository):
             limit,
             sorted(kinds),
         )
-        return await asyncio.to_thread(lambda: [self._row_to_entry(r) for r in rows])
+        return await self._to_entries(self._pool, rows, off_loop=True)
 
     async def read_seqs(self, session_id: UUID, seqs: list[int]) -> list[SessionLogEntry]:
         if not seqs:
             return []
         rows = await self._pool.fetch(
-            """SELECT session_id, seq, kind, role, request_id, payload, ts
+            f"""SELECT {_ROW_COLUMNS}
                FROM session_event_log
                WHERE session_id = $1 AND seq = ANY($2::bigint[])
                ORDER BY seq ASC""",
             session_id,
             sorted(set(seqs)),
         )
-        return [self._row_to_entry(r) for r in rows]
+        return await self._to_entries(self._pool, rows)
 
     async def latest_seq(self, session_id: UUID) -> int:
         value = await self._pool.fetchval(
@@ -574,14 +608,13 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         conflicts: list[int] = []
         for session_id, candidates in by_session.items():
             rows = await self._pool.fetch(
-                """SELECT session_id, seq, kind, role, request_id, payload, ts
+                f"""SELECT {_ROW_COLUMNS}
                    FROM session_event_log
                    WHERE session_id = $1 AND seq = ANY($2::bigint[])""",
                 session_id,
                 list(candidates),
             )
-            for row in rows:
-                stored = self._row_to_entry(row)
+            for stored in await self._to_entries(self._pool, rows):
                 candidate = candidates.get(stored.seq)
                 if candidate is None:
                     continue
@@ -592,26 +625,57 @@ class PostgresSessionEventLog(SessionEventLogRepository):
 
     # -- Internal helpers -----------------------------------------------------
 
-    @staticmethod
-    def _entry_to_args(entry: SessionLogEntry) -> tuple:
+    def _entry_to_args(self, entry: SessionLogEntry) -> tuple[tuple, list[tuple]]:
+        """One row's insert args and the blob rows its payload moved out."""
+        payload, blobs = externalize(dumps_jsonb(entry.payload), self._blob_runs)
         # Scrub the text columns too — kind/role/request_id are plain text and a
         # NUL there 500s the insert just like the JSONB payload does.
-        return (
+        row = (
             entry.session_id,
             entry.seq,
             scrub_text(entry.kind),
             scrub_text(entry.role),
             scrub_text(entry.request_id),
-            dumps_jsonb(entry.payload),
+            payload,
             entry.ts,
+            [blob.sha256 for blob in blobs] or None,
         )
+        return row, [(entry.session_id, b.sha256, b.encoding, b.data) for b in blobs]
+
+    def _batch_args(self, entries: list[SessionLogEntry]) -> tuple[list[tuple], list[tuple]]:
+        rows: list[tuple] = []
+        blobs: dict[tuple, tuple] = {}
+        for entry in entries:
+            row, entry_blobs = self._entry_to_args(entry)
+            rows.append(row)
+            for blob in entry_blobs:
+                blobs.setdefault(blob[:2], blob)
+        return rows, list(blobs.values())
+
+    async def _fetch_entries(
+        self, conn: asyncpg.Connection, sql: str, *params: object
+    ) -> list[SessionLogEntry]:
+        return await self._to_entries(conn, await conn.fetch(sql, *params))
+
+    @classmethod
+    async def _to_entries(
+        cls,
+        conn: asyncpg.Pool | asyncpg.Connection,
+        rows: list[asyncpg.Record],
+        *,
+        off_loop: bool = False,
+    ) -> list[SessionLogEntry]:
+        blobs = await fetch_blobs(conn, rows)
+        if off_loop:
+            return await asyncio.to_thread(lambda: [cls._row_to_entry(r, blobs) for r in rows])
+        return [cls._row_to_entry(r, blobs) for r in rows]
 
     @staticmethod
     def _force_scrub_args(args: tuple) -> tuple:
         """Belt-and-suspenders rebuild of one row's args for the retry path: the
         payload ($6) is an already-serialized JSON string, force-scrubbed of any
         residual escaped NUL/surrogate; the text columns re-scrubbed."""
-        session_id, seq, kind, role, request_id, payload, ts = args
+        session_id, seq, kind, role, request_id, payload, ts, blob_refs = args
         return (
             session_id,
             seq,
@@ -620,11 +684,12 @@ class PostgresSessionEventLog(SessionEventLogRepository):
             scrub_text(request_id),
             force_scrub_json(payload),
             ts,
+            blob_refs,
         )
 
     @staticmethod
-    def _row_to_entry(row: asyncpg.Record) -> SessionLogEntry:
-        payload = row["payload"]
+    def _row_to_entry(row: asyncpg.Record, blobs: dict) -> SessionLogEntry:
+        payload = hydrate_row(row, blobs)
         if isinstance(payload, str):
             payload = json.loads(payload)
         return SessionLogEntry(

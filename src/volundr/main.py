@@ -1965,7 +1965,9 @@ def create_app(
             chronicle_repository = PostgresChronicleRepository(pool)
             timeline_repository = PostgresTimelineRepository(pool)
             session_event_log = PostgresSessionEventLog(
-                pool, usage_model_windows=settings.session_usage.model_windows
+                pool,
+                usage_model_windows=settings.session_usage.model_windows,
+                blobs=settings.event_log_blobs,
             )
             chronicle_service = ChronicleService(
                 chronicle_repository,

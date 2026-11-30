@@ -498,6 +498,7 @@ async def test_event_log_reads_exact_seqs_in_one_query():
             "role": None,
             "request_id": None,
             "payload": '{"a": 1}',
+            "blob_refs": None,
             "ts": NOW,
         }
     ]

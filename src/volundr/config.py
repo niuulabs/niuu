@@ -3456,6 +3456,23 @@ class ObservatoryConfig(BaseModel):
     )
 
 
+class EventLogBlobsConfig(BaseModel):
+    """Out-of-row storage for long base64 runs in ``session_event_log`` payloads.
+
+    Screenshots and image reads arrive as base64 inside agent frames; a single CAD
+    turn reached 16 MB of JSON, and parsing that one insert took Postgres past its
+    memory limit. Runs at least ``min_chars`` long are stored once per session in
+    ``session_event_blobs`` and restored on read. Shorter runs stay inline: below a
+    few KiB the reference and the extra lookup cost about what they save.
+    """
+
+    min_chars: int = Field(
+        default=8192,
+        gt=0,
+        description="Shortest base64 run (characters) moved out of an event-log row.",
+    )
+
+
 class SessionUsageConfig(BaseModel):
     """Model metadata for status when the native stream omits its raw window.
 
@@ -4006,6 +4023,7 @@ class Settings(BaseSettings):
     push: PushNotificationConfig = Field(default_factory=PushNotificationConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     session_usage: SessionUsageConfig = Field(default_factory=SessionUsageConfig)
+    event_log_blobs: EventLogBlobsConfig = Field(default_factory=EventLogBlobsConfig)
     presented_files: PresentedFilesConfig = Field(default_factory=PresentedFilesConfig)
     artifacts: ArtifactsConfig = Field(default_factory=ArtifactsConfig)
     host_identity: HostIdentityConfig = Field(default_factory=HostIdentityConfig)
