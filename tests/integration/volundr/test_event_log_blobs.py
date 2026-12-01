@@ -113,3 +113,33 @@ async def test_artifact_backfill_scan_sees_restored_payloads(txn_pool):
     )
 
     assert [e.payload for e in scanned] == [frames[2].payload]
+
+
+async def test_tool_lookup_reads_only_the_rows_naming_the_tool(txn_pool):
+    log = PostgresSessionEventLog(txn_pool, blobs=BLOBS)
+    sid = uuid4()
+    now = datetime.now(UTC)
+    use = {"type": "tool_use", "id": "u1", "name": "screenshot", "input": {}}
+    other = {
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "id": "u2", "name": "x", "input": {}}]},
+    }
+    frames = _frames(sid) + [
+        SessionLogEntry(
+            session_id=sid,
+            seq=4,
+            kind="assistant",
+            payload={"type": "assistant", "message": {"content": [use]}},
+            ts=now,
+        ),
+        SessionLogEntry(session_id=sid, seq=5, kind="assistant", payload=other, ts=now),
+    ]
+    await log.append(frames)
+
+    found = await log.read_tool_frames(sid, "u1")
+
+    # The turn (seq 3) holds the result and seq 4 the use. The hook, the user frame
+    # (its tool_result carries no tool_use_id) and seq 5 (another tool) do not.
+    assert [f.seq for f in found] == [3, 4]
+    assert found[0].payload == frames[2].payload  # images restored
+    assert await log.read_tool_frames(sid, "nope") == []

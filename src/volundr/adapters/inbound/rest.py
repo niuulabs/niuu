@@ -499,6 +499,26 @@ async def _warm_durable_count(
         _DURABLE_WARMING.discard(sid_str)
 
 
+class _ToolResultNotLiveError(Exception):
+    """The live broker answered that it does not hold this tool_result."""
+
+
+#: The 404 detail a broker with the per-id endpoint gives for an unknown id
+#: (``skuld.broker_api.get_tool_result``). A broker without the endpoint answers the
+#: framework's bare "Not Found" instead.
+_BROKER_TOOL_RESULT_MISSING = "tool_result not found:"
+
+
+def _broker_lacks_tool_result(response: httpx.Response) -> bool:
+    """Whether a 404 is the broker's own "no such tool_result", not a missing route."""
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return isinstance(detail, str) and detail.startswith(_BROKER_TOOL_RESULT_MISSING)
+
+
 class BrokerHistoryIncompleteError(ValueError):
     """A live broker answered that its conversation lacks the durable history.
 
@@ -5999,6 +6019,11 @@ def create_router(
                         payload = response.json()
                         if isinstance(payload, dict):
                             return payload, None
+                    if _broker_lacks_tool_result(response):
+                        # The broker has the per-id endpoint and simply does not hold this
+                        # result (a restart dropped it from memory). Its history cannot have
+                        # it either: go to the durable log, never the whole live history.
+                        raise _ToolResultNotLiveError(tool_use_id)
                     # (2) 404: an OLD broker that never had the per-id endpoint. Its FULL
                     # conversation-history still carries every tool_result inline (it ignores
                     # `detail`), and it is the ONLY live source for the large image results a
@@ -6020,6 +6045,8 @@ def create_router(
                             found = _scan(turns)
                             if found is not None:
                                 return found, turns
+            except _ToolResultNotLiveError:
+                pass
             except (ValueError, httpx.HTTPStatusError, httpx.RequestError) as e:
                 logger.info(
                     "Live tool-result fetch failed for session %s; trying durable log: %s",
@@ -6027,12 +6054,17 @@ def create_router(
                     _sanitize_log(e),
                 )
 
-        # (3) Durable-log rebuild → workspace fallback (stopped/seed-only sessions).
-        try:
-            transcript = await durable_transcripts.full(forge, session_id)
-        except (RuntimeError, ValueError):
-            transcript = _fallback_workspace_transcript(session) or {"turns": []}
-        turns = transcript.get("turns", []) if isinstance(transcript, dict) else []
+        # (3) The durable log: only the rows that hold this tool call, never a rebuild of the
+        # whole transcript (hundreds of MB on a big session). A session with no event log
+        # (seq 0: an archive or workspace transcript) still reads that stored transcript.
+        if await forge.durable_latest_seq(session_id) > 0:
+            turns = await forge.find_tool_turns(session_id, tool_use_id)
+        else:
+            try:
+                transcript = await durable_transcripts.full(forge, session_id)
+            except (RuntimeError, ValueError):
+                transcript = _fallback_workspace_transcript(session) or {"turns": []}
+            turns = transcript.get("turns", []) if isinstance(transcript, dict) else []
         found = _scan(turns)
         if found is not None:
             return found, turns

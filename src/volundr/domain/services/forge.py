@@ -1100,6 +1100,12 @@ class ForgeService:
             return await self._archive_service.get_transcript(session_id, tail_turns=tail_turns)
         return await self._archive_service.get_transcript(session_id)
 
+    async def find_tool_turns(self, session_id: UUID, tool_use_id: str) -> list[dict]:
+        """The durable turns holding one tool call, read without a transcript rebuild."""
+        if self._archive_service is None:
+            raise RuntimeError("Session archive service not available")
+        return await self._archive_service.find_tool_turns(session_id, tool_use_id)
+
     async def get_shallow_transcript(
         self, session_id: UUID, *, elide_turn: Callable[[Any], Any]
     ) -> dict:

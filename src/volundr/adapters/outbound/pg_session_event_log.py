@@ -50,6 +50,7 @@ from volundr.domain.history_import import (
 from volundr.domain.models import SessionLogEntry
 from volundr.domain.ports import SessionEventLogRepository, _log_entries_conflict
 from volundr.domain.session_usage import fold_usage, observation, parse_json, projection_key
+from volundr.domain.tool_frames import TURN_KIND
 
 logger = logging.getLogger(__name__)
 
@@ -580,6 +581,30 @@ class PostgresSessionEventLog(SessionEventLogRepository):
             sorted(set(seqs)),
         )
         return await self._to_entries(self._pool, rows)
+
+    async def read_tool_frames(
+        self, session_id: UUID, tool_use_id: str, page_size: int = 1000
+    ) -> list[SessionLogEntry]:
+        # The same rule as volundr.domain.tool_frames.names_tool, as JSONB containment:
+        # a block list holding {"id": X} (the tool_use) or {"tool_use_id": X} (its result).
+        # Postgres reads the session's rows one at a time; only the matches come back.
+        use = json.dumps([{"id": tool_use_id}])
+        result = json.dumps([{"tool_use_id": tool_use_id}])
+        rows = await self._pool.fetch(
+            f"""SELECT {_ROW_COLUMNS}
+               FROM session_event_log
+               WHERE session_id = $1 AND (
+                   (kind = '{TURN_KIND}' AND payload->>'type' = '{TURN_KIND}' AND (
+                       payload->'turn'->'parts' @> $2::jsonb
+                       OR payload->'turn'->'parts' @> $3::jsonb))
+                   OR payload->'message'->'content' @> $2::jsonb
+                   OR payload->'message'->'content' @> $3::jsonb)
+               ORDER BY seq ASC""",
+            session_id,
+            use,
+            result,
+        )
+        return await self._to_entries(self._pool, rows, off_loop=True)
 
     async def latest_seq(self, session_id: UUID) -> int:
         value = await self._pool.fetchval(

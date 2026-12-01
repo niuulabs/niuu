@@ -27,6 +27,7 @@ from volundr.domain.services.shallow_transcript import (
     ElideTurn,
     ShallowTranscriptFold,
 )
+from volundr.domain.tool_frames import tool_turns
 from volundr.log_aggregate import aggregate_workspace_logs
 from volundr.session_archive import (
     ArchivePathError,
@@ -139,6 +140,17 @@ class SessionArchiveService:
             return await self._event_log_repository.latest_seq(session_id)
         except Exception:  # pragma: no cover - a freshness probe must never fail the read
             return 0
+
+    async def find_tool_turns(self, session_id: UUID, tool_use_id: str) -> list[dict[str, Any]]:
+        """The event-log turns that hold ``tool_use_id``'s tool_use or tool_result.
+
+        Reads only those rows (``read_tool_frames``), so one tool lookup costs a few rows,
+        not a transcript rebuild. Empty when the log has none of them.
+        """
+        if self._event_log_repository is None:
+            raise RuntimeError("Session event log not available")
+        frames = await self._event_log_repository.read_tool_frames(session_id, tool_use_id)
+        return tool_turns(frames)
 
     async def get_transcript(self, session_id: UUID, *, tail_turns: int = 0) -> dict[str, Any]:
         """Return the persisted transcript payload for a session.

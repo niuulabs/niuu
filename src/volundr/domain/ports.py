@@ -108,6 +108,7 @@ from volundr.domain.session_participants import (
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
 from volundr.domain.session_runtimes import SessionRuntimeOffer
 from volundr.domain.session_startup import SessionStartup, StartupStage
+from volundr.domain.tool_frames import names_tool
 
 __all__ = [
     "AuthorizationPort",
@@ -1610,6 +1611,28 @@ class SessionEventLogRepository(ABC):
             if len(page) < limit:
                 break
         return kept[:limit]
+
+    async def read_tool_frames(
+        self, session_id: UUID, tool_use_id: str, page_size: int = 1000
+    ) -> list[SessionLogEntry]:
+        """The rows whose tool blocks name ``tool_use_id``, ordered by seq.
+
+        A ``conversation.turn`` whose ``parts`` hold the tool_use (``id``) or its
+        tool_result (``tool_use_id``), and any raw frame whose ``message.content`` does.
+        One tool lookup reads only these rows, never the whole transcript. This concrete
+        default pages :meth:`read_after` so in-memory fakes inherit it; SQL adapters
+        override it to filter in the query.
+        """
+        found: list[SessionLogEntry] = []
+        after_seq = 0
+        while True:
+            page = await self.read_after(session_id, after_seq=after_seq, limit=page_size)
+            if not page:
+                return found
+            after_seq = page[-1].seq
+            found.extend(row for row in page if names_tool(row.payload, tool_use_id))
+            if len(page) < page_size:
+                return found
 
     async def import_history(
         self, session_id: UUID, source_id: str, entries: list[SessionLogEntry]
