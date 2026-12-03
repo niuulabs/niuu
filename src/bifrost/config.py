@@ -407,6 +407,48 @@ def _default_models() -> list[ManagedModelConfig]:
             supports_tools=True,
             supports_thinking=True,
         ),
+        # Google Gemini 4 through Antigravity CLI (`agy acp`). `agy models` lists each one
+        # per effort level (`gemini-4-neon-high`); the session sends the base id with the
+        # chosen effort, and the ids must match `agy models` exactly.
+        ManagedModelConfig(
+            id="gemini-4-neon",
+            name="Gemini 4 Neon",
+            vendor="google",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#4285F4",
+            description="Google Gemini 4 Neon through the Antigravity CLI (ACP over stdio).",
+            cost_per_million_tokens=None,
+            session_definition="skuldGemini",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            id="gemini-4-carbon",
+            name="Gemini 4 Carbon",
+            vendor="google",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#4285F4",
+            description="Google Gemini 4 Carbon through the Antigravity CLI (ACP over stdio).",
+            cost_per_million_tokens=None,
+            session_definition="skuldGemini",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            id="gemini-4-hydrogen",
+            name="Gemini 4 Hydrogen",
+            vendor="google",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.BALANCED,
+            color="#4285F4",
+            description="Google Gemini 4 Hydrogen through the Antigravity CLI (ACP over stdio).",
+            cost_per_million_tokens=None,
+            session_definition="skuldGemini",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
         # Meta Muse Spark — served by Muse Code (`muse serve`, MSP over stdio) and the Meta
         # Model API. Ids are exactly what the API accepts; the -contributor variants are
         # the discounted tier whose traffic Meta uses to improve its products.

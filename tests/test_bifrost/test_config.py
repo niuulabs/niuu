@@ -183,6 +183,19 @@ class TestBifrostConfig:
             "grok-build is not a real model id and must not reappear in the catalogue"
         )
 
+    def test_gemini_models_route_to_the_antigravity_session(self):
+        # Base ids, as `agy models` lists them without the effort suffix; the session
+        # adds the chosen effort. Each level here is one `agy models` lists.
+        models = BifrostConfig().models
+        gemini = {m.id: m for m in models if m.session_definition == "skuldGemini"}
+        assert list(gemini) == ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]
+        for model in gemini.values():
+            assert model.vendor == "google"
+            assert model.supports_tools and model.supports_thinking
+        assert gemini["gemini-4-neon"].effort_levels == ["low", "medium", "high", "xhigh"]
+        assert gemini["gemini-4-carbon"].effort_levels == ["low", "medium", "high"]
+        assert gemini["gemini-4-carbon"].default_effort == "high"
+
     def test_provider_for_model_found(self):
         cfg = BifrostConfig(
             providers={

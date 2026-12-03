@@ -94,6 +94,8 @@ describe('normalizeVendor', () => {
   it('folds the runtime aliases onto the vendor names the backend uses', () => {
     expect(normalizeVendor('Claude')).toBe('anthropic');
     expect(normalizeVendor('codex')).toBe('openai');
+    expect(normalizeVendor('Gemini')).toBe('google');
+    expect(normalizeVendor('google')).toBe('google');
     expect(normalizeVendor(' xai ')).toBe('xai');
     expect(normalizeVendor(undefined)).toBe('');
   });

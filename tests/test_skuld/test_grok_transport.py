@@ -325,7 +325,7 @@ class TestGrokACPTransport:
         """
         events: list[dict] = []
         transport.on_event(lambda ev: events.append(ev))
-        transport._prompt_timeout = 0.05  # trip it immediately
+        transport._prompt_timeout = 0.05  # no message from the agent for 50 ms: trip it
         transport._session_id = "sess-1"
 
         writes: list[bytes] = []
@@ -340,6 +340,9 @@ class TestGrokACPTransport:
         results = [e for e in events if e.get("type") == "result"]
         assert results, "a timed-out turn emitted no result — the session would wedge"
         assert "timeout" in json.dumps(results[-1]).lower()
+        # The turn is flagged as failed and the text names the setting to raise.
+        assert results[-1]["is_error"] is True
+        assert "acp_prompt_timeout_s" in results[-1]["error"]
         # And the agent is told to abandon the turn rather than run on unheard.
         assert any(b"session/cancel" in w for w in writes), "no cancel sent to the agent"
         # State is clean, so the next message starts a fresh turn.

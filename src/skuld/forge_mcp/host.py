@@ -104,6 +104,7 @@ _ENGINE_BY_MODULE = {
     "skuld.transports.codex": "codex",
     "skuld.transports.codex_ws": "codex",
     "skuld.transports.grok": "grok",
+    "skuld.transports.antigravity": "antigravity",
     "skuld.transports.opencode": "opencode",
     "skuld.transports.muse": "muse",
     "skuld.transports.pi": "pi",

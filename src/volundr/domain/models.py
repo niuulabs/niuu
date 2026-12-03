@@ -1448,6 +1448,12 @@ class OAuthSpec:
             object.__setattr__(self, "extra_token_params", dict(self.extra_token_params))
 
 
+#: Enrollment methods whose sign-in ends with the user pasting a code (or the page
+#: URL it is shown on) back into Niuu: the CLI waits on stdin for it. Every runner,
+#: the service and the API read this one set, so a new paste-code login is one entry.
+CODE_ENTRY_ENROLLMENT_METHODS = frozenset({"claude_setup", "antigravity_login"})
+
+
 @dataclass(frozen=True)
 class CredentialEnrollmentSpec:
     """Config-driven interactive credential enrollment contract."""

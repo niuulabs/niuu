@@ -2747,6 +2747,29 @@ def _default_integration_definitions() -> list[IntegrationDefinitionConfig]:
             key_probe={"url": "https://api.deepseek.com/models", "auth": "bearer"},
         ),
         IntegrationDefinitionConfig(
+            slug="antigravity",
+            name="Google Gemini (Antigravity)",
+            description="Sign in with your Google AI Pro or Ultra account for Gemini sessions",
+            integration_type="ai_provider",
+            model_vendor="google",
+            icon="google",
+            credential_schema={},
+            auth_type="browser_login",
+            credential_enrollment={
+                "method": "antigravity_login",
+                "credential_field": "antigravity-oauth-token",
+                "default_credential_name": "antigravity-credentials",
+            },
+            # agy reads its sign-in from this file when the host has no keyring. It
+            # refreshes the hour-long access token itself; the folder stays writable
+            # (logs, caches) while the mounted file may be read-only.
+            file_mounts={
+                "/home/skuld/.gemini/antigravity-cli/antigravity-oauth-token": (
+                    "antigravity-oauth-token"
+                ),
+            },
+        ),
+        IntegrationDefinitionConfig(
             slug="claude-code",
             name="Claude Code (subscription)",
             description="Connect your Claude subscription for Claude Code sessions",

@@ -1663,7 +1663,7 @@ class SkuldSettings(BaseSettings):
     )
 
     session: SkuldSessionConfig = Field(default_factory=SkuldSessionConfig)
-    cli_type: str = Field(default="claude")  # "claude" | "codex" | "grok" | "muse"
+    cli_type: str = Field(default="claude")  # "claude" | "codex" | "grok" | "muse" | "antigravity"
     transport: str = Field(default="sdk")  # claude only: "sdk" | "subprocess"
     transport_adapter: str = Field(default=_DEFAULT_TRANSPORT_ADAPTER)
     skip_permissions: bool = Field(
@@ -1868,6 +1868,16 @@ class SkuldSettings(BaseSettings):
         validation_alias=AliasChoices("muse_bin", "SKULD__MUSE_BIN", "MUSE_BIN"),
         description="Muse executable override; empty resolves muse on PATH.",
     )
+    grok_bin: str = Field(
+        default="",
+        validation_alias=AliasChoices("grok_bin", "SKULD__GROK_BIN", "GROK_BIN"),
+        description="Grok CLI executable override; empty resolves grok on PATH.",
+    )
+    agy_bin: str = Field(
+        default="",
+        validation_alias=AliasChoices("agy_bin", "SKULD__AGY_BIN"),
+        description="Antigravity CLI (agy) executable override; empty resolves agy on PATH.",
+    )
     tmux_question_transcript_max_bytes: int = Field(
         default=1048576,
         ge=1,
@@ -1955,7 +1965,17 @@ class SkuldSettings(BaseSettings):
         gt=0,
         description="Time allowed for a native effort or model change to be acknowledged.",
     )
-    acp_prompt_timeout_s: float = Field(default=300.0)  # ACP/MSP (Grok Build, Muse) turn timeout
+    acp_prompt_timeout_s: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            "Grok Build and Antigravity (ACP): how long a turn may go with no message from "
+            "the agent before it is cancelled; any streamed update restarts the wait, so a "
+            "turn that keeps working is never cut off. A hit ends the turn with an error "
+            "naming this setting and is counted as a cap hit. Muse (MSP) still applies it "
+            "to the whole turn."
+        ),
+    )
     mcp_servers: list[dict[str, Any]] = Field(default_factory=list)
     programs: ProgramsConfig = Field(default_factory=ProgramsConfig)
     forge_mcp: ForgeMcpConfig = Field(default_factory=ForgeMcpConfig)
@@ -2003,6 +2023,9 @@ class SkuldSettings(BaseSettings):
             return self
         if self.cli_type == "muse":
             self.transport_adapter = "skuld.transports.muse.MuseMSPTransport"
+            return self
+        if self.cli_type == "antigravity":
+            self.transport_adapter = "skuld.transports.antigravity.AntigravityACPTransport"
             return self
 
         if self.transport == "subprocess":

@@ -115,6 +115,23 @@ describe('createMockSetupService', () => {
     await expect(service.submitEnrollmentCode('missing', 'c')).rejects.toThrow('not found');
   });
 
+  it('runs the Antigravity sign-in as a paste-code flow pointing at Google', async () => {
+    const service = createMockSetupService({ latencyMs: 0 });
+    expect((await service.listCatalog()).find((e) => e.slug === 'antigravity')).toMatchObject({
+      name: 'Google Gemini (Antigravity)',
+      authType: 'browser_login',
+      credentialEnrollment: { method: 'antigravity_login' },
+    });
+    const agy = await service.startEnrollment('antigravity', 'antigravity-credentials');
+    expect(agy.inputRequired).toBe(true);
+    const waiting = await service.getEnrollment(agy.id);
+    expect(waiting.state).toBe('awaiting_user');
+    expect(waiting.verificationUri).toContain('accounts.google.com');
+    expect(waiting.userCode).toBe('');
+    expect((await service.submitEnrollmentCode(agy.id, 'code')).state).toBe('complete');
+    expect((await service.listIntegrations()).map((c) => c.slug)).toEqual(['antigravity']);
+  });
+
   it('signs an existing account in again in place, keeping its id', async () => {
     const service = createMockSetupService({ latencyMs: 0, enrollmentPolls: 1 });
     const first = await service.startEnrollment('codex', 'codex-work');

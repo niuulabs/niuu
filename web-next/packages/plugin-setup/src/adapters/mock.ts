@@ -14,6 +14,12 @@ import type {
 } from '../domain/setup';
 import type { ISetupService } from '../ports';
 
+/** Sign-in methods where the user pastes a code back, with the page that issues it. */
+const PASTE_CODE_VERIFICATION_URIS: Record<string, string> = {
+  claude_setup: 'https://claude.ai/oauth/authorize?client_id=mock',
+  antigravity_login: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=mock',
+};
+
 export const MOCK_CATALOG: CatalogEntry[] = [
   {
     slug: 'anthropic',
@@ -81,6 +87,21 @@ export const MOCK_CATALOG: CatalogEntry[] = [
       method: 'grok_device',
       credentialField: 'auth.json',
       defaultCredentialName: 'grok-credentials',
+    },
+    signInAvailable: true,
+  },
+  {
+    slug: 'antigravity',
+    name: 'Google Gemini (Antigravity)',
+    description: 'Sign in with your Google AI Pro or Ultra account for Gemini sessions',
+    integrationType: 'ai_provider',
+    authType: 'browser_login',
+    credentialSchema: {},
+    configSchema: {},
+    credentialEnrollment: {
+      method: 'antigravity_login',
+      credentialField: 'antigravity-oauth-token',
+      defaultCredentialName: 'antigravity-credentials',
     },
     signInAvailable: true,
   },
@@ -633,7 +654,7 @@ export function createMockSetupService(options: MockSetupOptions = {}): ISetupSe
       );
       if (existing) return publicEnrollment(existing);
       sequence += 1;
-      const isBrowser = entry.credentialEnrollment.method === 'claude_setup';
+      const isBrowser = entry.credentialEnrollment.method in PASTE_CODE_VERIFICATION_URIS;
       const row: EnrollmentRow = {
         id: `enroll-${sequence}`,
         connectionId: connectionId || `pending-${sequence}`,
@@ -657,8 +678,10 @@ export function createMockSetupService(options: MockSetupOptions = {}): ISetupSe
       if (!row) throw new Error('Credential enrollment not found');
       if (row.state === 'pending') {
         row.state = 'awaiting_user';
+        const method = catalog.find((candidate) => candidate.slug === row.providerSlug)!
+          .credentialEnrollment!.method;
         row.verificationUri = row.inputRequired
-          ? 'https://claude.ai/oauth/authorize?client_id=mock'
+          ? PASTE_CODE_VERIFICATION_URIS[method]!
           : 'https://auth.openai.com/codex/device';
         row.userCode = row.inputRequired ? '' : 'MOCK-1234';
       } else if (row.state === 'awaiting_user' && !row.inputRequired) {

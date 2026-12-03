@@ -12,6 +12,7 @@ from niuu.adapters.cli.runtime import (
 from niuu.ports.cli import CLITransport, EventCallback, TransportCapabilities
 
 # Re-export concrete transports so `from skuld.transports import X` works
+from skuld.transports.antigravity import AntigravityACPTransport  # noqa: E402
 from skuld.transports.codex import (  # noqa: E402
     _CODEX_TOOL_MAP,
     CodexSubprocessTransport,
@@ -39,6 +40,7 @@ from skuld.transports.subprocess import SubprocessTransport  # noqa: E402
 from skuld.transports.tmux_interactive import TmuxInteractiveTransport  # noqa: E402
 
 __all__ = [
+    "AntigravityACPTransport",
     "CLITransport",
     "CodexSubprocessTransport",
     "CodexWebSocketTransport",

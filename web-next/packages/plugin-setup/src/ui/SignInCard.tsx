@@ -356,7 +356,7 @@ function EnrollmentSignInCard({
                 <form className="setup-form" onSubmit={sendCode}>
                   <Field
                     label="Paste the code the page shows you"
-                    hint="Claude hands you a one-time authorization code after you approve."
+                    hint={`${entry.name} shows a one-time code after you approve. Paste the code, or the full URL of that page.`}
                   >
                     <Input
                       autoComplete="off"

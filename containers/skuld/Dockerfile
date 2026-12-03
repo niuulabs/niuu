@@ -185,6 +185,12 @@ RUN cd /opt/npm-bootstrap \
 COPY containers/skuld/install-muse.sh /tmp/install-muse.sh
 RUN sh /tmp/install-muse.sh "$TARGETARCH" && rm /tmp/install-muse.sh
 
+# Pinned Antigravity CLI for Gemini sessions (ACP over stdio) and the Google sign-in
+# the login worker runs. Sessions read ~/.gemini/antigravity-cli/antigravity-oauth-token,
+# the file the platform mounts after a wizard sign-in.
+COPY containers/skuld/install-agy.sh /tmp/install-agy.sh
+RUN sh /tmp/install-agy.sh "$TARGETARCH" && rm /tmp/install-agy.sh
+
 # Create app user with UID 1000 (matches helm chart runAsUser)
 RUN existing=$(getent passwd 1000 | cut -d: -f1) && \
     [ -n "$existing" ] && userdel -r "$existing" || true && \
@@ -210,7 +216,7 @@ RUN --network=none --mount=type=bind,from=project,source=/dist,target=/tmp/dist 
     uv pip install --python /opt/venv/bin/python --no-deps --no-cache --offline /tmp/dist/*.whl
 
 # Fail the image build if an advertised CLI is missing or cannot execute.
-RUN claude --version && codex --version && opencode --version && grok --version && pi --version && muse --version \
+RUN claude --version && codex --version && opencode --version && grok --version && pi --version && muse --version && agy --version \
     && bwrap --version
 
 # Switch to non-root user

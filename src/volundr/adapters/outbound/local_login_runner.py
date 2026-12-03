@@ -26,6 +26,7 @@ from pathlib import Path
 from uuid import UUID
 
 from volundr.domain.models import (
+    CODE_ENTRY_ENROLLMENT_METHODS,
     CredentialEnrollment,
     CredentialEnrollmentPoll,
     CredentialEnrollmentState,
@@ -35,7 +36,12 @@ from volundr.domain.ports import CredentialEnrollmentRunnerPort
 logger = logging.getLogger(__name__)
 
 #: Which CLI each enrollment method signs in with, by its executable's usual name.
-METHOD_CLIS = {"claude_setup": "claude", "codex_device": "codex", "grok_device": "grok"}
+METHOD_CLIS = {
+    "claude_setup": "claude",
+    "codex_device": "codex",
+    "grok_device": "grok",
+    "antigravity_login": "agy",
+}
 WORKER_MODULE = "volundr.adapters.outbound.login_worker"
 WORKER_LOG = "worker.log"
 DEFAULT_ROOT_PREFIX = "niuu-login-"
@@ -51,7 +57,8 @@ class LocalLoginRunner(CredentialEnrollmentRunnerPort):
     """Run ``login_worker.py`` as a host process and read its status from its directory.
 
     Args:
-        claude_executable / codex_executable / grok_executable: The CLI each login runs.
+        claude_executable / codex_executable / grok_executable / agy_executable: The CLI
+            each login runs.
             A path must exist; a command name (the default is the CLI's usual one) is
             looked up on ``PATH``, and a login whose CLI is not installed is not offered.
         worker_python: The interpreter that runs the worker (this platform's own).
@@ -70,6 +77,7 @@ class LocalLoginRunner(CredentialEnrollmentRunnerPort):
         claude_executable: str = "",
         codex_executable: str = "",
         grok_executable: str = "",
+        agy_executable: str = "",
         worker_python: str = "",
         temporary_dir: str = "",
         worker_interval: float = 0.1,
@@ -81,6 +89,7 @@ class LocalLoginRunner(CredentialEnrollmentRunnerPort):
             "claude_setup": str(claude_executable),
             "codex_device": str(codex_executable),
             "grok_device": str(grok_executable),
+            "antigravity_login": str(agy_executable),
         }
         self._executables = {
             method: path
@@ -188,7 +197,7 @@ class LocalLoginRunner(CredentialEnrollmentRunnerPort):
             shutil.rmtree(root, ignore_errors=True)
 
     async def submit_code(self, enrollment: CredentialEnrollment, code: str) -> None:
-        if enrollment.method != "claude_setup":
+        if enrollment.method not in CODE_ENTRY_ENROLLMENT_METHODS:
             raise ValueError("This login does not accept an authorization code")
         login = self._logins.get(enrollment.id)
         if login is None or login.process.returncode is not None:

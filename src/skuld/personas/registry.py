@@ -24,6 +24,15 @@ PROJECTORS: dict[str, PersonaProjector] = {
             "systemPrompt and a Grok build that ignores it plays the persona without them"
         ),
     ),
+    "antigravity": InstructionOnlyProjector(
+        "antigravity",
+        delivery="unverified",
+        why=(
+            "Antigravity's ACP has no standard system prompt field; the instructions are "
+            "sent with the session and an agy build that ignores them plays the persona "
+            "without them"
+        ),
+    ),
     "pi": InstructionOnlyProjector("pi", delivery="append"),
     "dsh": InstructionOnlyProjector("dsh", delivery="append"),
     "muse": InstructionOnlyProjector(
@@ -56,6 +65,7 @@ ENGINE_BY_ADAPTER: dict[str, str] = {
     "skuld.transports.codex.CodexSubprocessTransport": "codex",
     "skuld.transports.opencode.OpenCodeHttpTransport": "opencode",
     "skuld.transports.grok.GrokACPTransport": "grok",
+    "skuld.transports.antigravity.AntigravityACPTransport": "antigravity",
     "skuld.transports.pi.PiRpcTransport": "pi",
     "skuld.transports.dsh.DshJsonRpcTransport": "dsh",
     "skuld.transports.muse.MuseMSPTransport": "muse",

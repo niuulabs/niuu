@@ -91,6 +91,8 @@ class TransportLifecycleMixin:
             "ask_user_question_enabled": self._settings.ask_user_question_enabled,
             "acp_prompt_timeout_s": self._settings.acp_prompt_timeout_s,
             "muse_bin": self._settings.muse_bin,
+            "agy_bin": self._settings.agy_bin,
+            "grok_bin": self._settings.grok_bin,
             "pi_bin": self._settings.pi.binary,
             "pi_agent_dir": self._settings.pi.agent_dir,
             "pi_session_dir": self._settings.pi.session_dir,

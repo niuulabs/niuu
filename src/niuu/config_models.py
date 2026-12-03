@@ -161,6 +161,24 @@ def default_session_definitions() -> dict[str, SessionDefinitionConfig]:
                 },
             },
         ),
+        "skuldGemini": SessionDefinitionConfig(
+            enabled=True,
+            display_name="Google Gemini",
+            description=(
+                "Google's Antigravity coding agent running Gemini, signed in with your "
+                "Google AI Pro or Ultra account."
+            ),
+            labels=["session", "gemini"],
+            default_model="gemini-4-neon",
+            compatible_providers=["google"],
+            defaults={
+                "broker": {
+                    "cliType": "antigravity",
+                    "transportAdapter": ("skuld.transports.antigravity.AntigravityACPTransport"),
+                    "agentTeams": False,
+                },
+            },
+        ),
         "skuldMuse": SessionDefinitionConfig(
             enabled=True,
             display_name="Meta Muse Code",

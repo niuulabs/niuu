@@ -1,4 +1,7 @@
-import { withDefaultSourceControlIntegrations } from './launchWizardModel';
+import {
+  FALLBACK_SESSION_DEFINITIONS,
+  withDefaultSourceControlIntegrations,
+} from './launchWizardModel';
 import { describe, expect, it } from 'vitest';
 import type {
   ClusterResourceInfo,
@@ -103,6 +106,17 @@ describe('LaunchWizard helpers', () => {
     expect(definitionToTaskType('skuldClaudeInteractive')).toBe('skuld-claude-interactive');
     expect(definitionToTaskType('skuldOpenCode')).toBe('skuld-opencode');
     expect(definitionToTaskType('raw-task')).toBe('raw-task');
+  });
+
+  it('keeps the Gemini fallback definition on its Google model, task type and CLI tool', () => {
+    const gemini = FALLBACK_SESSION_DEFINITIONS.find((d) => d.key === 'skuldGemini')!;
+    expect(gemini.defaultModel).toBe('gemini-4-neon');
+    expect(gemini.compatibleProviders).toEqual(['google']);
+    expect(normalizeDefinitionKey('gemini')).toBe('skuldGemini');
+    expect(normalizeDefinitionKey('skuld-gemini')).toBe('skuldGemini');
+    expect(deriveCliTool('skuldGemini')).toBe('gemini');
+    expect(definitionToTaskType('skuldGemini')).toBe('skuld-gemini');
+    expect(getDefinitionRune('gemini')).toBe(getDefinitionRune('skuldGemini'));
   });
 
   it('formats workspace and repo metadata', () => {
