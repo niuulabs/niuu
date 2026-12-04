@@ -1293,7 +1293,7 @@ function IntegrationsResourceCard({
   );
   const selectedConnection = selectedConnections[0] ?? null;
   const selectedEnrollmentSpec = enrollmentSpec(selectedEntry);
-  const loginLabel = selectedEnrollmentSpec?.method === 'claude_setup' ? 'Claude Code' : 'Codex';
+  const loginLabel = selectedEntry?.name ?? '';
 
   const credentialSchema = normalizeCatalogSchema(
     selectedEntry?.credentialSchema ?? selectedEntry?.credential_schema,
@@ -1743,7 +1743,7 @@ function IntegrationsResourceCard({
                     the provider login page
                   </a>{' '}
                   {currentEnrollment.inputRequired ? (
-                    'and approve access, then paste the authorization code below.'
+                    'and approve access, then paste the authorization code (or the full URL of the page that shows it) below.'
                   ) : (
                     <>
                       and enter code <strong>{currentEnrollment.userCode}</strong>.
@@ -1760,7 +1760,7 @@ function IntegrationsResourceCard({
                       <input
                         id="provider-authorization-code"
                         className="settings-field__control"
-                        placeholder="Paste the code from Claude here"
+                        placeholder={`Paste the code from ${loginLabel} here`}
                         type="password"
                         autoComplete="off"
                         value={authorizationCode}
@@ -1795,9 +1795,9 @@ function IntegrationsResourceCard({
                   image, which can take a few minutes.
                 </span>
               ) : null}
-              {selectedEnrollmentSpec?.method === 'claude_setup' ? (
+              {selectedEnrollmentSpec ? (
                 <p className="settings-resource__copy">
-                  Connects Claude Code using your subscription.
+                  Connects {loginLabel} using your subscription.
                 </p>
               ) : null}
               {currentEnrollment?.state === 'complete' ? (

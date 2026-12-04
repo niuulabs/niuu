@@ -898,125 +898,249 @@ describe('SettingsPage', () => {
     );
   });
 
-  it.each(['codex', 'claude-code'])('connects %s through shared Integrations', async (slug) => {
-    const isClaude = slug === 'claude-code';
-    const label = isClaude ? 'Claude Code' : 'Codex';
-    routerMocks.params = { providerId: 'integrations', sectionId: 'connections' };
-    const challenge = {
-      id: 'enrollment-1',
-      connectionId: 'codex-connection-1',
-      providerSlug: slug,
-      credentialName: 'codex-credentials',
-      state: 'awaiting_user',
-      verificationUri: 'https://auth.openai.com/codex/device',
-      userCode: 'ABCD-EFGH',
-      expiresAt: '2026-08-01T12:15:00Z',
-      errorCode: '',
-      inputRequired: isClaude,
-    };
-    apiMocks.post.mockImplementation(async (path: string) => {
-      if (path === '/api/v1/integrations/enrollments') return challenge;
-      return null;
-    });
-    apiMocks.get.mockImplementation(async (path: string) => {
-      if (path === '/settings') {
-        return {
-          title: 'Integrations',
-          scope: 'user',
-          sections: [
-            {
-              id: 'connections',
-              label: 'Connections',
-              fields: [],
-              resources: [
-                {
-                  id: 'integration_connections',
-                  type: 'integrations',
-                  label: 'Integration connections',
-                  listPath: '/api/v1/integrations',
-                  catalogPath: '/api/v1/integrations/catalog',
-                  createPath: '/api/v1/integrations',
-                  deletePath: '/api/v1/integrations/{id}',
-                  credentialListPath: '/api/v1/credentials/user',
-                  testPath: '/api/v1/integrations/{id}/test',
-                  oauthAuthorizePath: '/api/v1/integrations/oauth/{slug}/authorize',
-                  oauthDisconnectPath: '/api/v1/integrations/oauth/{slug}/disconnect',
-                  enrollmentStartPath: '/api/v1/integrations/enrollments',
-                  enrollmentStatusPath: '/api/v1/integrations/enrollments/{id}',
-                  enrollmentCancelPath: '/api/v1/integrations/enrollments/{id}',
-                  enrollmentCodePath: '/api/v1/integrations/enrollments/{id}/code',
-                },
-              ],
-            },
-          ],
-        };
-      }
-      if (path === '/api/v1/credentials/user') return { credentials: [] };
-      if (path === '/api/v1/integrations') {
-        return [
-          {
-            id: 'codex-connection-1',
-            slug,
-            integrationType: 'ai_provider',
-            credentialName: 'codex-credentials',
-            credentialStatus: 'auth_required',
-            enabled: true,
-          },
-        ];
-      }
-      if (path === '/api/v1/integrations/catalog') {
-        return [
-          {
-            id: slug,
-            slug,
-            name: isClaude ? 'Claude Code (subscription)' : 'OpenAI Codex (ChatGPT)',
-            integration_type: 'ai_provider',
-            auth_type: isClaude ? 'browser_login' : 'device_code',
-            credential_schema: {},
-            config_schema: {},
-            credential_enrollment: {
-              method: isClaude ? 'claude_setup' : 'codex_device',
-              credential_field: 'auth.json',
-              default_credential_name: 'codex-credentials',
-            },
-          },
-        ];
-      }
-      if (path === '/api/v1/integrations/enrollments/enrollment-1') return challenge;
-      throw new Error(`Unexpected GET ${path}`);
-    });
-
-    wrap(<SettingsPage />);
-
-    const reconnect = await screen.findByRole('button', { name: `Reconnect ${label}` });
-    expect(screen.getByText('Reconnect required')).toBeTruthy();
-    fireEvent.click(reconnect);
-
-    if (isClaude) {
-      fireEvent.change(await screen.findByLabelText('Authorization code'), {
-        target: { value: 'test-browser-code' },
+  it.each([
+    {
+      slug: 'codex',
+      name: 'OpenAI Codex (ChatGPT)',
+      method: 'codex_device',
+      authType: 'device_code',
+      paste: false,
+    },
+    {
+      slug: 'claude-code',
+      name: 'Claude Code (subscription)',
+      method: 'claude_setup',
+      authType: 'browser_login',
+      paste: true,
+    },
+    {
+      slug: 'grok-build',
+      name: 'Grok Build (xAI sign-in)',
+      method: 'grok_device',
+      authType: 'device_code',
+      paste: false,
+    },
+    {
+      slug: 'antigravity',
+      name: 'Google Gemini (Antigravity)',
+      method: 'antigravity_login',
+      authType: 'browser_login',
+      paste: true,
+    },
+  ])(
+    'connects $slug through shared Integrations',
+    async ({ slug, name, method, authType, paste }) => {
+      const isClaude = paste;
+      const label = name;
+      routerMocks.params = { providerId: 'integrations', sectionId: 'connections' };
+      const challenge = {
+        id: 'enrollment-1',
+        connectionId: 'codex-connection-1',
+        providerSlug: slug,
+        credentialName: 'codex-credentials',
+        state: 'awaiting_user',
+        verificationUri: 'https://auth.openai.com/codex/device',
+        userCode: 'ABCD-EFGH',
+        expiresAt: '2026-08-01T12:15:00Z',
+        errorCode: '',
+        inputRequired: isClaude,
+      };
+      apiMocks.post.mockImplementation(async (path: string) => {
+        if (path === '/api/v1/integrations/enrollments') return challenge;
+        return null;
       });
-      fireEvent.click(screen.getByRole('button', { name: 'Complete sign-in' }));
-      await waitFor(() =>
-        expect(apiMocks.post).toHaveBeenCalledWith(
-          '/api/v1/integrations/enrollments/enrollment-1/code',
-          { code: 'test-browser-code' },
-        ),
-      );
-      expect(await screen.findByText('Completing sign-in…')).toBeTruthy();
-    } else {
-      expect(await screen.findByText('ABCD-EFGH')).toBeTruthy();
-    }
-    expect(screen.getByRole('link', { name: 'the provider login page' }).getAttribute('href')).toBe(
-      challenge.verificationUri,
-    );
-    expect(apiMocks.post).toHaveBeenCalledWith('/api/v1/integrations/enrollments', {
-      slug,
-      credential_name: 'codex-credentials',
-      connection_id: 'codex-connection-1',
-    });
-    expect(screen.queryByText('Create a new credential')).toBeNull();
-  });
+      apiMocks.get.mockImplementation(async (path: string) => {
+        if (path === '/settings') {
+          return {
+            title: 'Integrations',
+            scope: 'user',
+            sections: [
+              {
+                id: 'connections',
+                label: 'Connections',
+                fields: [],
+                resources: [
+                  {
+                    id: 'integration_connections',
+                    type: 'integrations',
+                    label: 'Integration connections',
+                    listPath: '/api/v1/integrations',
+                    catalogPath: '/api/v1/integrations/catalog',
+                    createPath: '/api/v1/integrations',
+                    deletePath: '/api/v1/integrations/{id}',
+                    credentialListPath: '/api/v1/credentials/user',
+                    testPath: '/api/v1/integrations/{id}/test',
+                    oauthAuthorizePath: '/api/v1/integrations/oauth/{slug}/authorize',
+                    oauthDisconnectPath: '/api/v1/integrations/oauth/{slug}/disconnect',
+                    enrollmentStartPath: '/api/v1/integrations/enrollments',
+                    enrollmentStatusPath: '/api/v1/integrations/enrollments/{id}',
+                    enrollmentCancelPath: '/api/v1/integrations/enrollments/{id}',
+                    enrollmentCodePath: '/api/v1/integrations/enrollments/{id}/code',
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        if (path === '/api/v1/credentials/user') return { credentials: [] };
+        if (path === '/api/v1/integrations') {
+          return [
+            {
+              id: 'codex-connection-1',
+              slug,
+              integrationType: 'ai_provider',
+              credentialName: 'codex-credentials',
+              credentialStatus: 'auth_required',
+              enabled: true,
+            },
+          ];
+        }
+        if (path === '/api/v1/integrations/catalog') {
+          return [
+            {
+              id: slug,
+              slug,
+              name,
+              integration_type: 'ai_provider',
+              auth_type: authType,
+              credential_schema: {},
+              config_schema: {},
+              credential_enrollment: {
+                method,
+                credential_field: 'auth.json',
+                default_credential_name: 'codex-credentials',
+              },
+            },
+          ];
+        }
+        if (path === '/api/v1/integrations/enrollments/enrollment-1') return challenge;
+        throw new Error(`Unexpected GET ${path}`);
+      });
+
+      wrap(<SettingsPage />);
+
+      const reconnect = await screen.findByRole('button', { name: `Reconnect ${label}` });
+      expect(screen.getByText('Reconnect required')).toBeTruthy();
+      fireEvent.click(reconnect);
+
+      if (isClaude) {
+        const input = await screen.findByLabelText('Authorization code');
+        expect(input.getAttribute('placeholder')).toBe(`Paste the code from ${name} here`);
+        expect(screen.getByText(`Connects ${name} using your subscription.`)).toBeTruthy();
+        fireEvent.change(input, {
+          target: { value: 'test-browser-code' },
+        });
+        fireEvent.click(screen.getByRole('button', { name: 'Complete sign-in' }));
+        await waitFor(() =>
+          expect(apiMocks.post).toHaveBeenCalledWith(
+            '/api/v1/integrations/enrollments/enrollment-1/code',
+            { code: 'test-browser-code' },
+          ),
+        );
+        expect(await screen.findByText('Completing sign-in…')).toBeTruthy();
+      } else {
+        expect(await screen.findByText('ABCD-EFGH')).toBeTruthy();
+      }
+      expect(
+        screen.getByRole('link', { name: 'the provider login page' }).getAttribute('href'),
+      ).toBe(challenge.verificationUri);
+      expect(apiMocks.post).toHaveBeenCalledWith('/api/v1/integrations/enrollments', {
+        slug,
+        credential_name: 'codex-credentials',
+        connection_id: 'codex-connection-1',
+      });
+      expect(screen.queryByText('Create a new credential')).toBeNull();
+    },
+  );
+
+  it.each([
+    { slug: 'codex', name: 'OpenAI Codex (ChatGPT)', method: 'codex_device' },
+    { slug: 'grok-build', name: 'Grok Build (xAI sign-in)', method: 'grok_device' },
+    { slug: 'antigravity', name: 'Google Gemini (Antigravity)', method: 'antigravity_login' },
+  ])(
+    'names the connected $slug account after its catalog entry, not Codex',
+    async ({ slug, name, method }) => {
+      routerMocks.params = { providerId: 'integrations', sectionId: 'connections' };
+      apiMocks.post.mockImplementation(async (path: string) => {
+        if (path === '/api/v1/integrations/enrollments') {
+          return {
+            id: 'enrollment-done',
+            connectionId: 'connection-1',
+            providerSlug: slug,
+            credentialName: 'creds',
+            state: 'complete',
+            verificationUri: '',
+            userCode: '',
+            expiresAt: '2026-08-01T12:15:00Z',
+            errorCode: '',
+            inputRequired: false,
+          };
+        }
+        return null;
+      });
+      apiMocks.get.mockImplementation(async (path: string) => {
+        if (path === '/settings') {
+          return {
+            title: 'Integrations',
+            scope: 'user',
+            sections: [
+              {
+                id: 'connections',
+                label: 'Connections',
+                fields: [],
+                resources: [
+                  {
+                    id: 'integration_connections',
+                    type: 'integrations',
+                    label: 'Integration connections',
+                    listPath: '/api/v1/integrations',
+                    catalogPath: '/api/v1/integrations/catalog',
+                    createPath: '/api/v1/integrations',
+                    deletePath: '/api/v1/integrations/{id}',
+                    credentialListPath: '/api/v1/credentials/user',
+                    testPath: '/api/v1/integrations/{id}/test',
+                    oauthAuthorizePath: '/api/v1/integrations/oauth/{slug}/authorize',
+                    oauthDisconnectPath: '/api/v1/integrations/oauth/{slug}/disconnect',
+                    enrollmentStartPath: '/api/v1/integrations/enrollments',
+                    enrollmentStatusPath: '/api/v1/integrations/enrollments/{id}',
+                    enrollmentCancelPath: '/api/v1/integrations/enrollments/{id}',
+                    enrollmentCodePath: '/api/v1/integrations/enrollments/{id}/code',
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        if (path === '/api/v1/credentials/user') return { credentials: [] };
+        if (path === '/api/v1/integrations') return [];
+        if (path === '/api/v1/integrations/catalog') {
+          return [
+            {
+              id: slug,
+              slug,
+              name,
+              integration_type: 'ai_provider',
+              auth_type: 'device_code',
+              credential_schema: {},
+              config_schema: {},
+              credential_enrollment: {
+                method,
+                credential_field: 'auth.json',
+                default_credential_name: 'creds',
+              },
+            },
+          ];
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      });
+
+      wrap(<SettingsPage />);
+
+      fireEvent.click(await screen.findByRole('button', { name: `Connect ${name}` }));
+      expect(await screen.findByText(`${name} account connected.`)).toBeTruthy();
+      expect(screen.queryByText(/Codex account connected/)).toBeNull();
+    },
+  );
 
   describe('reconnecting an account that signs in through the provider dialog', () => {
     const codexAccount = (status: string, errorCode: string | null = null) => ({

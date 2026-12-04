@@ -28,6 +28,10 @@ MODEL_EFFORTS: dict[str, tuple[str, ...]] = {
     "grok-4.7": ("low", "medium", "high", "xhigh"),
     "grok-4.6": ("low", "medium", "high", "xhigh"),
     "grok-4.5": ("low", "medium", "high"),
+    # Effort levels `agy models` (Antigravity CLI 1.5.23) lists for each Gemini 4 model.
+    "gemini-4-neon": ("low", "medium", "high", "xhigh"),
+    "gemini-4-carbon": ("low", "medium", "high"),
+    "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
     "muse-spark-1.3": MUSE_EFFORTS,
     "muse-spark-1.2": MUSE_EFFORTS,
     "muse-spark-1.3-contributor": MUSE_EFFORTS,

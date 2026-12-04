@@ -90,6 +90,7 @@ describe('catalog helpers', () => {
       'claude-code',
       'codex',
       'grok-build',
+      'antigravity',
       'xai',
       'deepseek',
     ]);
@@ -311,6 +312,15 @@ describe('interactive sign-in helpers', () => {
     expect(enrollmentFailureMessage({ ...enrollment, errorCode: 'unexpected_login_url' })).toMatch(
       /unexpected address/,
     );
+    expect(enrollmentFailureMessage({ ...enrollment, errorCode: 'agy_exit_3' })).toBe(
+      'The Antigravity sign-in helper exited with code 3 before finishing. Try again.',
+    );
+    expect(enrollmentFailureMessage({ ...enrollment, errorCode: 'agy_token_not_found' })).toMatch(
+      /Antigravity finished without handing back a token/,
+    );
+    expect(enrollmentFailureMessage({ ...enrollment, errorCode: 'grok_exit_137' })).toBe(
+      'The Grok sign-in helper exited with code 137 before finishing. Try again.',
+    );
     expect(enrollmentFailureMessage({ ...enrollment, errorCode: 'other' })).toBe(
       'Sign-in failed (other).',
     );
@@ -436,6 +446,25 @@ describe('connection credential state', () => {
     expect(credentialProblemLabel({ ...connection, credentialErrorCode: 'grok_exit_1' })).toBe(
       'Last sign-in problem: grok exit 1.',
     );
+  });
+});
+
+describe('Google Gemini sign-in group', () => {
+  it('offers Gemini as a sign-in only pane', () => {
+    const step = WIZARD_STEPS.find((s) => s.id === 'providers')!;
+    const google = providerGroups(MOCK_CATALOG, step).find((g) => g.key === 'google')!;
+    expect(google.title).toBe('Google · Gemini');
+    expect(google.signInLabel).toBe('Sign in with Google');
+    expect(google.keyEntry).toBeUndefined();
+    expect(google.signInEntry?.slug).toBe('antigravity');
+    expect(availableModes(google)).toEqual(['signin']);
+    expect(entryForMode(google, 'signin')?.name).toBe('Google Gemini (Antigravity)');
+    expect(
+      providerGroups(
+        MOCK_CATALOG.filter((entry) => entry.slug !== 'antigravity'),
+        step,
+      ).some((g) => g.key === 'google'),
+    ).toBe(false);
   });
 });
 

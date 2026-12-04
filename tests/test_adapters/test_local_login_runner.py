@@ -175,6 +175,14 @@ class TestWhatItOffers:
         assert run.supports_enrollment("claude_setup")
         assert not run.supports_enrollment("grok_device")
 
+    def test_agy_is_found_on_path_for_the_antigravity_login(self, tmp_path, monkeypatch):
+        agy = cli(tmp_path, FAKE_CLAUDE)
+        monkeypatch.setattr(llr.shutil, "which", lambda name: str(agy) if name == "agy" else None)
+        run = LocalLoginRunner()
+
+        assert run.supports_enrollment("antigravity_login")
+        assert not run.supports_enrollment("claude_setup")
+
     def test_a_configured_executable_that_does_not_exist_is_refused(self, tmp_path):
         with pytest.raises(ValueError, match="does not exist"):
             LocalLoginRunner(claude_executable=str(tmp_path / "nope"))
@@ -191,15 +199,16 @@ class TestWhatItOffers:
 
 
 class TestCodes:
-    async def test_only_the_claude_login_takes_a_code(self, tmp_path):
+    async def test_a_device_code_login_takes_no_code(self, tmp_path):
         run = runner(tmp_path, cli(tmp_path, FAKE_CLAUDE))
         with pytest.raises(ValueError, match="does not accept"):
             await run.submit_code(enrollment("codex_device"), "x")
 
-    async def test_a_code_for_a_login_that_is_not_running_is_refused(self, tmp_path):
+    @pytest.mark.parametrize("method", ["claude_setup", "antigravity_login"])
+    async def test_a_code_for_a_login_that_is_not_running_is_refused(self, tmp_path, method):
         run = runner(tmp_path, cli(tmp_path, FAKE_CLAUDE))
         with pytest.raises(ValueError, match="not running"):
-            await run.submit_code(enrollment(), "x")
+            await run.submit_code(enrollment(method), "x")
 
 
 async def test_a_worker_that_ignores_sigterm_is_killed():

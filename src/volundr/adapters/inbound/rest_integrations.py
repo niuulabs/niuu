@@ -20,6 +20,7 @@ from niuu.http_compat import LegacyRouteNotice, warn_on_legacy_route
 from volundr.adapters.inbound.auth import extract_principal
 from volundr.adapters.outbound.mcp_oauth import MCPOAuthDiscovery
 from volundr.domain.models import (
+    CODE_ENTRY_ENROLLMENT_METHODS,
     CredentialEnrollment,
     IntegrationConnection,
     IntegrationDefinition,
@@ -371,7 +372,7 @@ class CredentialEnrollmentResponse(BaseModel):
             user_code=enrollment.user_code,
             expires_at=enrollment.expires_at,
             error_code=enrollment.error_code,
-            input_required=enrollment.method == "claude_setup",
+            input_required=enrollment.method in CODE_ENTRY_ENROLLMENT_METHODS,
         )
 
 

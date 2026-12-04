@@ -1,10 +1,12 @@
-# Connect Codex and Claude Code
+# Connect Codex, Claude Code, Grok Build and Google Gemini
 
-In **Settings → Integrations → Connections**, choose **OpenAI Codex (ChatGPT)**
-or **Claude Code (subscription)** and connect. Codex shows a device code to enter
-on OpenAI's page. Claude opens its authorization page; paste the returned
-authorization code into Niuu. Neither flow asks you to handle an API key or a
-credential file.
+In **Settings → Integrations → Connections**, choose **OpenAI Codex (ChatGPT)**,
+**Claude Code (subscription)**, **Grok Build (xAI sign-in)** or **Google Gemini
+(Antigravity)** and connect. Codex and Grok show a device code to enter on the
+provider's page. Claude and Google open their authorization page; after you
+approve, paste the code the provider shows (for Google, the code or the full URL
+of the antigravity.google page you land on) into Niuu. No flow asks you to
+handle an API key or a credential file.
 
 Credentials are stored under the signed-in Niuu user's identity in the configured
 credential store. Enabled connections are included automatically when launching
@@ -15,6 +17,17 @@ is delivered through the existing secret-injection manifest as
 Use Reconnect if Claude requires authorization again. These tokens do not
 support Claude Remote Control or claude.ai connectors. The separate Anthropic API connection remains available.
 
+Grok's and Google's sign-ins are files: `~/.grok/auth.json`, and
+`~/.gemini/antigravity-cli/antigravity-oauth-token` for the Antigravity CLI
+(`agy`) that runs Gemini sessions. Grok's expires after 7 days. Google's carries a
+refresh token, so it lasts until Google revokes it (you remove the Antigravity
+app from your Google account, or change your password); `agy` refreshes the
+hour-long access token itself. Google requests the `cloud-platform` scope
+alongside Antigravity's own, as its own CLI does. A session started with a revoked
+token fails at its first prompt and asks for Reconnect. Running directly on a
+host process cannot take a credential file, so Grok and Gemini sessions need a
+container, VM or Kubernetes session.
+
 ## Deployment
 
 Configure the adapter in the service that actually serves the integrations API
@@ -23,7 +36,8 @@ Configure the adapter in the service that actually serves the integrations API
 - `credentialEnrollmentRunner.adapter`:
   `volundr.adapters.outbound.k8s_login_runner.KubernetesLoginRunner`
 - `credentialEnrollmentRunner.kwargs.image`: a pinned Skuld image containing
-  `/opt/venv/bin/python`, `/usr/local/bin/codex`, and `/usr/local/bin/claude`.
+  `/opt/venv/bin/python`, `/usr/local/bin/codex`, `/usr/local/bin/claude`,
+  `/usr/local/bin/grok` and `/usr/local/bin/agy`.
 - `credentialEnrollmentRunner.kwargs.namespace`: a dedicated namespace, such as
   `niuu-logins`. Do not use the control-plane namespace.
 
@@ -71,3 +85,4 @@ Provider references:
 
 - [Codex app-server authentication](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
 - [Claude Code setup-token](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token)
+- [Antigravity CLI authentication](https://antigravity.google/docs/install/?tab=cli)

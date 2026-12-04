@@ -45,6 +45,7 @@ Forge offers these as session definitions (`src/niuu/config_models.py`).
 | Claude Code Interactive | `tmux_interactive.TmuxInteractiveTransport` | Real `claude` REPL in tmux (TTY bytes) | no | yes | native: typed into the live pane |
 | OpenAI Codex, Codex (Batch) | `codex_ws.CodexWebSocketTransport` | `codex app-server`, JSON-RPC 2.0 over WebSocket on a Unix socket | yes | yes | live: appended to the running turn |
 | xAI Grok Build | `grok.GrokACPTransport` | Agent Client Protocol over stdio (`grok agent stdio`) | yes | yes | interrupt, then resume |
+| Google Gemini (Antigravity) | `antigravity.AntigravityACPTransport` | Agent Client Protocol over stdio (`agy acp --stdio`) | yes | yes | interrupt, then resume |
 | Meta Muse Code | `muse.MuseMSPTransport` | Muse Session Protocol (JSON-RPC) over stdio (`muse serve`) | yes | yes | native (`turn/start ifBusy: steer`) |
 | PI | `pi.PiRpcTransport` | PI's JSONL RPC over stdio | yes | yes | native |
 | OpenCode | `opencode.OpenCodeHttpTransport` | `opencode serve`: REST for commands, SSE for events | yes | yes | no |
@@ -70,6 +71,7 @@ room participant instead (see [Channels, rooms and Forge tools](channels-and-too
 | Claude (all Claude transports) | The host's claude.ai subscription login in `~/.claude`. The session gateway strips `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` from the child env | the `claude_auth` setting (env `SKULD__CLAUDE_AUTH`) set to `api_key` keeps the platform key, and any value other than `subscription` or `api_key` is refused at startup; the `claude_oauth_token_file` setting (env `SKULD__CLAUDE_OAUTH_TOKEN_FILE`, a 0400 file) for direct subscription inference; the model gateway |
 | Codex | `HostCodexAuthProvider`: the host's own Codex login (`CODEX_HOME`, default `~/.codex`) | `VolundrCodexAuthProvider`: ChatGPT access tokens fetched from Forge (`/api/v1/internal/credentials/codex/tokens`); the model gateway |
 | Grok | The `grok` CLI's login (`XAI_API_KEY` or its cached `auth.json`) | — |
+| Gemini | The Antigravity sign-in file `~/.gemini/antigravity-cli/antigravity-oauth-token`, mounted from the Google Connection | — |
 | Muse | `META_API_KEY`, else a stored key, else a browser login | — |
 | PI | PI's own provider login; none is a startup error | — |
 | OpenCode | OpenCode's own provider config | — |
@@ -106,7 +108,7 @@ would make the CLI fall back to the user's real subscription token.
 | `agent_teams` | `true` | Claude tmux sessions start with agent teams | Session definition |
 | `codex_auth.adapter` | `skuld.codex_auth.HostCodexAuthProvider` | Where Codex gets its ChatGPT tokens | Pod manager |
 | `model_gateway.url` / `.token` | empty | Route Claude and Codex through the model gateway | Forge, per launch |
-| `acp_prompt_timeout_s` | `300` | Turn timeout for Grok and Muse | Session gateway config |
+| `acp_prompt_timeout_s` | `300` | Grok and Gemini: seconds a turn may go with no message from the agent before it is cancelled (any update restarts the wait). Muse: the whole turn | Session gateway config |
 | `pi.turn_timeout_s` | `1800` | PI turn timeout | Session gateway config |
 | `dsh.prompt_timeout_s` | `600` | dsh turn timeout | Session gateway config |
 
@@ -117,7 +119,7 @@ would make the CLI fall back to the user's real subscription token.
 | Claude Code (SDK) | Default chat sessions and unattended runs; structured events, resume |
 | Claude Code Interactive | You want the real REPL: built-in slash commands, agent-team panes, native steering. Output is terminal bytes, so the chat view is a best-effort projection |
 | Codex app-server | OpenAI models; it is the one transport with live steering into a running turn |
-| A protocol-native runtime (Muse, PI, Grok) | You need that vendor's agent; check the gaps above first |
+| A protocol-native runtime (Muse, PI, Grok, Gemini) | You need that vendor's agent; check the gaps above first |
 
 ## Code map
 

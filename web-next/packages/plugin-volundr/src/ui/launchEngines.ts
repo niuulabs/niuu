@@ -51,6 +51,7 @@ export const HIDDEN_ENGINE_LABELS: ReadonlySet<string> = new Set([
 const VENDOR_ALIASES: Record<string, string> = {
   claude: 'anthropic',
   codex: 'openai',
+  gemini: 'google',
   ollama: 'local',
   vllm: 'local',
 };

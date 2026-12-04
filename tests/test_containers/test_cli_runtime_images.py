@@ -129,3 +129,18 @@ def test_the_mac_bundle_checks_every_fallback_tool() -> None:
     assert 'echo "fallback/$t"' in bundle
     assert {"gh", "glab"} <= set(FALLBACK_TOOLS)
     assert 'install -m 0755 "$WORK/go-out/gh" "$WORK/go-out/glab" "$B/fallback/"' in bundle
+
+
+def test_skuld_image_installs_the_pinned_antigravity_cli() -> None:
+    """Gemini sessions and the Google sign-in both run `agy` from the Skuld image."""
+    dockerfile = (REPO_ROOT / "containers/skuld/Dockerfile").read_text()
+    install = (REPO_ROOT / "containers/skuld/install-agy.sh").read_text()
+
+    assert 'RUN sh /tmp/install-agy.sh "$TARGETARCH"' in dockerfile
+    assert "&& agy --version" in dockerfile
+    # Pinned and verified, never Google's profile-editing installer or a moving manifest.
+    assert "sha512sum --check" in install
+    assert "install.sh" not in install.split("set -eu", 1)[1]
+    assert "/manifests/" not in install.split("set -eu", 1)[1]
+    for architecture in ("amd64)", "arm64)"):
+        assert architecture in install

@@ -743,7 +743,7 @@ data:
           description: {{ .description | quote }}
           {{- end }}
           integration_type: {{ .integration_type | quote }}
-          adapter: {{ .adapter | quote }}
+          adapter: {{ .adapter | default "" | quote }}
           {{- if .icon }}
           icon: {{ .icon | quote }}
           {{- end }}
@@ -761,6 +761,27 @@ data:
           {{- end }}
           {{- if .file_mounts }}
           file_mounts: {{ .file_mounts | toJson }}
+          {{- end }}
+          {{- if .env_from_config }}
+          env_from_config: {{ .env_from_config | toJson }}
+          {{- end }}
+          {{- if .auth_type }}
+          auth_type: {{ .auth_type | quote }}
+          {{- end }}
+          {{- if .oauth }}
+          oauth: {{ .oauth | toJson }}
+          {{- end }}
+          {{- if .credential_enrollment }}
+          credential_enrollment: {{ .credential_enrollment | toJson }}
+          {{- end }}
+          {{- if .model_vendor }}
+          model_vendor: {{ .model_vendor | quote }}
+          {{- end }}
+          {{- if .key_probe }}
+          key_probe: {{ .key_probe | toJson }}
+          {{- end }}
+          {{- if .team_install }}
+          team_install: {{ .team_install | toJson }}
           {{- end }}
         {{- end }}
       {{- end }}

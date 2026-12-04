@@ -120,7 +120,7 @@ export const FALLBACK_SESSION_DEFINITIONS: SessionDefinition[] = [
     displayName: 'Gemini',
     description: '',
     labels: [],
-    defaultModel: '',
+    defaultModel: 'gemini-4-neon',
     compatibleProviders: ['google'],
   },
   {

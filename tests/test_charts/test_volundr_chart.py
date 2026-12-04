@@ -776,6 +776,53 @@ class TestConfigMapTemplate:
         assert configured.a2a_public_base_url == "https://guild.example"
         assert configured.a2a_reply_timeout_seconds == 20
 
+    def test_an_operator_defined_sign_in_keeps_every_field(self):
+        """A subscription sign-in defined in values must reach Forge whole, or it has none."""
+        from volundr.config import IntegrationDefinitionConfig
+
+        definition = {
+            "slug": "antigravity",
+            "name": "Google Gemini (Antigravity)",
+            "integration_type": "ai_provider",
+            "auth_type": "browser_login",
+            "model_vendor": "google",
+            "credential_enrollment": {
+                "method": "antigravity_login",
+                "credential_field": "antigravity-oauth-token",
+                "default_credential_name": "antigravity-credentials",
+            },
+            "file_mounts": {
+                "/home/skuld/.gemini/antigravity-cli/antigravity-oauth-token": (
+                    "antigravity-oauth-token"
+                )
+            },
+            "env_from_config": {"GOOGLE_CLOUD_PROJECT": "project"},
+            "key_probe": {"url": "https://example.test/models", "auth": "bearer"},
+        }
+        result = subprocess.run(
+            ["helm", "template", "test", str(CHART_DIR), *BIFROST_URL]
+            + ["--set-json", f"integrations.definitions={json.dumps([definition])}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        documents = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+        configmap = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "ConfigMap"
+            and doc.get("metadata", {}).get("name") == "test-volundr"
+        )
+        rendered = yaml.safe_load(configmap["data"]["config.yaml"])["integrations"]["definitions"]
+
+        parsed = IntegrationDefinitionConfig.model_validate(rendered[0])
+        assert parsed.auth_type == "browser_login"
+        assert parsed.model_vendor == "google"
+        assert parsed.credential_enrollment == definition["credential_enrollment"]
+        assert parsed.file_mounts == definition["file_mounts"]
+        assert parsed.env_from_config == definition["env_from_config"]
+        assert parsed.key_probe == definition["key_probe"]
+
     def test_the_mcp_server_catalogue_renders_into_config(self):
         from volundr.config import MCPServerEntry
 

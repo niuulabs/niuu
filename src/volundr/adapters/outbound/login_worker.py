@@ -21,7 +21,7 @@ from collections.abc import Coroutine
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 ANSI_ESCAPE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\)|[@-_])"
@@ -324,6 +324,123 @@ async def grok_login(
         os.close(master)
 
 
+#: Where `agy` keeps its sign-in when the host has no Secret Service keyring (a
+#: container, a login Job): one JSON file holding the access and refresh token.
+#: Sessions mount the same file at the same path under their own home.
+AGY_TOKEN_PATH = Path(".gemini/antigravity-cli/antigravity-oauth-token")
+#: The Google authorization endpoint and Antigravity's own callback page; anything
+#: else printed as the sign-in link is refused rather than shown to the user.
+AGY_AUTHORIZE = ("accounts.google.com", "/o/oauth2/auth")
+AGY_REDIRECT_URI = "https://antigravity.google/oauth-callback"
+
+
+def _agy_login_url(text: str) -> str | None:
+    """The Google sign-in link `agy acp --login` printed, once it asks for the code.
+
+    Any link before the paste prompt may be printed (a notice, a docs link); the sign-in
+    link is the one to Google's authorization endpoint with Antigravity's callback. When
+    the prompt is up and no printed link is that, the login is refused.
+    """
+    prompt = text.lower().rfind("paste")
+    if prompt < 0:
+        return None
+    links = re.findall(r"https://[^\s\x1b]+", text[:prompt])
+    if not links:
+        return None
+    for uri in links:
+        parsed = urlparse(uri)
+        redirect = parse_qs(parsed.query).get("redirect_uri", [""])[0]
+        if (parsed.netloc, parsed.path) == AGY_AUTHORIZE and redirect == AGY_REDIRECT_URI:
+            return uri
+    raise RuntimeError("unexpected_login_url")
+
+
+async def antigravity_login(
+    root: Path,
+    executable: str,
+    interval: float,
+    shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+    search_path: str = CONTAINER_SEARCH_PATH,
+) -> None:
+    """``agy acp --login``: Google's PKCE sign-in, finished by pasting a code.
+
+    The CLI prints a Google link whose redirect lands on an antigravity.google page
+    showing the authorization code. It reads the code (or that page's full URL) from
+    stdin and, with no D-Bus session bus, stores its token in a file under ``$HOME``.
+    That file is the credential.
+    """
+    master, slave = pty.openpty()
+    output_reader, output_writer = os.pipe()
+    # Only stdin is a terminal, as for Claude: piped output prints the link as plain
+    # text instead of a terminal hyperlink.
+    environment = {
+        "PATH": search_path,
+        "HOME": str(root),
+        "TERM": "dumb",
+        "NO_COLOR": "1",
+        # The login is short-lived and runs a pinned CLI; never let it update itself.
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+    }
+    try:
+        process = await asyncio.create_subprocess_exec(
+            executable,
+            "acp",
+            "--login",
+            stdin=slave,
+            stdout=output_writer,
+            stderr=output_writer,
+            env=environment,
+            cwd=root,
+            start_new_session=True,
+        )
+    finally:
+        os.close(slave)
+        os.close(output_writer)
+    os.set_blocking(output_reader, False)
+    output = ""
+    challenge_sent = False
+    try:
+        while True:
+            try:
+                chunk = os.read(output_reader, 65536)
+            except BlockingIOError:
+                chunk = None
+            if chunk:
+                output += chunk.decode(errors="replace")
+                if not challenge_sent:
+                    uri = _agy_login_url(ANSI_ESCAPE.sub("", output))
+                    if uri is not None:
+                        write_json(
+                            root / "status.json",
+                            {"state": "awaiting_user", "verification_uri": uri, "user_code": ""},
+                        )
+                        challenge_sent = True
+            code_path = root / "code.json"
+            if code_path.exists():
+                code = json.loads(code_path.read_text())["code"]
+                code_path.unlink()
+                os.write(master, code.encode())
+                await asyncio.sleep(interval)
+                os.write(master, b"\r")
+            if chunk == b"" or (process.returncode is not None and chunk is None):
+                break
+            await asyncio.sleep(interval)
+        await process.wait()
+        if process.returncode != 0:
+            raise RuntimeError(f"agy_exit_{process.returncode}")
+        token = root / AGY_TOKEN_PATH
+        if not token.exists():
+            raise RuntimeError("agy_token_not_found")
+        # No fixed lifetime: the file carries a refresh token, so it stays valid until
+        # Google revokes it. A revoked token fails the session loudly at start.
+        write_json(root / "credential.json", {AGY_TOKEN_PATH.name: token.read_text()})
+        write_json(root / "status.json", {"state": "complete"})
+    finally:
+        await stop_process(process, shutdown_timeout)
+        os.close(master)
+        os.close(output_reader)
+
+
 async def run(
     root: Path,
     method: str,
@@ -347,6 +464,8 @@ async def run(
                 await claude_login(root, executable, interval, shutdown_timeout, **path)
             elif method == "grok_device":
                 await grok_login(root, executable, shutdown_timeout, **path)
+            elif method == "antigravity_login":
+                await antigravity_login(root, executable, interval, shutdown_timeout, **path)
             else:
                 raise RuntimeError("unsupported_method")
             # The controller reads the secret over Kubernetes exec, persists it
@@ -360,8 +479,8 @@ async def run(
         safe_reason = (
             reason
             if re.fullmatch(
-                r"claude_exit_-?\d+|grok_exit_-?\d+|claude_token_not_found|"
-                r"credential_missing|unexpected_login_url",
+                r"claude_exit_-?\d+|grok_exit_-?\d+|agy_exit_-?\d+|claude_token_not_found|"
+                r"agy_token_not_found|credential_missing|unexpected_login_url",
                 reason,
             )
             else "provider_login_failed"
