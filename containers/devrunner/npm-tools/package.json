@@ -7,5 +7,9 @@
     "@openai/codex": "0.172.0",
     "@xai-official/grok": "1.0.85",
     "opencode-ai": "1.19.5"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.8"
   }
 }
