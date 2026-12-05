@@ -70,6 +70,9 @@ BUILTIN_PRICING: dict[str, ModelPricing] = {
     "gpt-6-astra": ModelPricing(
         input_per_million=10.00, output_per_million=50.00, cache_read_per_million=1.00
     ),
+    "gpt-6.2-sol": ModelPricing(
+        input_per_million=2.00, output_per_million=10.00, cache_read_per_million=0.20
+    ),
     "gpt-6-sol": ModelPricing(
         input_per_million=2.00, output_per_million=10.00, cache_read_per_million=0.20
     ),

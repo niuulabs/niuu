@@ -18,6 +18,7 @@ MODEL_EFFORTS: dict[str, tuple[str, ...]] = {
     "claude-sonnet-5": CLAUDE_EFFORTS,
     "gpt-6.2-astra": CODEX_EFFORTS,
     "gpt-6-astra": CODEX_EFFORTS,
+    "gpt-6.2-sol": CODEX_EFFORTS,
     "gpt-6-sol": CODEX_EFFORTS,
     "gpt-6-luna": CLAUDE_EFFORTS,
     "gpt-5.6-sol": CODEX_EFFORTS,

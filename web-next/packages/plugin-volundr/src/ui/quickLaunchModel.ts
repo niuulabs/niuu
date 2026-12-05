@@ -21,6 +21,7 @@ export const FORGE_STANDARDS = [
     models: [
       { id: 'gpt-6-astra', name: 'GPT-6 Astra' },
       { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' },
       { id: 'gpt-6-sol', name: 'GPT-6 Sol' },
     ],
   },

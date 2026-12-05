@@ -315,6 +315,25 @@ def _default_models() -> list[ManagedModelConfig]:
             supports_thinking=True,
         ),
         ManagedModelConfig(
+            # GPT-6.2 Sol (released 2026-11-17 with GPT-6.2 Astra; in Codex CLI 0.172.0's
+            # bundled metadata with low..max plus ultra) is listed beside GPT-6 Sol.
+            id="gpt-6.2-sol",
+            name="GPT-6.2 Sol",
+            vendor="openai",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#0F766E",
+            description=(
+                "OpenAI GPT-6.2 Sol — fast, go-to model for coding and everyday agent "
+                "work at a quarter of GPT-6.2 Astra's price; defaults to Ultra reasoning"
+            ),
+            # GPT-6.2 Sol is $2 in / $10 out per 1M tokens; use the output rate.
+            cost_per_million_tokens=10.0,
+            session_definition="skuldCodex",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
             id="gpt-6-sol",
             name="GPT-6 Sol",
             vendor="openai",

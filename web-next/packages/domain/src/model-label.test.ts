@@ -4,6 +4,7 @@ it.each([
   ['gpt-6-astra', 'GPT-6 Astra'],
   ['gpt-5.6-sol', 'GPT-5.6 Sol'],
   ['gpt-6-sol', 'GPT-6 Sol'],
+  ['gpt-6.2-sol', 'GPT-6.2 Sol'],
   ['gpt-6-luna', 'GPT-6 Luna'],
   ['gpt-6', 'GPT-6'],
   ['claude-opus-5', 'Claude Opus 5'],

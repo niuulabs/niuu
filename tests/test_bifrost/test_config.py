@@ -121,6 +121,7 @@ class TestBifrostConfig:
         assert openai_ids == [
             "gpt-6.2-astra",
             "gpt-6-astra",
+            "gpt-6.2-sol",
             "gpt-6-sol",
             "gpt-6-luna",
             "gpt-5.6-sol",
@@ -153,6 +154,18 @@ class TestBifrostConfig:
         assert astra.session_definition == "skuldCodex"
         assert astra.effort_levels == ["low", "medium", "high", "xhigh", "max", "ultra"]
         assert astra.default_effort == "xhigh"
+
+    def test_gpt_6_2_sol_offers_codex_efforts_up_to_ultra(self):
+        # Codex 0.172.0's bundled metadata lists low..max plus ultra for GPT-6.2 Sol.
+        from bifrost.config import _default_models
+        from niuu.domain.model_catalog import ManagedModelTier
+
+        sol = next(m for m in _default_models() if m.id == "gpt-6.2-sol")
+        assert sol.name == "GPT-6.2 Sol"
+        assert sol.session_definition == "skuldCodex"
+        assert sol.tier == ManagedModelTier.FRONTIER
+        assert sol.effort_levels == ["low", "medium", "high", "xhigh", "max", "ultra"]
+        assert sol.default_effort == "xhigh"
 
     def test_grok_models_resolve_to_skuld_grok_definition(self):
         # Regression: every Grok model must be registered in the managed-model

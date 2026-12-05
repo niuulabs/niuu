@@ -244,10 +244,17 @@ _next_id = count(1)
 # GPT-5.6 Sol introduced Ultra (subagent-parallel reasoning); GPT-6 Astra and
 # GPT-6 Sol keep it (their bundled Codex metadata lists
 # low/medium/high/xhigh/max/ultra, where ultra = maximum reasoning with automatic
-# task delegation). GPT-6.2 Astra (Codex 0.170.0+) lists the same six. GPT-6 Luna
+# task delegation). GPT-6.2 Astra (Codex 0.170.0+) and GPT-6.2 Sol (in Codex 0.172.0's
+# metadata) list the same six. GPT-6 Luna
 # tops out at `max`, and every earlier Codex model at `high`, so `ultra` must be
 # clamped for them.
-_ULTRA_EFFORT_MODELS = ("gpt-5.6-sol", "gpt-6-astra", "gpt-6.2-astra", "gpt-6-sol")
+_ULTRA_EFFORT_MODELS = (
+    "gpt-5.6-sol",
+    "gpt-6-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6-sol",
+)
 
 
 def _model_supports_ultra(model: str) -> bool:
