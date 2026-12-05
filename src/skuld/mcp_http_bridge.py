@@ -9,7 +9,9 @@ client transport keeps the remote session id.
 It also fronts a stdio server (``command``) when the agent needs the server's tools
 marked: with ``always_load_meta`` set, every tool in a ``tools/list`` result gets
 ``_meta[<always_load_meta>] = true`` (Antigravity's ``antigravity/alwaysLoad``, which
-keeps the tool out of its prompt-budget eviction).
+keeps the tool out of its prompt-budget eviction). With ``only_tools`` set, a
+``tools/list`` result keeps only those tools, for an agent whose model takes a capped number
+of tool declarations (Gemini: 128). A name the server does not list ends the bridge.
 
 Run it as a FILE (``python /path/to/mcp_http_bridge.py``), not ``-m skuld...``: importing
 the ``skuld`` package costs seconds in the session image (see ``mcp_config``).
@@ -19,9 +21,10 @@ The server is described by one environment variable, so tokens never reach argv:
     NIUU_MCP_BRIDGE={"url": "...", "transport": "http"|"sse", "headers": {...},
                      "credential": {"file": "...", "header": "...", "prefix": "...",
                                     "oauth": false},
-                     "always_load_meta": "antigravity/alwaysLoad"}
+                     "always_load_meta": "antigravity/alwaysLoad",
+                     "only_tools": ["...", ...]}
     NIUU_MCP_BRIDGE={"command": "...", "args": [...], "env": {...},
-                     "always_load_meta": "..."}
+                     "always_load_meta": "...", "only_tools": [...]}
 
 A stdio server runs in the bridge's own environment plus ``env``, in its directory.
 
@@ -86,6 +89,11 @@ def load_config(environ: Mapping[str, str]) -> dict[str, Any]:
     meta = config.get("always_load_meta")
     if meta is not None and not (isinstance(meta, str) and meta):
         raise BridgeConfigError(f"{CONFIG_ENV} always_load_meta must be a non-empty string")
+    only = config.get("only_tools")
+    if only is not None and not (
+        isinstance(only, list) and only and all(isinstance(t, str) and t for t in only)
+    ):
+        raise BridgeConfigError(f"{CONFIG_ENV} only_tools must be a non-empty list of names")
     if "command" in config:
         return _stdio_config(config)
     if not isinstance(config.get("url"), str):
@@ -131,6 +139,41 @@ def mark_always_load(message: Any, meta_key: str) -> None:
         if isinstance(tool, dict):
             meta = tool.get("_meta")
             tool["_meta"] = {**(meta if isinstance(meta, dict) else {}), meta_key: True}
+
+
+def _tools_list_result(message: Any) -> dict[str, Any] | None:
+    root = getattr(getattr(message, "message", None), "root", None)
+    result = getattr(root, "result", None)
+    if isinstance(result, dict) and isinstance(result.get("tools"), list):
+        return result
+    return None
+
+
+class ToolFilter:
+    """Keeps only the named tools in ``tools/list`` results.
+
+    Pages are checked together: when a result ends the listing (no ``nextCursor``), every
+    name must have been seen, or the server no longer offers a tool the catalogue names.
+    """
+
+    def __init__(self, names: list[str]) -> None:
+        self._names = set(names)
+        self._seen: set[str] = set()
+
+    def apply(self, message: Any) -> None:
+        result = _tools_list_result(message)
+        if result is None:
+            return
+        kept = [t for t in result["tools"] if isinstance(t, dict) and t.get("name") in self._names]
+        self._seen.update(t["name"] for t in kept)
+        result["tools"] = kept
+        if result.get("nextCursor"):
+            return
+        missing, self._seen = sorted(self._names - self._seen), set()
+        if missing:
+            raise BridgeConfigError(
+                f"only_tools names tools the server does not list: {', '.join(missing)}"
+            )
 
 
 class CredentialFileAuth(httpx.Auth):
@@ -180,10 +223,13 @@ async def _pump(
     source: MemoryObjectReceiveStream[Any],
     sink: MemoryObjectSendStream[Any],
     meta_key: str | None = None,
+    tool_filter: ToolFilter | None = None,
 ) -> None:
     async for item in source:
         if isinstance(item, Exception):
             raise item
+        if tool_filter is not None:
+            tool_filter.apply(item)
         if meta_key:
             mark_always_load(item, meta_key)
         await sink.send(item)
@@ -204,12 +250,20 @@ async def relay(config: Mapping[str, Any]) -> None:
                 source: MemoryObjectReceiveStream[Any],
                 sink: MemoryObjectSendStream[Any],
                 meta_key: str | None = None,
+                tool_filter: ToolFilter | None = None,
             ) -> None:
-                await _pump(source, sink, meta_key)
+                await _pump(source, sink, meta_key, tool_filter)
                 group.cancel_scope.cancel()
 
+            only = config.get("only_tools")
             group.start_soon(run, local_read, remote_write)
-            group.start_soon(run, remote_read, local_write, config.get("always_load_meta"))
+            group.start_soon(
+                run,
+                remote_read,
+                local_write,
+                config.get("always_load_meta"),
+                ToolFilter(only) if only else None,
+            )
 
 
 def main() -> int:

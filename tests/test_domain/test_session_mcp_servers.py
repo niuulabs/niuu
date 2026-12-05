@@ -198,3 +198,20 @@ def test_always_load_reaches_the_session_only_when_set() -> None:
     cad, shop = catalogue_entries(["cad", "shop"], servers)
     assert cad["always_load"] is True
     assert "always_load" not in shop
+
+
+def test_tools_when_capped_reach_the_session_only_when_set() -> None:
+    servers = ConfigMCPServerProvider(
+        [
+            MCPServerEntry(
+                name="shop",
+                url="https://shop.example/mcp",
+                type="http",
+                tools_when_capped=["get_part"],
+            ),
+            MCPServerEntry(name="cad", command="cad-mcp"),
+        ]
+    )
+    shop, cad = catalogue_entries(["shop", "cad"], servers)
+    assert shop["tools_when_capped"] == ["get_part"]
+    assert "tools_when_capped" not in cad

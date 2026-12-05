@@ -127,4 +127,6 @@ def session_entry(server: MCPServerConfig) -> dict[str, Any]:
             entry[key] = value
     if server.always_load:
         entry["always_load"] = True
+    if server.tools_when_capped:
+        entry["tools_when_capped"] = list(server.tools_when_capped)
     return entry

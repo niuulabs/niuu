@@ -574,6 +574,14 @@ class MCPServerEntry(BaseModel):
             "tools into a prompt budget and drop the rest (Antigravity). Others ignore it."
         ),
     )
+    tools_when_capped: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The only tools of this server an agent with a cap on tool declarations gets "
+            "(Gemini takes 128 per request, Antigravity's built-ins included). Empty: all "
+            "of them. A name the server does not list fails the server. Others ignore it."
+        ),
+    )
 
     @model_validator(mode="after")
     def _program_is_the_command(self) -> "MCPServerEntry":

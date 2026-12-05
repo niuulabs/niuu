@@ -28,12 +28,16 @@ class MCPServerConfig:
     tool_timeout_sec: float | None = None
     #: Load every tool up front in harnesses that budget MCP tools (Antigravity).
     always_load: bool = False
+    #: The only tools an agent with a tool-declaration cap gets (empty: all).
+    tools_when_capped: tuple[str, ...] = ()
     #: Tags the machine of a session with this server must carry.
     host_tags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.args, tuple):
             object.__setattr__(self, "args", tuple(self.args))
+        if not isinstance(self.tools_when_capped, tuple):
+            object.__setattr__(self, "tools_when_capped", tuple(self.tools_when_capped))
         if not isinstance(self.host_tags, tuple):
             object.__setattr__(self, "host_tags", tuple(self.host_tags))
 

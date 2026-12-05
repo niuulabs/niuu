@@ -190,6 +190,24 @@ class TestLaunch:
         assert json.loads(pair["value"])["command"] == "/bin/cad"
         assert notes["command"] == "/bin/notes"
 
+    async def test_capped_tool_lists_reach_agy_through_the_bridge(self, make_agy, tmp_path):
+        await _start(
+            make_agy(
+                mcp_servers=[
+                    {
+                        "name": "shop",
+                        "type": "stdio",
+                        "command": "/bin/shop",
+                        "tools_when_capped": ["get_part"],
+                    },
+                ]
+            )
+        )
+        [params] = _sent(tmp_path, "session/new")
+        [shop] = params["mcpServers"]
+        [pair] = shop["env"]
+        assert json.loads(pair["value"])["only_tools"] == ["get_part"]
+
     async def test_mcp_server_names_fit_agys_tool_name_limit(self, make_agy, tmp_path):
         transport = await _start(
             make_agy(

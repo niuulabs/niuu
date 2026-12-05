@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -20,7 +21,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from skuld import mcp_http_bridge
-from skuld.mcp_http_bridge import BridgeConfigError, CredentialFileAuth, load_config
+from skuld.mcp_http_bridge import (
+    BridgeConfigError,
+    CredentialFileAuth,
+    ToolFilter,
+    load_config,
+)
 
 BRIDGE = str(Path(mcp_http_bridge.__file__).resolve())
 
@@ -36,6 +42,8 @@ BRIDGE = str(Path(mcp_http_bridge.__file__).resolve())
             {"NIUU_MCP_BRIDGE": json.dumps({"command": "x", "always_load_meta": ""})},
             "always_load_meta",
         ),
+        ({"NIUU_MCP_BRIDGE": json.dumps({"command": "x", "only_tools": []})}, "only_tools"),
+        ({"NIUU_MCP_BRIDGE": json.dumps({"command": "x", "only_tools": [""]})}, "only_tools"),
         ({"NIUU_MCP_BRIDGE": "{"}, "not JSON"),
         ({"NIUU_MCP_BRIDGE": json.dumps({"transport": "http"})}, "url"),
         ({"NIUU_MCP_BRIDGE": json.dumps({"url": "u", "transport": "ws"})}, "transport"),
@@ -187,3 +195,41 @@ async def test_fronts_a_stdio_server_and_marks_its_tools_always_loaded(tmp_path)
     assert sorted(tool.name for tool in tools) == ["extrude", "save"]
     assert all(tool.meta == {"antigravity/alwaysLoad": True} for tool in tools)
     assert result.content[0].text == "saved cabin"
+
+
+async def test_lists_only_the_named_tools_and_still_relays_calls(tmp_path):
+    script = tmp_path / "cad_server.py"
+    script.write_text(STDIO_SERVER)
+    config = {"command": sys.executable, "args": [str(script)], "only_tools": ["save"]}
+    params = StdioServerParameters(
+        command=sys.executable, args=[BRIDGE], env={"NIUU_MCP_BRIDGE": json.dumps(config)}
+    )
+
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+        await session.initialize()
+        tools = (await session.list_tools()).tools
+        result = await session.call_tool("save", {"name": "cabin"})
+
+    assert [tool.name for tool in tools] == ["save"]
+    assert result.content[0].text == "saved cabin"
+
+
+def _listing(names: list[str], cursor: str | None = None) -> SimpleNamespace:
+    result: dict = {"tools": [{"name": n} for n in names]}
+    if cursor:
+        result["nextCursor"] = cursor
+    return SimpleNamespace(message=SimpleNamespace(root=SimpleNamespace(result=result)))
+
+
+def test_tool_filter_checks_the_names_across_pages():
+    tool_filter = ToolFilter(["a", "c"])
+    first, last = _listing(["a", "b"], cursor="2"), _listing(["c", "d"])
+    tool_filter.apply(first)
+    tool_filter.apply(last)
+    assert first.message.root.result["tools"] == [{"name": "a"}]
+    assert last.message.root.result["tools"] == [{"name": "c"}]
+
+
+def test_tool_filter_fails_on_a_name_the_server_does_not_list():
+    with pytest.raises(BridgeConfigError, match="does not list: gone"):
+        ToolFilter(["a", "gone"]).apply(_listing(["a", "b"]))

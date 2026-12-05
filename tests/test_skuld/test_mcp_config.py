@@ -335,6 +335,27 @@ class TestAcp:
         assert plain_cad["command"] == "/opt/cad/bin/cad"
         assert plain_shop["type"] == "http"
 
+    def test_tools_when_capped_reach_the_bridge_only_for_capped_agents(self) -> None:
+        shop = {
+            "name": "shop",
+            "type": "http",
+            "url": "https://shop.example/mcp",
+            "tools_when_capped": ["get_part", "list_parts"],
+        }
+        cad = {"name": "cad", "type": "stdio", "command": "/opt/cad/bin/cad"}
+        capped_shop, capped_cad = build_acp_mcp_servers(
+            [shop, cad], env={}, supports_http=True, supports_sse=False, tools_capped=True
+        )
+        assert self._bridge_config(capped_shop)["only_tools"] == ["get_part", "list_parts"]
+        assert capped_cad["command"] == "/opt/cad/bin/cad"
+        [plain_shop] = build_acp_mcp_servers([shop], env={}, supports_http=True, supports_sse=False)
+        assert plain_shop["type"] == "http"
+
+    def test_tools_when_capped_must_be_names(self) -> None:
+        server = {"name": "x", "type": "stdio", "command": "x", "tools_when_capped": "a"}
+        with pytest.raises(ValueError, match="tools_when_capped"):
+            build_acp_mcp_servers([server], env={}, supports_http=True, supports_sse=False)
+
     def test_credential_env_becomes_a_header(self) -> None:
         server = {
             "name": "x",

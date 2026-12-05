@@ -142,6 +142,12 @@ def normalize_mcp_servers(raw_servers: object) -> list[dict[str, Any]]:
             entry["required"] = raw["required"]
         if raw.get("always_load") is True:
             entry["always_load"] = True
+        capped = raw.get("tools_when_capped")
+        if capped is not None:
+            if not (isinstance(capped, list) and all(isinstance(t, str) and t for t in capped)):
+                raise ValueError(f"MCP tools_when_capped for {name} must be a list of tool names")
+            if capped:
+                entry["tools_when_capped"] = list(capped)
         approval_mode = raw.get("default_tools_approval_mode")
         if approval_mode is not None:
             approval_mode = str(approval_mode)
@@ -397,12 +403,15 @@ def _header_helper(server: dict[str, Any]) -> str:
 
 
 def _acp_bridge_server(
-    server: dict[str, Any], transport: str, headers: dict[str, str], meta_key: str | None
+    server: dict[str, Any], transport: str, headers: dict[str, str], shaping: dict[str, Any]
 ) -> dict[str, Any]:
     """ACP stdio entry that relays ``server`` through ``skuld/mcp_http_bridge.py``."""
-    config: dict[str, Any] = {"url": server["url"], "transport": transport, "headers": headers}
-    if meta_key:
-        config["always_load_meta"] = meta_key
+    config: dict[str, Any] = {
+        "url": server["url"],
+        "transport": transport,
+        "headers": headers,
+        **shaping,
+    }
     if server.get("credential_file"):
         config["credential"] = {
             "file": server["credential_file"],
@@ -413,8 +422,8 @@ def _acp_bridge_server(
     return _bridge_entry(server["name"], config)
 
 
-def _acp_stdio_bridge_server(server: dict[str, Any], meta_key: str) -> dict[str, Any]:
-    """ACP stdio entry that fronts a stdio ``server`` to mark its tools ``meta_key``."""
+def _acp_stdio_bridge_server(server: dict[str, Any], shaping: dict[str, Any]) -> dict[str, Any]:
+    """ACP stdio entry that fronts a stdio ``server`` to reshape its tool list."""
     command = server.get("command") or ""
     if not command:
         raise ValueError(f"MCP server {server['name']!r} has no command to run")
@@ -422,7 +431,7 @@ def _acp_stdio_bridge_server(server: dict[str, Any], meta_key: str) -> dict[str,
         "command": command,
         "args": list(server.get("args") or []),
         "env": dict(server.get("env") or {}),
-        "always_load_meta": meta_key,
+        **shaping,
     }
     return _bridge_entry(server["name"], config)
 
@@ -453,6 +462,7 @@ def build_acp_mcp_servers(
     supports_sse: bool,
     max_name_length: int | None = None,
     always_load_meta: str | None = None,
+    tools_capped: bool = False,
 ) -> list[dict[str, Any]]:
     """Translate MCP servers into ACP ``session/new`` ``mcpServers`` entries.
 
@@ -473,6 +483,10 @@ def build_acp_mcp_servers(
     ``always_load_meta`` is the ``_meta`` key an agent honours to load a tool up front
     (Antigravity: ``antigravity/alwaysLoad``). A server marked ``always_load`` is then
     relayed through the bridge, which sets that key on each of its tools.
+
+    ``tools_capped`` is for an agent with a cap on tool declarations (Gemini: 128 per
+    request). A server with ``tools_when_capped`` is then relayed through the bridge,
+    which lists only those tools to the agent.
     """
     servers = _acp_servers(
         raw_servers,
@@ -480,6 +494,7 @@ def build_acp_mcp_servers(
         supports_http=supports_http,
         supports_sse=supports_sse,
         always_load_meta=always_load_meta,
+        tools_capped=tools_capped,
     )
     if max_name_length is None:
         return servers
@@ -518,12 +533,13 @@ def _acp_servers(
     supports_http: bool,
     supports_sse: bool,
     always_load_meta: str | None,
+    tools_capped: bool,
 ) -> list[dict[str, Any]]:
     servers: list[dict[str, Any]] = []
     for server in normalize_mcp_servers(raw_servers):
-        meta_key = always_load_meta if server.get("always_load") else None
-        if not server.get("url") and meta_key:
-            servers.append(_acp_stdio_bridge_server(server, meta_key))
+        shaping = _tool_list_shaping(server, always_load_meta, tools_capped)
+        if not server.get("url") and shaping:
+            servers.append(_acp_stdio_bridge_server(server, shaping))
             continue
         if not server.get("url"):
             servers.append(
@@ -559,7 +575,7 @@ def _acp_servers(
             headers[server.get("auth_header") or _AUTHORIZATION_HEADER] = (
                 server.get("auth_prefix", "Bearer ") + token
             )
-        if supported and not server.get("credential_file") and not meta_key:
+        if supported and not server.get("credential_file") and not shaping:
             servers.append(
                 {
                     "type": transport,
@@ -569,5 +585,17 @@ def _acp_servers(
                 }
             )
             continue
-        servers.append(_acp_bridge_server(server, transport, headers, meta_key))
+        servers.append(_acp_bridge_server(server, transport, headers, shaping))
     return servers
+
+
+def _tool_list_shaping(
+    server: dict[str, Any], always_load_meta: str | None, tools_capped: bool
+) -> dict[str, Any]:
+    """The bridge settings that change ``server``'s tool list for this agent (none: {})."""
+    shaping: dict[str, Any] = {}
+    if always_load_meta and server.get("always_load"):
+        shaping["always_load_meta"] = always_load_meta
+    if tools_capped and server.get("tools_when_capped"):
+        shaping["only_tools"] = list(server["tools_when_capped"])
+    return shaping

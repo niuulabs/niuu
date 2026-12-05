@@ -123,6 +123,9 @@ class AcpStdioTransport(CLITransport):
     #: The ``_meta`` key the agent honours to load an MCP tool up front, set by the bridge
     #: on the tools of servers marked ``always_load`` (None: such servers run as they are).
     mcp_always_load_meta: ClassVar[str | None] = None
+    #: The agent's model takes a capped number of tool declarations, so servers with
+    #: ``tools_when_capped`` list only those tools to it (``build_acp_mcp_servers``).
+    mcp_tools_capped: ClassVar[bool] = False
     #: Interrupt a turn with ACP ``session/cancel`` instead of SIGINT. The agent then
     #: answers the prompt with ``stopReason: cancelled`` and keeps running; an agent that
     #: treats SIGINT as "shut down" (Antigravity's ``agy``) must use it.
@@ -261,6 +264,7 @@ class AcpStdioTransport(CLITransport):
                 supports_sse=bool(self._mcp_capabilities.get("sse")),
                 max_name_length=self.mcp_server_name_limit,
                 always_load_meta=self.mcp_always_load_meta,
+                tools_capped=self.mcp_tools_capped,
             ),
         }
         if self._system_prompt:

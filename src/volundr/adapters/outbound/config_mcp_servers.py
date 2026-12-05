@@ -28,6 +28,7 @@ class ConfigMCPServerProvider(MCPServerProvider):
                 startup_timeout_sec=cfg.startup_timeout_sec,
                 tool_timeout_sec=cfg.tool_timeout_sec,
                 always_load=cfg.always_load,
+                tools_when_capped=tuple(cfg.tools_when_capped),
                 host_tags=tuple(cfg.host_tags),
             )
 
