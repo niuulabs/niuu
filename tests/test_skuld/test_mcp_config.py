@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import sys
 import tomllib
+from pathlib import Path
 
 import pytest
 
+from skuld import mcp_http_bridge
 from skuld.transports.mcp_config import (
     build_acp_mcp_servers,
     build_claude_mcp_config,
@@ -203,8 +206,72 @@ class TestAcp:
             {"type": "sse", "name": "legacy", "url": "https://old.example/sse", "headers": []},
         ]
 
-    def test_unsupported_transport_and_missing_bearer_fail_loudly(self) -> None:
-        with pytest.raises(ValueError, match="does not advertise"):
-            build_acp_mcp_servers([SSE], env={}, supports_http=True, supports_sse=False)
+    def test_missing_bearer_fails_loudly(self) -> None:
         with pytest.raises(ValueError, match=r"\$MIMIR_TOKEN"):
             build_acp_mcp_servers([HTTP_BEARER], env={}, supports_http=True, supports_sse=True)
+        with pytest.raises(ValueError, match=r"\$MIMIR_TOKEN"):
+            build_acp_mcp_servers([HTTP_BEARER], env={}, supports_http=False, supports_sse=False)
+
+    @staticmethod
+    def _bridge_config(entry: dict) -> dict:
+        assert entry["command"] == sys.executable
+        assert entry["args"] == [str(Path(mcp_http_bridge.__file__).resolve())]
+        [pair] = entry["env"]
+        assert pair["name"] == "NIUU_MCP_BRIDGE"
+        return json.loads(pair["value"])
+
+    def test_unsupported_transports_are_bridged_over_stdio(self) -> None:
+        bridged_http, bridged_sse = build_acp_mcp_servers(
+            [HTTP_BEARER, SSE],
+            env={"MIMIR_TOKEN": "tok"},
+            supports_http=False,
+            supports_sse=False,
+        )
+        assert bridged_http["name"] == "mimir"
+        assert self._bridge_config(bridged_http) == {
+            "url": "https://mimir.example/mcp",
+            "transport": "http",
+            "headers": {"X-Tenant": "acme", "Authorization": "Bearer tok"},
+        }
+        assert self._bridge_config(bridged_sse)["transport"] == "sse"
+        # The token travels in the env list (the agent's stdin), never in argv.
+        assert "tok" not in json.dumps(bridged_http["args"])
+
+    def test_rotating_credential_file_is_bridged_even_when_http_is_supported(self) -> None:
+        server = {
+            "name": "linear",
+            "type": "http",
+            "url": "https://mcp.linear.app/mcp",
+            "credential_file": "/run/secrets/mcp/abc/token",
+            "credential_format": "oauth",
+            "auth_header": "Authorization",
+            "auth_prefix": "Bearer ",
+        }
+        [entry] = build_acp_mcp_servers([server], env={}, supports_http=True, supports_sse=True)
+        assert self._bridge_config(entry) == {
+            "url": "https://mcp.linear.app/mcp",
+            "transport": "http",
+            "headers": {},
+            "credential": {
+                "file": "/run/secrets/mcp/abc/token",
+                "header": "Authorization",
+                "prefix": "Bearer ",
+                "oauth": True,
+            },
+        }
+
+    def test_credential_env_becomes_a_header(self) -> None:
+        server = {
+            "name": "x",
+            "type": "http",
+            "url": "https://x.example/mcp",
+            "credential_env": "X_TOKEN",
+            "auth_header": "X-Api-Key",
+            "auth_prefix": "",
+        }
+        [entry] = build_acp_mcp_servers(
+            [server], env={"X_TOKEN": "k"}, supports_http=True, supports_sse=False
+        )
+        assert entry["headers"] == [{"name": "X-Api-Key", "value": "k"}]
+        with pytest.raises(ValueError, match=r"\$X_TOKEN"):
+            build_acp_mcp_servers([server], env={}, supports_http=True, supports_sse=False)

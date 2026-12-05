@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from skuld import mcp_credentials
+from skuld import mcp_credentials, mcp_http_bridge
 
 # Streamable HTTP is the current MCP network transport; SSE is legacy. A URL
 # server that does not declare its transport is treated as streamable HTTP by
@@ -57,6 +57,9 @@ _TOOL_FILTER_KEYS = ("enabled_tools", "disabled_tools")
 # opens connections concurrently, so the module form times out and the server is
 # dropped. Executing the file skips the package import and runs in ~0.1s.
 _CREDENTIALS_SCRIPT = str(Path(mcp_credentials.__file__).resolve())
+# The stdio relay an ACP agent gets for a network server it cannot reach itself; a file
+# too, for the same reason.
+_BRIDGE_SCRIPT = str(Path(mcp_http_bridge.__file__).resolve())
 _CODEX_MCP_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 #: Codex's hosted web search switched off, as a ``-c key=value`` pair (verified against
@@ -390,6 +393,26 @@ def _header_helper(server: dict[str, Any]) -> str:
     return shlex.join(args)
 
 
+def _acp_bridge_server(
+    server: dict[str, Any], transport: str, headers: dict[str, str]
+) -> dict[str, Any]:
+    """ACP stdio entry that relays ``server`` through ``skuld/mcp_http_bridge.py``."""
+    config: dict[str, Any] = {"url": server["url"], "transport": transport, "headers": headers}
+    if server.get("credential_file"):
+        config["credential"] = {
+            "file": server["credential_file"],
+            "header": server.get("auth_header") or _AUTHORIZATION_HEADER,
+            "prefix": server.get("auth_prefix", "Bearer "),
+            "oauth": server.get("credential_format") == "oauth",
+        }
+    return {
+        "name": server["name"],
+        "command": sys.executable or "python3",
+        "args": [_BRIDGE_SCRIPT],
+        "env": _name_value_pairs({mcp_http_bridge.CONFIG_ENV: json.dumps(config)}),
+    }
+
+
 def mcp_server_names(raw_servers: object) -> list[str]:
     """Names of the servers a translator would emit (for environment reporting)."""
     return [server["name"] for server in normalize_mcp_servers(raw_servers)]
@@ -411,8 +434,12 @@ def build_acp_mcp_servers(
     ACP stdio servers are ``{name, command, args, env: [{name, value}]}``; HTTP/SSE
     servers are ``{type, name, url, headers: [{name, value}]}`` and are only valid
     when the agent advertises the matching ``mcpCapabilities``. ACP has no env-var
-    expansion, so a ``bearer_token_env_var`` is resolved from ``env`` here (the
-    value travels over the agent's stdin, never argv).
+    expansion, so a ``bearer_token_env_var`` or ``credential_env`` is resolved from
+    ``env`` here (the value travels over the agent's stdin, never argv).
+
+    A network server the agent does not advertise, or one whose ``credential_file``
+    rotates (ACP headers are fixed at ``session/new``), becomes a stdio server running
+    ``skuld/mcp_http_bridge.py``, which relays to it and reads the token per request.
     """
     servers: list[dict[str, Any]] = []
     for server in normalize_mcp_servers(raw_servers):
@@ -428,14 +455,10 @@ def build_acp_mcp_servers(
             continue
         transport = url_transport(server)
         supported = supports_http if transport == "http" else supports_sse
-        if not supported:
-            raise ValueError(
-                f"MCP server {server['name']!r} uses {transport}, which this ACP agent does "
-                "not advertise in mcpCapabilities; use a stdio server or remove it"
-            )
         headers = dict(server.get("headers") or {})
+        has_auth = any(key.lower() == "authorization" for key in headers)
         bearer_env = server.get("bearer_token_env_var")
-        if bearer_env and not any(key.lower() == "authorization" for key in headers):
+        if bearer_env and not has_auth:
             token = env.get(bearer_env, "")
             if not token:
                 raise ValueError(
@@ -443,12 +466,26 @@ def build_acp_mcp_servers(
                     "(bearer_token_env_var), which is not set for this session"
                 )
             headers[_AUTHORIZATION_HEADER] = f"Bearer {token}"
-        servers.append(
-            {
-                "type": transport,
-                "name": server["name"],
-                "url": server["url"],
-                "headers": _name_value_pairs(headers),
-            }
-        )
+        credential_env = server.get("credential_env")
+        if credential_env:
+            token = env.get(credential_env, "")
+            if not token:
+                raise ValueError(
+                    f"MCP server {server['name']!r} needs ${credential_env} "
+                    "(credential_env), which is not set for this session"
+                )
+            headers[server.get("auth_header") or _AUTHORIZATION_HEADER] = (
+                server.get("auth_prefix", "Bearer ") + token
+            )
+        if supported and not server.get("credential_file"):
+            servers.append(
+                {
+                    "type": transport,
+                    "name": server["name"],
+                    "url": server["url"],
+                    "headers": _name_value_pairs(headers),
+                }
+            )
+            continue
+        servers.append(_acp_bridge_server(server, transport, headers))
     return servers
