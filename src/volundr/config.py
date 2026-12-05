@@ -567,6 +567,13 @@ class MCPServerEntry(BaseModel):
         gt=0,
         description="How long the harness waits for one tool call; unset keeps its own.",
     )
+    always_load: bool = Field(
+        default=False,
+        description=(
+            "Load every tool of this server up front in harnesses that otherwise fit MCP "
+            "tools into a prompt budget and drop the rest (Antigravity). Others ignore it."
+        ),
+    )
 
     @model_validator(mode="after")
     def _program_is_the_command(self) -> "MCPServerEntry":

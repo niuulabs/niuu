@@ -29,6 +29,13 @@ BRIDGE = str(Path(mcp_http_bridge.__file__).resolve())
     ("environ", "message"),
     [
         ({}, "not set"),
+        ({"NIUU_MCP_BRIDGE": json.dumps({"command": "x", "url": "u"})}, "not both"),
+        ({"NIUU_MCP_BRIDGE": json.dumps({"command": ""})}, "command"),
+        ({"NIUU_MCP_BRIDGE": json.dumps({"command": "x", "args": [1]})}, "args"),
+        (
+            {"NIUU_MCP_BRIDGE": json.dumps({"command": "x", "always_load_meta": ""})},
+            "always_load_meta",
+        ),
         ({"NIUU_MCP_BRIDGE": "{"}, "not JSON"),
         ({"NIUU_MCP_BRIDGE": json.dumps({"transport": "http"})}, "url"),
         ({"NIUU_MCP_BRIDGE": json.dumps({"url": "u", "transport": "ws"})}, "transport"),
@@ -137,3 +144,46 @@ async def test_relays_a_session_end_to_end_with_the_rotating_token(remote_server
     assert result.content[0].text == "HEJ"
     assert "Bearer secret-1" in seen
     assert "Bearer secret-2" in seen
+
+
+STDIO_SERVER = """
+from mcp.server.fastmcp import FastMCP
+
+server = FastMCP("cad")
+
+
+@server.tool()
+def extrude(depth: float) -> str:
+    return f"extruded {depth}"
+
+
+@server.tool()
+def save(name: str) -> str:
+    return f"saved {name}"
+
+
+server.run()
+"""
+
+
+async def test_fronts_a_stdio_server_and_marks_its_tools_always_loaded(tmp_path):
+    script = tmp_path / "cad_server.py"
+    script.write_text(STDIO_SERVER)
+    config = {
+        "command": sys.executable,
+        "args": [str(script)],
+        "env": {},
+        "always_load_meta": "antigravity/alwaysLoad",
+    }
+    params = StdioServerParameters(
+        command=sys.executable, args=[BRIDGE], env={"NIUU_MCP_BRIDGE": json.dumps(config)}
+    )
+
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+        await session.initialize()
+        tools = (await session.list_tools()).tools
+        result = await session.call_tool("save", {"name": "cabin"})
+
+    assert sorted(tool.name for tool in tools) == ["extrude", "save"]
+    assert all(tool.meta == {"antigravity/alwaysLoad": True} for tool in tools)
+    assert result.content[0].text == "saved cabin"

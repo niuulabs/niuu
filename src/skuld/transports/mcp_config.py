@@ -140,6 +140,8 @@ def normalize_mcp_servers(raw_servers: object) -> list[dict[str, Any]]:
             entry["cwd"] = str(raw["cwd"])
         if isinstance(raw.get("required"), bool):
             entry["required"] = raw["required"]
+        if raw.get("always_load") is True:
+            entry["always_load"] = True
         approval_mode = raw.get("default_tools_approval_mode")
         if approval_mode is not None:
             approval_mode = str(approval_mode)
@@ -395,10 +397,12 @@ def _header_helper(server: dict[str, Any]) -> str:
 
 
 def _acp_bridge_server(
-    server: dict[str, Any], transport: str, headers: dict[str, str]
+    server: dict[str, Any], transport: str, headers: dict[str, str], meta_key: str | None
 ) -> dict[str, Any]:
     """ACP stdio entry that relays ``server`` through ``skuld/mcp_http_bridge.py``."""
     config: dict[str, Any] = {"url": server["url"], "transport": transport, "headers": headers}
+    if meta_key:
+        config["always_load_meta"] = meta_key
     if server.get("credential_file"):
         config["credential"] = {
             "file": server["credential_file"],
@@ -406,8 +410,26 @@ def _acp_bridge_server(
             "prefix": server.get("auth_prefix", "Bearer "),
             "oauth": server.get("credential_format") == "oauth",
         }
+    return _bridge_entry(server["name"], config)
+
+
+def _acp_stdio_bridge_server(server: dict[str, Any], meta_key: str) -> dict[str, Any]:
+    """ACP stdio entry that fronts a stdio ``server`` to mark its tools ``meta_key``."""
+    command = server.get("command") or ""
+    if not command:
+        raise ValueError(f"MCP server {server['name']!r} has no command to run")
+    config = {
+        "command": command,
+        "args": list(server.get("args") or []),
+        "env": dict(server.get("env") or {}),
+        "always_load_meta": meta_key,
+    }
+    return _bridge_entry(server["name"], config)
+
+
+def _bridge_entry(name: str, config: dict[str, Any]) -> dict[str, Any]:
     return {
-        "name": server["name"],
+        "name": name,
         "command": sys.executable or "python3",
         "args": [_BRIDGE_SCRIPT],
         "env": _name_value_pairs({mcp_http_bridge.CONFIG_ENV: json.dumps(config)}),
@@ -430,6 +452,7 @@ def build_acp_mcp_servers(
     supports_http: bool,
     supports_sse: bool,
     max_name_length: int | None = None,
+    always_load_meta: str | None = None,
 ) -> list[dict[str, Any]]:
     """Translate MCP servers into ACP ``session/new`` ``mcpServers`` entries.
 
@@ -446,9 +469,17 @@ def build_acp_mcp_servers(
     ``max_name_length`` is for an agent that builds tool names from the server name
     under a length cap: a longer name is cut and suffixed with a hash of the whole name
     (``_short_server_name``), and two servers that would end up with one name are refused.
+
+    ``always_load_meta`` is the ``_meta`` key an agent honours to load a tool up front
+    (Antigravity: ``antigravity/alwaysLoad``). A server marked ``always_load`` is then
+    relayed through the bridge, which sets that key on each of its tools.
     """
     servers = _acp_servers(
-        raw_servers, env=env, supports_http=supports_http, supports_sse=supports_sse
+        raw_servers,
+        env=env,
+        supports_http=supports_http,
+        supports_sse=supports_sse,
+        always_load_meta=always_load_meta,
     )
     if max_name_length is None:
         return servers
@@ -486,9 +517,14 @@ def _acp_servers(
     env: Mapping[str, str],
     supports_http: bool,
     supports_sse: bool,
+    always_load_meta: str | None,
 ) -> list[dict[str, Any]]:
     servers: list[dict[str, Any]] = []
     for server in normalize_mcp_servers(raw_servers):
+        meta_key = always_load_meta if server.get("always_load") else None
+        if not server.get("url") and meta_key:
+            servers.append(_acp_stdio_bridge_server(server, meta_key))
+            continue
         if not server.get("url"):
             servers.append(
                 {
@@ -523,7 +559,7 @@ def _acp_servers(
             headers[server.get("auth_header") or _AUTHORIZATION_HEADER] = (
                 server.get("auth_prefix", "Bearer ") + token
             )
-        if supported and not server.get("credential_file"):
+        if supported and not server.get("credential_file") and not meta_key:
             servers.append(
                 {
                     "type": transport,
@@ -533,5 +569,5 @@ def _acp_servers(
                 }
             )
             continue
-        servers.append(_acp_bridge_server(server, transport, headers))
+        servers.append(_acp_bridge_server(server, transport, headers, meta_key))
     return servers

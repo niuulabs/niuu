@@ -186,3 +186,15 @@ def test_a_forge_without_a_compute_pool_refuses_a_hosted_server(resolver) -> Non
     else:
         placed = service.with_mcp_server_hosts(["blender"], {})
         assert placed["host_selector"] == {"tags": ["blender", "gpu"], "match": "all"}
+
+
+def test_always_load_reaches_the_session_only_when_set() -> None:
+    servers = ConfigMCPServerProvider(
+        [
+            MCPServerEntry(name="cad", command="cad-mcp", always_load=True),
+            MCPServerEntry(name="shop", url="https://shop.example/mcp", type="http"),
+        ]
+    )
+    cad, shop = catalogue_entries(["cad", "shop"], servers)
+    assert cad["always_load"] is True
+    assert "always_load" not in shop

@@ -120,6 +120,9 @@ class AcpStdioTransport(CLITransport):
     #: Longest MCP server name the agent takes intact (None: no limit); see
     #: ``build_acp_mcp_servers``.
     mcp_server_name_limit: ClassVar[int | None] = None
+    #: The ``_meta`` key the agent honours to load an MCP tool up front, set by the bridge
+    #: on the tools of servers marked ``always_load`` (None: such servers run as they are).
+    mcp_always_load_meta: ClassVar[str | None] = None
 
     def __init__(
         self,
@@ -253,6 +256,7 @@ class AcpStdioTransport(CLITransport):
                 supports_http=bool(self._mcp_capabilities.get("http")),
                 supports_sse=bool(self._mcp_capabilities.get("sse")),
                 max_name_length=self.mcp_server_name_limit,
+                always_load_meta=self.mcp_always_load_meta,
             ),
         }
         if self._system_prompt:

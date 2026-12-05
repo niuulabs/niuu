@@ -125,4 +125,6 @@ def session_entry(server: MCPServerConfig) -> dict[str, Any]:
         value = getattr(server, key)
         if value is not None:
             entry[key] = value
+    if server.always_load:
+        entry["always_load"] = True
     return entry

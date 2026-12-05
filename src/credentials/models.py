@@ -26,6 +26,8 @@ class MCPServerConfig:
     default_tools_approval_mode: str | None = None
     startup_timeout_sec: float | None = None
     tool_timeout_sec: float | None = None
+    #: Load every tool up front in harnesses that budget MCP tools (Antigravity).
+    always_load: bool = False
     #: Tags the machine of a session with this server must carry.
     host_tags: tuple[str, ...] = ()
 

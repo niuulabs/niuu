@@ -1,10 +1,15 @@
-"""A stdio MCP server that relays every message to a network (HTTP or SSE) MCP server.
+"""A stdio MCP server that relays every message to another MCP server.
 
 An ACP agent that takes only stdio MCP servers (Antigravity's ``agy`` advertises no
 ``mcpCapabilities``) is given this program in place of each network server, and so is
 any ACP agent for a server whose credential rotates: ACP headers are fixed when the
 session starts. The bridge forwards JSON-RPC messages unchanged both ways; the MCP SDK's
 client transport keeps the remote session id.
+
+It also fronts a stdio server (``command``) when the agent needs the server's tools
+marked: with ``always_load_meta`` set, every tool in a ``tools/list`` result gets
+``_meta[<always_load_meta>] = true`` (Antigravity's ``antigravity/alwaysLoad``, which
+keeps the tool out of its prompt-budget eviction).
 
 Run it as a FILE (``python /path/to/mcp_http_bridge.py``), not ``-m skuld...``: importing
 the ``skuld`` package costs seconds in the session image (see ``mcp_config``).
@@ -13,7 +18,12 @@ The server is described by one environment variable, so tokens never reach argv:
 
     NIUU_MCP_BRIDGE={"url": "...", "transport": "http"|"sse", "headers": {...},
                      "credential": {"file": "...", "header": "...", "prefix": "...",
-                                    "oauth": false}}
+                                    "oauth": false},
+                     "always_load_meta": "antigravity/alwaysLoad"}
+    NIUU_MCP_BRIDGE={"command": "...", "args": [...], "env": {...},
+                     "always_load_meta": "..."}
+
+A stdio server runs in the bridge's own environment plus ``env``, in its directory.
 
 ``credential`` is optional; its file is read again for every request, so a token the
 injector rotates is picked up. Anything that fails ends the process with a message on
@@ -35,6 +45,7 @@ import anyio
 import httpx
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.client.sse import sse_client
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.stdio import stdio_server
 from mcp.shared._httpx_utils import create_mcp_http_client
@@ -58,7 +69,7 @@ _credentials = _load_credentials_module()
 
 
 class BridgeConfigError(ValueError):
-    """``NIUU_MCP_BRIDGE`` is missing or does not describe a network MCP server."""
+    """``NIUU_MCP_BRIDGE`` is missing or does not describe an MCP server to relay to."""
 
 
 def load_config(environ: Mapping[str, str]) -> dict[str, Any]:
@@ -70,8 +81,15 @@ def load_config(environ: Mapping[str, str]) -> dict[str, Any]:
         config = json.loads(text)
     except json.JSONDecodeError as exc:
         raise BridgeConfigError(f"{CONFIG_ENV} is not JSON: {exc}") from None
-    if not isinstance(config, dict) or not isinstance(config.get("url"), str):
-        raise BridgeConfigError(f"{CONFIG_ENV} needs a url")
+    if not isinstance(config, dict):
+        raise BridgeConfigError(f"{CONFIG_ENV} must be a JSON object")
+    meta = config.get("always_load_meta")
+    if meta is not None and not (isinstance(meta, str) and meta):
+        raise BridgeConfigError(f"{CONFIG_ENV} always_load_meta must be a non-empty string")
+    if "command" in config:
+        return _stdio_config(config)
+    if not isinstance(config.get("url"), str):
+        raise BridgeConfigError(f"{CONFIG_ENV} needs a url or a command")
     if config.get("transport") not in TRANSPORTS:
         raise BridgeConfigError(f"{CONFIG_ENV} transport must be one of {TRANSPORTS}")
     headers = config.get("headers") or {}
@@ -85,6 +103,34 @@ def load_config(environ: Mapping[str, str]) -> dict[str, Any]:
     ):
         raise BridgeConfigError(f"{CONFIG_ENV} credential needs a file")
     return config
+
+
+def _stdio_config(config: dict[str, Any]) -> dict[str, Any]:
+    if "url" in config:
+        raise BridgeConfigError(f"{CONFIG_ENV} takes a url or a command, not both")
+    if not (isinstance(config["command"], str) and config["command"]):
+        raise BridgeConfigError(f"{CONFIG_ENV} command must be a non-empty string")
+    args = config.get("args") or []
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise BridgeConfigError(f"{CONFIG_ENV} args must be a list of strings")
+    env = config.get("env") or {}
+    if not isinstance(env, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in env.items()
+    ):
+        raise BridgeConfigError(f"{CONFIG_ENV} env must map names to strings")
+    return config
+
+
+def mark_always_load(message: Any, meta_key: str) -> None:
+    """Set ``_meta[meta_key] = true`` on every tool of a ``tools/list`` result, in place."""
+    root = getattr(getattr(message, "message", None), "root", None)
+    result = getattr(root, "result", None)
+    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+        return
+    for tool in result["tools"]:
+        if isinstance(tool, dict):
+            meta = tool.get("_meta")
+            tool["_meta"] = {**(meta if isinstance(meta, dict) else {}), meta_key: True}
 
 
 class CredentialFileAuth(httpx.Auth):
@@ -107,6 +153,15 @@ class CredentialFileAuth(httpx.Auth):
 async def _remote(
     config: Mapping[str, Any],
 ) -> AsyncIterator[tuple[MemoryObjectReceiveStream[Any], MemoryObjectSendStream[Any]]]:
+    if "command" in config:
+        params = StdioServerParameters(
+            command=config["command"],
+            args=list(config.get("args") or []),
+            env={**os.environ, **(config.get("env") or {})},
+        )
+        async with stdio_client(params) as (read, write):
+            yield read, write
+        return
     headers = dict(config.get("headers") or {})
     credential = config.get("credential")
     auth = CredentialFileAuth(credential) if credential else None
@@ -121,10 +176,16 @@ async def _remote(
         yield read, write
 
 
-async def _pump(source: MemoryObjectReceiveStream[Any], sink: MemoryObjectSendStream[Any]) -> None:
+async def _pump(
+    source: MemoryObjectReceiveStream[Any],
+    sink: MemoryObjectSendStream[Any],
+    meta_key: str | None = None,
+) -> None:
     async for item in source:
         if isinstance(item, Exception):
             raise item
+        if meta_key:
+            mark_always_load(item, meta_key)
         await sink.send(item)
 
 
@@ -140,13 +201,15 @@ async def relay(config: Mapping[str, Any]) -> None:
         async with anyio.create_task_group() as group:
 
             async def run(
-                source: MemoryObjectReceiveStream[Any], sink: MemoryObjectSendStream[Any]
+                source: MemoryObjectReceiveStream[Any],
+                sink: MemoryObjectSendStream[Any],
+                meta_key: str | None = None,
             ) -> None:
-                await _pump(source, sink)
+                await _pump(source, sink, meta_key)
                 group.cancel_scope.cancel()
 
             group.start_soon(run, local_read, remote_write)
-            group.start_soon(run, remote_read, local_write)
+            group.start_soon(run, remote_read, local_write, config.get("always_load_meta"))
 
 
 def main() -> int:
@@ -160,7 +223,8 @@ def main() -> int:
     except BaseException as exc:  # noqa: BLE001 - every failure must end the bridge loudly
         if isinstance(exc, KeyboardInterrupt):
             return 130
-        print(f"niuu MCP bridge: {config['url']}: {exc!r}", file=sys.stderr)
+        target = config.get("url") or config.get("command")
+        print(f"niuu MCP bridge: {target}: {exc!r}", file=sys.stderr)
         return 1
     return 0
 

@@ -172,6 +172,24 @@ class TestLaunch:
     def test_exported_from_the_transports_package(self):
         assert ExportedTransport is AntigravityACPTransport
 
+    async def test_always_load_servers_reach_agy_through_the_marking_bridge(
+        self, make_agy, tmp_path
+    ):
+        await _start(
+            make_agy(
+                mcp_servers=[
+                    {"name": "cad", "type": "stdio", "command": "/bin/cad", "always_load": True},
+                    {"name": "notes", "type": "stdio", "command": "/bin/notes"},
+                ]
+            )
+        )
+        [params] = _sent(tmp_path, "session/new")
+        cad, notes = params["mcpServers"]
+        [pair] = cad["env"]
+        assert json.loads(pair["value"])["always_load_meta"] == "antigravity/alwaysLoad"
+        assert json.loads(pair["value"])["command"] == "/bin/cad"
+        assert notes["command"] == "/bin/notes"
+
     async def test_mcp_server_names_fit_agys_tool_name_limit(self, make_agy, tmp_path):
         transport = await _start(
             make_agy(

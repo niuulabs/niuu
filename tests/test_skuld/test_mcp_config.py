@@ -297,6 +297,44 @@ class TestAcp:
                 servers, env={}, supports_http=True, supports_sse=False, max_name_length=16
             )
 
+    def test_always_load_servers_are_fronted_by_the_bridge_for_agents_that_honour_it(
+        self,
+    ) -> None:
+        stdio = {
+            "name": "cad",
+            "type": "stdio",
+            "command": "/opt/cad/bin/cad",
+            "args": ["mcp"],
+            "env": {"CAD_MODE": "headless"},
+            "always_load": True,
+        }
+        url = {
+            "name": "shop",
+            "type": "http",
+            "url": "https://shop.example/mcp",
+            "always_load": True,
+        }
+        cad, shop = build_acp_mcp_servers(
+            [stdio, url],
+            env={},
+            supports_http=True,
+            supports_sse=False,
+            always_load_meta="antigravity/alwaysLoad",
+        )
+        assert self._bridge_config(cad) == {
+            "command": "/opt/cad/bin/cad",
+            "args": ["mcp"],
+            "env": {"CAD_MODE": "headless"},
+            "always_load_meta": "antigravity/alwaysLoad",
+        }
+        assert self._bridge_config(shop)["always_load_meta"] == "antigravity/alwaysLoad"
+        # An agent without the knob gets the servers as they are.
+        plain_cad, plain_shop = build_acp_mcp_servers(
+            [stdio, url], env={}, supports_http=True, supports_sse=False
+        )
+        assert plain_cad["command"] == "/opt/cad/bin/cad"
+        assert plain_shop["type"] == "http"
+
     def test_credential_env_becomes_a_header(self) -> None:
         server = {
             "name": "x",

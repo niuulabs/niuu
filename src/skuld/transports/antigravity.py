@@ -73,6 +73,10 @@ class AntigravityACPTransport(AcpStdioTransport):
     #: called ``mcp-<connection uuid>`` (40 characters), which left 19 for the tool and
     #: lost smidja's ``list_research_images``; at 16 a tool name may have 43.
     mcp_server_name_limit: ClassVar[int | None] = 16
+    #: agy fits MCP tool schemas into a prompt budget (~64 KB), smallest first, and drops
+    #: the rest; Stokk's ~230 small tools crowded out every SolidCraft modelling tool.
+    #: agy loads a tool marked with this ``_meta`` key up front (agy 1.3.3+).
+    mcp_always_load_meta: ClassVar[str | None] = "antigravity/alwaysLoad"
 
     def __init__(
         self,
