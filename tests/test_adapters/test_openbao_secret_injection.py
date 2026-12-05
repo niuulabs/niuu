@@ -243,6 +243,26 @@ class TestOpenBaoAgentInjectionAdapter:
         assert '{{ with secret "volundr/data/users/alice/github" }}' in config_hcl
         assert "{{ end }}" in config_hcl
 
+    def test_session_home_files_render_under_the_secrets_dir(self, adapter):
+        token = "/home/skuld/.gemini/antigravity-cli/antigravity-oauth-token"
+        data = adapter._build_configmap_data(
+            user_id="alice",
+            credential_mappings=[
+                CredentialMapping(
+                    credential_name="antigravity-credentials",
+                    file_mappings={token: "antigravity-oauth-token"},
+                ),
+            ],
+            role_name="volundr-session-session-123",
+        )
+
+        for config_hcl in data.values():
+            assert (
+                'destination = "/run/secrets/home/.gemini/antigravity-cli/antigravity-oauth-token"'
+                in config_hcl
+            )
+            assert "/home/skuld" not in config_hcl
+
     def test_build_configmap_data_separates_env_exports_with_newlines(self, adapter):
         data = adapter._build_configmap_data(
             user_id="alice",
@@ -753,6 +773,17 @@ class TestGuestAgentInjection:
 
         assert destination in str(excinfo.value)
         assert "/run/secrets" in str(excinfo.value)
+
+    @pytest.mark.asyncio()
+    async def test_session_home_file_is_accepted_and_rendered_under_secrets(self):
+        mapping = CredentialMapping(
+            credential_name="grok", file_mappings={"/home/skuld/.grok/auth.json": "auth.json"}
+        )
+
+        result = await self._adapter().guest_agent_pod_spec_additions("alice", "s1", [mapping])
+
+        config = result.init_containers[0]["env"][0]["value"]
+        assert 'destination = "/run/secrets/home/.grok/auth.json"' in config
 
     @pytest.mark.parametrize(
         "kwargs",

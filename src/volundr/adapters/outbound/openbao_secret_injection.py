@@ -39,6 +39,13 @@ logger = logging.getLogger(__name__)
 
 _SECRETS_DIR = "/run/secrets"
 _ENV_FILE_PATH = f"{_SECRETS_DIR}/env.sh"
+#: Integration file mounts name the session home by its container path. The agent
+#: cannot render there in a pod: its root file system is read-only, the home volume is
+#: not at that path, and a folder it made would belong to its own user, leaving the
+#: session unable to write beside the file. Such files render under ``_HOME_FILES_DIR``
+#: instead, and ``skuld.session_secrets`` copies them into the session's ``$HOME`` at boot.
+_SESSION_HOME = "/home/skuld"
+_HOME_FILES_DIR = f"{_SECRETS_DIR}/home"
 #: Where the agent's JWT auth reads the pod's ServiceAccount token, and where the
 #: injector looks for a ServiceAccount token mount to give the agent containers.
 _SERVICE_ACCOUNT_TOKEN_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -71,6 +78,14 @@ _COPY_VOLUME_MOUNTS_ANNOTATION = f"{_ANNOTATION_PREFIX}/agent-copy-volume-mounts
 _INJECT_CONTAINERS_ANNOTATION = f"{_ANNOTATION_PREFIX}/agent-inject-containers"
 _OPENBAO_NAMESPACE_ANNOTATION = f"{_ANNOTATION_PREFIX}/namespace"
 _AGENT_IMAGE_ANNOTATION = f"{_ANNOTATION_PREFIX}/agent-image"
+
+
+def _rendered_destination(target: str) -> str:
+    """Where the agent renders ``target``: files for the session home go to ``_HOME_FILES_DIR``."""
+    normalized = posixpath.normpath(target)
+    if normalized.startswith(f"{_SESSION_HOME}/"):
+        return _HOME_FILES_DIR + normalized[len(_SESSION_HOME) :]
+    return target
 
 
 class OpenBaoAgentInjectionAdapter(SecretInjectionPort):
@@ -195,7 +210,7 @@ class OpenBaoAgentInjectionAdapter(SecretInjectionPort):
             )
         for mapping in credential_mappings:
             for destination in mapping.file_mappings:
-                self._require_guest_destination(destination)
+                self._require_guest_destination(_rendered_destination(destination))
 
         role_name = self._role_name(session_id)
         configs = self._build_configmap_data(
@@ -644,7 +659,7 @@ class OpenBaoAgentInjectionAdapter(SecretInjectionPort):
                     )
                 blocks.append(
                     self._template_block(
-                        destination=target_path,
+                        destination=_rendered_destination(target_path),
                         content="\n".join(
                             [
                                 f'{{{{- with secret "{secret_path}" -}}}}',

@@ -105,3 +105,30 @@ def test_runs_as_a_module_the_boot_evals(tmp_path):
         check=True,
     )
     assert result.stdout == "a b"
+
+
+def test_home_files_are_copied_into_home_replacing_what_is_there(tmp_path):
+    secrets = tmp_path / "secrets"
+    rendered = secrets / "home/.gemini/antigravity-cli/antigravity-oauth-token"
+    rendered.parent.mkdir(parents=True)
+    rendered.write_text("enrolled")
+    home = tmp_path / "home"
+    target = home / ".gemini/antigravity-cli/antigravity-oauth-token"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(tmp_path / "stale")
+
+    assert exports({"NIUU_SECRETS_DIR": str(secrets), "HOME": str(home)}) == []
+
+    assert not target.is_symlink()
+    assert target.read_text() == "enrolled"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert sorted(p.name for p in target.parent.iterdir()) == ["antigravity-oauth-token"]
+
+
+def test_home_files_without_home_are_refused(tmp_path):
+    secrets = tmp_path / "secrets"
+    (secrets / "home").mkdir(parents=True)
+    (secrets / "home/.netrc").write_text("x")
+
+    with pytest.raises(SessionSecretsError, match="HOME is not set"):
+        exports({"NIUU_SECRETS_DIR": str(secrets)})
