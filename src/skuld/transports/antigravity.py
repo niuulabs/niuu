@@ -77,6 +77,9 @@ class AntigravityACPTransport(AcpStdioTransport):
     #: the rest; Stokk's ~230 small tools crowded out every SolidCraft modelling tool.
     #: agy loads a tool marked with this ``_meta`` key up front (agy 1.3.3+).
     mcp_always_load_meta: ClassVar[str | None] = "antigravity/alwaysLoad"
+    #: agy shuts down on SIGINT, taking the session and every MCP server with it (a
+    #: mid-turn steer killed a session, 2026-12-05); ``session/cancel`` stops only the turn.
+    interrupt_with_cancel: ClassVar[bool] = True
 
     def __init__(
         self,

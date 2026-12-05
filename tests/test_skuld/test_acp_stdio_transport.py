@@ -27,8 +27,11 @@ FAKE_AGENT = """
 import json, os, signal, sys, time
 
 scenario, log_path = sys.argv[1], sys.argv[2]
-signal.signal(signal.SIGINT, signal.SIG_IGN)  # a steer SIGINTs the agent; it carries on
+if scenario != "cancel":
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # a steer SIGINTs the agent; it carries on
+# `cancel` plays agy: SIGINT kills it, `session/cancel` ends only the running prompt.
 SESSION = "fake-session-1"
+RUNNING = []
 
 
 def send(obj):
@@ -96,9 +99,11 @@ def handle_prompt(msg):
     elif scenario == "die":
         chunk("partial")
         os._exit(3)
-    elif scenario == "steer":
+    elif scenario in ("steer", "cancel"):
         chunk("prompt:" + text)
-        if text != "first task":
+        if text == "first task":
+            RUNNING.append(msg["id"])
+        else:
             reply(msg["id"], {"stopReason": "end_turn"})
 
 
@@ -117,6 +122,9 @@ for line in sys.stdin:
             "options": [{"value": "low"}, {"value": "high"}]}]})
     elif method == "session/prompt":
         handle_prompt(msg)
+    elif method == "session/cancel" and scenario == "cancel":
+        while RUNNING:
+            reply(RUNNING.pop(), {"stopReason": "cancelled"})
 """
 
 # Every test builds a transport with a generous request timeout so the handshake is never
@@ -173,8 +181,10 @@ async def make_engine(tmp_path):
     script.write_text(FAKE_AGENT)
     engines: list[_FakeEngine] = []
 
-    def build(scenario: str, **kwargs) -> _FakeEngine:
-        engine = _FakeEngine(
+    def build(
+        scenario: str, *, engine_class: type[_FakeEngine] | None = None, **kwargs
+    ) -> _FakeEngine:
+        engine = (engine_class or _FakeEngine)(
             str(tmp_path),
             script=script,
             scenario=scenario,
@@ -471,6 +481,64 @@ class TestSteering:
         await engine.send_control("interrupt")
         assert engine.is_alive is True
         assert engine.is_turn_active is False
+
+
+class _CancellingEngine(_FakeEngine):
+    interrupt_with_cancel = True
+
+
+class TestCancelInterrupt:
+    """An engine whose agent dies on SIGINT interrupts with ``session/cancel``."""
+
+    async def test_a_steer_cancels_the_turn_and_the_agent_stays_alive(self, make_engine):
+        engine = make_engine("cancel", engine_class=_CancellingEngine)
+        events = _collect(engine)
+        await engine.start()
+
+        send = asyncio.create_task(engine.send_message("first task"))
+        await _until(lambda: "prompt:first task" in _text(events) and engine.is_turn_active)
+
+        await engine.send_control("steer", content="actually do X")
+        await asyncio.wait_for(send, timeout=5)
+
+        assert engine.is_alive is True
+        assert "prompt:actually do X" in _text(events)
+        # The cancelled prompt does not close the turn; the follow-up's result does.
+        [result] = _results(events)
+        assert result["stop_reason"] == "end_turn"
+        methods = [m.get("method") for m in engine.received()]
+        assert methods.count("session/cancel") == 1
+        prompts = [
+            m["params"]["prompt"][0]["text"]
+            for m in engine.received()
+            if m.get("method") == "session/prompt"
+        ]
+        assert prompts == ["first task", "actually do X"]
+
+    async def test_an_interrupt_ends_the_turn_as_cancelled(self, make_engine):
+        engine = make_engine("cancel", engine_class=_CancellingEngine)
+        events = _collect(engine)
+        await engine.start()
+
+        send = asyncio.create_task(engine.send_message("first task"))
+        await _until(lambda: "prompt:first task" in _text(events) and engine.is_turn_active)
+
+        await engine.send_control("interrupt")
+        await asyncio.wait_for(send, timeout=5)
+
+        assert engine.is_alive is True
+        [result] = _results(events)
+        assert result["stop_reason"] == "cancelled"
+        assert engine.is_turn_active is False
+
+    async def test_an_interrupt_while_idle_sends_nothing(self, make_engine):
+        engine = make_engine("cancel", engine_class=_CancellingEngine)
+        await engine.start()
+
+        await engine.send_control("interrupt")
+
+        assert "session/cancel" not in [m.get("method") for m in engine.received()]
+        assert engine.is_alive is True
 
 
 class TestRejectedPrompt:

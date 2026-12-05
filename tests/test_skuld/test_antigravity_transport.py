@@ -247,6 +247,8 @@ class TestLaunch:
         caps = AntigravityACPTransport(str(tmp_path), **LIMITS).capabilities
         assert caps.set_model is True
         assert caps.steer and caps.interrupt and caps.set_effort
+        # agy shuts down on SIGINT; a steer must cancel the turn, not kill the session.
+        assert AntigravityACPTransport.interrupt_with_cancel is True
         assert caps.skills is False
 
 

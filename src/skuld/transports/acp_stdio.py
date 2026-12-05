@@ -123,6 +123,10 @@ class AcpStdioTransport(CLITransport):
     #: The ``_meta`` key the agent honours to load an MCP tool up front, set by the bridge
     #: on the tools of servers marked ``always_load`` (None: such servers run as they are).
     mcp_always_load_meta: ClassVar[str | None] = None
+    #: Interrupt a turn with ACP ``session/cancel`` instead of SIGINT. The agent then
+    #: answers the prompt with ``stopReason: cancelled`` and keeps running; an agent that
+    #: treats SIGINT as "shut down" (Antigravity's ``agy``) must use it.
+    interrupt_with_cancel: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -482,7 +486,13 @@ class AcpStdioTransport(CLITransport):
                     # the future that now holds it and ends the turn with exactly one
                     # error result. Emitting an `end_turn` here too would show a rejected
                     # prompt as a clean finish, followed by a second, contradicting result.
-                    if req_id == self._current_prompt_id and "error" not in data:
+                    # A turn interrupted by a steer is not closed: the queued follow-up
+                    # continues it and produces the turn's one result.
+                    if (
+                        req_id == self._current_prompt_id
+                        and "error" not in data
+                        and not self._pending_steers
+                    ):
                         result = data.get("result") or {}
                         self._last_result = self._make_result_from_acp(result)
                         await self._emit(self._last_result)
@@ -1100,7 +1110,7 @@ class AcpStdioTransport(CLITransport):
     def capabilities(self) -> TransportCapabilities:
         # ACP gives us a persistent session (higher quality than per-turn Codex) with rich
         # observability via notifications. Matches Codex yolo + Claude event shapes for
-        # full Ravn / UI / broker parity. Interrupt wired via SIGINT + session/cancel.
+        # full Ravn / UI / broker parity. Interrupt wired via SIGINT or session/cancel.
         return TransportCapabilities(
             send_message=True,
             cli_websocket=False,  # we use stdio ACP, not the --sdk-url WS
@@ -1164,7 +1174,7 @@ class AcpStdioTransport(CLITransport):
 
         if subtype == "interrupt":
             logger.info("%s: received interrupt control", type(self).__name__)
-            self._interrupt_current_prompt(reason="interrupted by control")
+            await self._interrupt_current_prompt(reason="interrupted by control")
             return
 
         if subtype in {"redirect", "steer"}:
@@ -1178,7 +1188,7 @@ class AcpStdioTransport(CLITransport):
                 # NOT start a second send_message that would block on the lock.
                 logger.info("%s: steering active turn", type(self).__name__)
                 self._pending_steers.append(text)
-                self._interrupt_current_prompt(reason="steered")
+                await self._interrupt_current_prompt(reason="steered")
             else:
                 # Idle: just start a fresh turn.
                 await self.send_message(text)
@@ -1193,12 +1203,21 @@ class AcpStdioTransport(CLITransport):
             kwargs,
         )
 
-    def _interrupt_current_prompt(self, *, reason: str) -> None:
-        """SIGINT the CLI and resolve the in-flight prompt future so the turn ends.
+    async def _interrupt_current_prompt(self, *, reason: str) -> None:
+        """End the in-flight prompt early.
+
+        With ``interrupt_with_cancel`` the agent is sent ``session/cancel`` and the prompt
+        ends when the agent answers it (``stopReason: cancelled``); the agent process
+        lives on. Otherwise the CLI is SIGINTed and the prompt future is resolved here.
 
         Clearing here is idempotent with ``_issue_prompt``'s finally (pop with a
         default, then None), so either path can run first.
         """
+        if self.interrupt_with_cancel:
+            if self._current_prompt_id is not None:
+                await self._acp_notify("session/cancel", {"sessionId": self._session_id})
+                logger.info("%s: sent session/cancel (%s)", type(self).__name__, reason)
+            return
         if self._process and self._process.returncode is None:
             try:
                 self._process.send_signal(signal.SIGINT)
