@@ -17,6 +17,7 @@ shape:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -428,6 +429,7 @@ def build_acp_mcp_servers(
     env: Mapping[str, str],
     supports_http: bool,
     supports_sse: bool,
+    max_name_length: int | None = None,
 ) -> list[dict[str, Any]]:
     """Translate MCP servers into ACP ``session/new`` ``mcpServers`` entries.
 
@@ -440,7 +442,51 @@ def build_acp_mcp_servers(
     A network server the agent does not advertise, or one whose ``credential_file``
     rotates (ACP headers are fixed at ``session/new``), becomes a stdio server running
     ``skuld/mcp_http_bridge.py``, which relays to it and reads the token per request.
+
+    ``max_name_length`` is for an agent that builds tool names from the server name
+    under a length cap: a longer name is cut and suffixed with a hash of the whole name
+    (``_short_server_name``), and two servers that would end up with one name are refused.
     """
+    servers = _acp_servers(
+        raw_servers, env=env, supports_http=supports_http, supports_sse=supports_sse
+    )
+    if max_name_length is None:
+        return servers
+    seen: dict[str, str] = {}
+    for entry in servers:
+        original = entry["name"]
+        entry["name"] = _short_server_name(original, max_name_length)
+        if entry["name"] in seen:
+            raise ValueError(
+                f"MCP servers {seen[entry['name']]!r} and {original!r} both become "
+                f"{entry['name']!r} at this agent's {max_name_length}-character name limit"
+            )
+        seen[entry["name"]] = original
+    return servers
+
+
+#: Hex digits of the hash a shortened server name ends with.
+_SHORT_NAME_HASH_DIGITS = 6
+
+
+def _short_server_name(name: str, limit: int) -> str:
+    """``name`` if it fits in ``limit``, else a prefix plus ``-`` and a hash of the name."""
+    if len(name) <= limit:
+        return name
+    prefix_length = limit - _SHORT_NAME_HASH_DIGITS - 1
+    if prefix_length < 1:
+        raise ValueError(f"MCP server name limit {limit} leaves no room for a name")
+    digest = hashlib.sha256(name.encode()).hexdigest()[:_SHORT_NAME_HASH_DIGITS]
+    return f"{name[:prefix_length].rstrip('-_')}-{digest}"
+
+
+def _acp_servers(
+    raw_servers: object,
+    *,
+    env: Mapping[str, str],
+    supports_http: bool,
+    supports_sse: bool,
+) -> list[dict[str, Any]]:
     servers: list[dict[str, Any]] = []
     for server in normalize_mcp_servers(raw_servers):
         if not server.get("url"):

@@ -172,6 +172,27 @@ class TestLaunch:
     def test_exported_from_the_transports_package(self):
         assert ExportedTransport is AntigravityACPTransport
 
+    async def test_mcp_server_names_fit_agys_tool_name_limit(self, make_agy, tmp_path):
+        transport = await _start(
+            make_agy(
+                mcp_servers=[
+                    {
+                        "name": "mcp-3502b901-c4e7-4cc6-aaa3-db76a91c57a0",
+                        "type": "stdio",
+                        "command": "/bin/true",
+                    },
+                    {"name": "solidcraft", "type": "stdio", "command": "/bin/true"},
+                ]
+            )
+        )
+        assert transport is not None
+        [params] = _sent(tmp_path, "session/new")
+        names = [server["name"] for server in params["mcpServers"]]
+        assert names[1] == "solidcraft"
+        assert len(names[0]) == AntigravityACPTransport.mcp_server_name_limit == 16
+        # agy's own rule for mcp_<server>_<tool>: a 43-character tool still fits.
+        assert len(f"mcp_{names[0]}_{'t' * 43}") == 64
+
     async def test_command_line_is_agy_acp_stdio_with_no_model_flags(self, make_agy, tmp_path):
         transport = await _start(make_agy(model="gemini-4-neon"))
 

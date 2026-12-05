@@ -117,6 +117,9 @@ class AcpStdioTransport(CLITransport):
 
     #: Whether the engine surfaces skills/subagents as tools (``capabilities.skills``).
     supports_skills: ClassVar[bool] = False
+    #: Longest MCP server name the agent takes intact (None: no limit); see
+    #: ``build_acp_mcp_servers``.
+    mcp_server_name_limit: ClassVar[int | None] = None
 
     def __init__(
         self,
@@ -249,6 +252,7 @@ class AcpStdioTransport(CLITransport):
                 env=self._process_env(),
                 supports_http=bool(self._mcp_capabilities.get("http")),
                 supports_sse=bool(self._mcp_capabilities.get("sse")),
+                max_name_length=self.mcp_server_name_limit,
             ),
         }
         if self._system_prompt:

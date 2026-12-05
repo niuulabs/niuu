@@ -68,6 +68,11 @@ class AntigravityACPTransport(AcpStdioTransport):
 
     engine_name = "Antigravity"
     supports_skills: ClassVar[bool] = False
+    #: agy names an MCP tool ``mcp_<server>_<tool>`` and drops any tool whose name is over
+    #: 64 characters (``^[a-zA-Z0-9_-]{1,64}$``, agy 1.5.23). User-connected servers are
+    #: called ``mcp-<connection uuid>`` (40 characters), which left 19 for the tool and
+    #: lost smidja's ``list_research_images``; at 16 a tool name may have 43.
+    mcp_server_name_limit: ClassVar[int | None] = 16
 
     def __init__(
         self,

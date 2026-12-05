@@ -260,6 +260,43 @@ class TestAcp:
             },
         }
 
+    def test_long_server_names_are_shortened_with_a_hash_of_the_name(self) -> None:
+        long_name = "mcp-3502b901-c4e7-4cc6-aaa3-db76a91c57a0"
+        servers = [
+            {"name": long_name, "type": "http", "url": "https://smidja.example/mcp"},
+            {"name": "stokk", "type": "http", "url": "https://stokk.example/mcp"},
+        ]
+        first = build_acp_mcp_servers(
+            servers, env={}, supports_http=True, supports_sse=False, max_name_length=16
+        )
+        again = build_acp_mcp_servers(
+            servers, env={}, supports_http=True, supports_sse=False, max_name_length=16
+        )
+        short = first[0]["name"]
+        assert len(short) == 16
+        assert short.startswith("mcp-3502b-")
+        assert short == again[0]["name"]  # stable across sessions
+        assert first[1]["name"] == "stokk"
+        assert (
+            build_acp_mcp_servers(servers, env={}, supports_http=True, supports_sse=False)[0][
+                "name"
+            ]
+            == long_name
+        )
+
+    def test_names_that_collide_after_shortening_are_refused(self, monkeypatch) -> None:
+        from skuld.transports import mcp_config
+
+        monkeypatch.setattr(mcp_config, "_short_server_name", lambda name, limit: "same")
+        servers = [
+            {"name": "a" * 20, "type": "http", "url": "https://a.example/mcp"},
+            {"name": "b" * 20, "type": "http", "url": "https://b.example/mcp"},
+        ]
+        with pytest.raises(ValueError, match="both become 'same'"):
+            build_acp_mcp_servers(
+                servers, env={}, supports_http=True, supports_sse=False, max_name_length=16
+            )
+
     def test_credential_env_becomes_a_header(self) -> None:
         server = {
             "name": "x",
