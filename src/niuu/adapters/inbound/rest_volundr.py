@@ -469,6 +469,28 @@ def _ensure_history_success(response: httpx.Response) -> None:
     _ensure_remote_success(response)
 
 
+def _passthrough_json(
+    response: httpx.Response, *, headers: Mapping[str, str] | None = None
+) -> Response:
+    """The owner's JSON body, relayed byte for byte (no parse, no re-encode).
+
+    Transcript reads can be tens of MB; holding them once as bytes keeps Guild's
+    memory flat where a parsed copy plus its re-encoding multiplied it.
+    """
+    media_type = response.headers.get("content-type", "")
+    if not media_type.startswith("application/json"):
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"Forge node answered {media_type or 'no content type'}, not JSON",
+        )
+    return Response(
+        content=response.content,
+        status_code=response.status_code,
+        media_type=media_type,
+        headers=dict(headers or {}),
+    )
+
+
 def _event_visible(name: str, data: Any, principal: Principal) -> bool:
     """Owner-scope ``session_notification`` events; every other event passes."""
     if name != NOTIFICATION_EVENT:
@@ -5014,13 +5036,13 @@ def create_volundr_router(
     @router.get("/sessions/{session_id}/conversation")
     async def get_conversation(
         request: Request,
-        response_out: Response,
         session_id: str = Path(description="Volundr session identifier"),
         principal: Principal = Depends(extract_principal),
-    ) -> dict[str, Any]:
-        # PERF PROFILE (aggregate layer): the broker prepares the shallow payload in ~200ms, but
-        # the client-observed open is multiple seconds — time THIS layer's three steps (owner
-        # resolve, remote proxy fetch, JSON re-parse) to localize the gap. Merged into `_prep`.
+    ) -> Response:
+        # The owner's page goes out as the bytes it sent, never parsed here: a full
+        # transcript with inline images runs to tens of MB, and parsing and re-encoding
+        # it took Guild past its memory limit, so every Forge route failed while it
+        # restarted (36 MB conversation, 2026-12-06).
         t0 = time.perf_counter()
         instance, _ = await _find_session_owner(
             service,
@@ -5030,7 +5052,6 @@ def create_volundr_router(
             embedded_app=embedded_forge_app,
             transcript=True,
         )
-        t_owner = time.perf_counter()
         response = await _request_remote(
             instance,
             request,
@@ -5039,28 +5060,8 @@ def create_volundr_router(
             params=_query_params(request),
             embedded_app=embedded_forge_app,
         )
-        t_remote = time.perf_counter()
         _ensure_history_success(response)
-        payload = response.json()
-        response_out.headers[FORGE_READ_MS_HEADER] = _read_ms(t0)
-        if isinstance(payload, dict) and payload.get("detail") == "voice":
-            # A voice page stays text-only: no aggregate timings in the body.
-            return payload
-        if isinstance(payload, dict) and payload.get("history_protocol") == 2:
-            # The owner fitted the WHOLE page envelope to the requested byte
-            # limit. Adding aggregate timings afterwards can exceed that limit.
-            return payload
-        t_json = time.perf_counter()
-        if isinstance(payload, dict):
-            prep = dict(payload.get("_prep") or {})
-            prep["agg_find_owner_ms"] = round((t_owner - t0) * 1000, 1)
-            prep["agg_request_remote_ms"] = round((t_remote - t_owner) * 1000, 1)
-            prep["agg_json_parse_ms"] = round((t_json - t_remote) * 1000, 1)
-            # Total server-side time the client subtracts from its round-trip to isolate network
-            # TRANSIT (the dominant phone cost): transit = client_fetch_ms - server_total_ms.
-            prep["server_total_ms"] = round((t_json - t0) * 1000, 1)
-            payload["_prep"] = prep
-        return payload if isinstance(payload, dict) else {"turns": []}
+        return _passthrough_json(response, headers={FORGE_READ_MS_HEADER: _read_ms(t0)})
 
     @router.get("/sessions/{session_id}/attachments")
     async def get_session_attachments(
@@ -5095,7 +5096,7 @@ def create_volundr_router(
         session_id: str = Path(description="Volundr session identifier"),
         turn_id: str = Path(description="Stable conversation row identity"),
         principal: Principal = Depends(extract_principal),
-    ) -> dict[str, Any]:
+    ) -> Response:
         instance, _ = await _find_session_owner(
             service,
             principal,
@@ -5112,8 +5113,8 @@ def create_volundr_router(
             embedded_app=embedded_forge_app,
         )
         _ensure_history_success(response)
-        payload = response.json()
-        return payload if isinstance(payload, dict) else {}
+        # One full row can hold MBs of inline images: relay it unparsed, like a page.
+        return _passthrough_json(response)
 
     @router.get("/sessions/{session_id}/tool-result/{tool_use_id}")
     async def get_tool_result(

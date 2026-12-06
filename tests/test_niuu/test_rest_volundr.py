@@ -1691,9 +1691,6 @@ def test_proxy_routes_fall_back_to_empty_payloads_when_remote_returns_non_dict_c
     respx.get("http://beta/api/v1/forge/sessions/s2").mock(
         return_value=Response(200, json={"id": "s2", "name": "Session 2"})
     )
-    respx.get("http://beta/api/v1/forge/sessions/s2/conversation").mock(
-        return_value=Response(200, json=["bad"])
-    )
     respx.get("http://beta/api/v1/forge/sessions/s2/logs").mock(
         return_value=Response(200, json=["bad"])
     )
@@ -1704,9 +1701,6 @@ def test_proxy_routes_fall_back_to_empty_payloads_when_remote_returns_non_dict_c
         return_value=Response(200, json=["bad"])
     )
 
-    assert client.get("/api/v1/forge/sessions/s2/conversation", headers=_headers()).json() == {
-        "turns": []
-    }
     assert client.get("/api/v1/forge/sessions/s2/logs", headers=_headers()).json() == {"lines": []}
     assert client.get(
         "/api/v1/forge/sessions/s2/logs/aggregate",
@@ -1720,6 +1714,23 @@ def test_proxy_routes_fall_back_to_empty_payloads_when_remote_returns_non_dict_c
         ).json()
         == {}
     )
+
+
+@respx.mock
+def test_conversation_relays_the_owners_body_as_sent() -> None:
+    """Guild does not parse a transcript (it can be tens of MB), so it does not
+    reshape one either: the owner's body reaches the caller unchanged."""
+    client = _client([_instance("beta", base_url="http://beta")])
+    respx.get("http://beta/api/v1/forge/sessions/s2").mock(
+        return_value=Response(200, json={"id": "s2", "name": "Session 2"})
+    )
+    respx.get("http://beta/api/v1/forge/sessions/s2/conversation").mock(
+        return_value=Response(200, json=["bad"])
+    )
+
+    response = client.get("/api/v1/forge/sessions/s2/conversation", headers=_headers())
+
+    assert response.json() == ["bad"]
 
 
 @respx.mock

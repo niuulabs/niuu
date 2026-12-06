@@ -110,3 +110,44 @@ def test_attachments_index_passes_owner_errors_through():
     )
     response = client.get("/api/v1/forge/sessions/s2/attachments", headers=_headers())
     assert response.status_code == 404
+
+
+@respx.mock
+def test_full_conversation_is_relayed_byte_for_byte_without_reencoding():
+    """A full transcript (tens of MB of inline images) must not be parsed by Guild:
+    the parsed copy took it past its memory limit (2026-12-06)."""
+    client = owner()
+    body = b'{"turns":[{"id":"r1","content":"' + b"A" * 2_000_000 + b'"}],  "spacing" :1}'
+    respx.get("http://beta/api/v1/forge/sessions/s2/conversation").mock(
+        return_value=Response(200, content=body, headers={"content-type": "application/json"})
+    )
+    response = client.get("/api/v1/forge/sessions/s2/conversation", headers=_headers())
+    assert response.status_code == 200
+    assert response.content == body
+    assert response.headers["content-type"].startswith("application/json")
+    assert float(response.headers["X-Forge-Read-Ms"]) >= 0
+
+
+@respx.mock
+def test_full_item_is_relayed_byte_for_byte():
+    client = owner()
+    body = b'{"turn": {"id": "row-1",  "content": "x"}}'
+    respx.get("http://beta/api/v1/forge/sessions/s2/conversation/turns/row-1").mock(
+        return_value=Response(200, content=body, headers={"content-type": "application/json"})
+    )
+    response = client.get("/api/v1/forge/sessions/s2/conversation/turns/row-1", headers=_headers())
+    assert response.status_code == 200
+    assert response.content == body
+
+
+@respx.mock
+def test_a_non_json_conversation_answer_fails_loudly():
+    client = owner()
+    respx.get("http://beta/api/v1/forge/sessions/s2/conversation").mock(
+        return_value=Response(
+            200, content=b"<html>oops</html>", headers={"content-type": "text/html"}
+        )
+    )
+    response = client.get("/api/v1/forge/sessions/s2/conversation", headers=_headers())
+    assert response.status_code == 502
+    assert "text/html" in response.json()["detail"]
