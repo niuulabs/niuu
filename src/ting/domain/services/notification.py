@@ -3,6 +3,11 @@
 Maps domain events (run state changes, saga completions, etc.) to
 user-facing notifications and delivers them through configured channels
 (Telegram, Slack, etc.) using the dynamic adapter pattern.
+
+A workflow run's progress (``workflow.step.*``, ``workflow.gate.*`` and the run's end,
+``workflow.campaign.completed/failed/canceled``) goes only to the owner's notification
+subscriptions (``subscriptions``), which an owner adds for it; the owner's messaging
+channels receive the notifications they always did.
 """
 
 from __future__ import annotations
@@ -16,9 +21,21 @@ from typing import Any
 from niuu.ports.channel_resolver import ChannelResolverPort, NotificationChannelUnavailableError
 from niuu.ports.notification_channel import (
     Notification,
+    NotificationChannel,
     NotificationUrgency,
 )
 from niuu.ports.notifications import NotificationDeliveryError
+from ting.domain.workflow_progress import (
+    ENDING_FAILED,
+    NOTIFY_GATE_WAITING,
+    NOTIFY_RUN_CANCELED,
+    NOTIFY_RUN_COMPLETED,
+    NOTIFY_RUN_FAILED,
+    NOTIFY_STEP_CLOSED,
+    NOTIFY_STEP_PICKED_UP,
+    STEP_PROGRESS_EVENTS,
+    WORKFLOW_PROGRESS_EVENTS,
+)
 from ting.domain.workflow_steps import NOTIFY_STEP_FLAGGED
 from ting.ports.event_bus import EventBusPort, TingEvent
 
@@ -60,6 +77,24 @@ _STEP_FLAG_LABELS = {
     "unit_stopped": "waiting (the run's sessions are stopped)",
 }
 
+#: The fields every step progress event carries, in the order a notification lists them.
+_STEP_PROGRESS_FIELDS = (
+    "owner_id",
+    "run_id",
+    "run_slug",
+    "run_name",
+    "node_id",
+    "activation_id",
+    "attempt",
+)
+
+#: How a run's end reads in a notification, and how urgent it is.
+_RUN_END = {
+    NOTIFY_RUN_COMPLETED: ("Workflow run completed", "completed", NotificationUrgency.LOW),
+    NOTIFY_RUN_FAILED: ("Workflow run failed", "failed", NotificationUrgency.HIGH),
+    NOTIFY_RUN_CANCELED: ("Workflow run canceled", "was canceled", NotificationUrgency.LOW),
+}
+
 # ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
@@ -94,9 +129,12 @@ class NotificationService:
         channel_factory: ChannelResolverPort,
         *,
         public_origin: str = "http://localhost:8080",
+        subscriptions: ChannelResolverPort | None = None,
     ) -> None:
         self._event_bus = event_bus
         self._channel_factory = channel_factory
+        #: The owner's notification subscriptions (webhooks); None when there are none to read.
+        self._subscriptions = subscriptions
         self._public_origin = public_origin
         self._running = False
         self._task: asyncio.Task[None] | None = None
@@ -162,8 +200,7 @@ class NotificationService:
         if notification is None:
             return
 
-        channels = await self._channel_factory.for_owner(notification.owner_id)
-        failures: list[Exception] = []
+        channels, failures = await self._channels_for(notification)
         for channel in channels:
             if not channel.should_notify(notification):
                 continue
@@ -180,10 +217,39 @@ class NotificationService:
                 failures,
             )
 
+    async def _channels_for(
+        self, notification: Notification
+    ) -> tuple[list[NotificationChannel], list[Exception]]:
+        """The channels that may take ``notification``, and the resolvers that failed.
+
+        A workflow run's progress goes to the owner's subscriptions only. A resolver that
+        fails does not keep the notification from the other's channels; its failure is
+        raised with the deliveries'.
+        """
+        resolvers: list[ChannelResolverPort] = []
+        if notification.event_type not in WORKFLOW_PROGRESS_EVENTS:
+            resolvers.append(self._channel_factory)
+        if self._subscriptions is not None:
+            resolvers.append(self._subscriptions)
+        if len(resolvers) == 1:
+            return await resolvers[0].for_owner(notification.owner_id), []
+        channels: list[NotificationChannel] = []
+        failures: list[Exception] = []
+        for resolver in resolvers:
+            try:
+                channels.extend(await resolver.for_owner(notification.owner_id))
+            except Exception as exc:
+                failures.append(exc)
+        return channels, failures
+
     async def _map_event(self, event: TingEvent) -> Notification | None:
         """Convert a TingEvent into a Notification, or None if unmapped."""
         if event.event == NOTIFY_STEP_FLAGGED:
             return self._map_workflow_step_flagged(event.data)
+        if event.event in STEP_PROGRESS_EVENTS:
+            return _map_step_progress(event)
+        if event.event in _RUN_END:
+            return _map_run_end(event)
         match event.event:
             case "run.state_changed":
                 return self._map_run_state_changed(event)
@@ -393,6 +459,82 @@ class NotificationService:
             event_type="run.feedback_requested",
             metadata=metadata,
         )
+
+
+def _text(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _map_step_progress(event: TingEvent) -> Notification | None:
+    """Map a step progress event of the engine: a pickup, a close, a gate."""
+    data = event.data
+    owner_id = _text(data.get("owner_id") or event.owner_id).strip()
+    if not owner_id:
+        return None
+    metadata = {key: _text(value) for key, value in data.items()}
+    metadata["owner_id"] = owner_id
+    for key in _STEP_PROGRESS_FIELDS:
+        metadata.setdefault(key, "")
+    run = metadata["run_name"] or metadata["run_slug"] or metadata["run_id"]
+    step = metadata["node_id"]
+    who = f"{step} ({metadata['member']})" if metadata.get("member") else step
+    urgency = NotificationUrgency.LOW
+    if event.event == NOTIFY_STEP_PICKED_UP:
+        title = "Workflow step picked up"
+        body = f'Run "{run}": {metadata.get("member", "")} took up step {step}.'
+    elif event.event == NOTIFY_STEP_CLOSED:
+        ending = metadata.get("ending", "")
+        verdict = metadata.get("verdict", "")
+        failed = ending == ENDING_FAILED
+        title = "Workflow step failed" if failed else "Workflow step closed"
+        body = f'Run "{run}": step {who} closed ({f"verdict {verdict}" if verdict else ending}).'
+        if failed:
+            urgency = NotificationUrgency.HIGH
+    elif event.event == NOTIFY_GATE_WAITING:
+        title = "Workflow gate is waiting for you"
+        body = f'Run "{run}": gate {step} is waiting for your decision.'
+        urgency = NotificationUrgency.HIGH
+    else:  # NOTIFY_GATE_RESOLVED
+        title = "Workflow gate answered"
+        decision = metadata.get("decision", "").replace("_", " ")
+        body = f'Run "{run}": gate {step} was answered ({decision}).'
+    return Notification(
+        title=title,
+        body=body,
+        urgency=urgency,
+        owner_id=owner_id,
+        event_type=event.event,
+        metadata=metadata,
+    )
+
+
+def _map_run_end(event: TingEvent) -> Notification | None:
+    """Map a workflow run's (campaign's) end: completed, failed or canceled."""
+    data = event.data
+    owner_id = _text(event.owner_id or data.get("owner_id")).strip()
+    if not owner_id:
+        return None
+    metadata = {
+        "owner_id": owner_id,
+        "run_id": _text(data.get("campaign_id")),
+        "run_slug": _text(data.get("slug")),
+        "run_name": _text(data.get("name")),
+        "status": _text(data.get("status")),
+        "error": _text(data.get("error")),
+    }
+    title, outcome, urgency = _RUN_END[event.event]
+    run = metadata["run_name"] or metadata["run_slug"] or metadata["run_id"]
+    body = f'Run "{run}" {outcome}.'
+    if metadata["error"]:
+        body += f"\nError: {metadata['error']}"
+    return Notification(
+        title=title,
+        body=body,
+        urgency=urgency,
+        owner_id=owner_id,
+        event_type=event.event,
+        metadata=metadata,
+    )
 
 
 def _is_secret_free(exc: BaseException) -> bool:
