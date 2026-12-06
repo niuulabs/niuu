@@ -404,6 +404,42 @@ def test_member_filters_and_consumed_events_must_be_well_formed() -> None:
     refuses(graph, "consumesEventTypes must be a list of event types")
 
 
+@pytest.mark.parametrize("field", ["mcpServers", "mcp_servers"])
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("example-mcp", "must be a list of MCP server names"),
+        ({"example-mcp": True}, "must be a list of MCP server names"),
+        (["example-mcp", 3], "must be a list of MCP server names"),
+        (["example-mcp", ""], "must be a list of MCP server names"),
+        (["  "], "must be a list of MCP server names"),
+        (["example-mcp", "example-mcp"], "names 'example-mcp' more than once"),
+    ],
+)
+def test_member_mcp_servers_must_be_unique_server_names(
+    field: str, value: object, message: str
+) -> None:
+    graph = base_graph()
+    node(graph, "work")["stageMembers"][0][field] = value
+    refuses(graph, f"member 'coder' {field} {message}")
+
+
+def test_a_member_sets_mcp_servers_in_one_spelling() -> None:
+    graph = base_graph()
+    node(graph, "work")["stageMembers"][0].update(
+        mcpServers=["example-mcp"], mcp_servers=["example-mcp"]
+    )
+    refuses(graph, "sets both mcpServers and mcp_servers")
+
+
+def test_member_mcp_servers_may_name_servers_or_none() -> None:
+    graph = base_graph()
+    node(graph, "work")["stageMembers"][0]["mcpServers"] = ["example-mcp", "another-mcp"]
+    node(graph, "check")["stageMembers"][0]["mcpServers"] = []
+
+    validate_workflow_graph(graph)
+
+
 def test_legacy_persona_id_stages_are_still_members() -> None:
     graph = base_graph()
     work = node(graph, "work")

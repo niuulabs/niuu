@@ -86,6 +86,17 @@ def test_workflow_document_round_trip_is_lossless_and_stable() -> None:
     assert workflow_document_revision(document) == workflow_document_revision(workflow)
 
 
+def test_a_members_mcp_servers_survive_the_round_trip() -> None:
+    workflow = _workflow()
+    workflow.graph["nodes"][0]["stageMembers"][0]["mcpServers"] = ["example-mcp"]
+    text = dump_workflow_document(workflow)
+
+    document = load_workflow_document(text)
+
+    assert document.graph["nodes"][0]["stageMembers"][0]["mcpServers"] == ["example-mcp"]
+    assert dump_workflow_document(document) == text
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [

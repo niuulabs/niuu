@@ -366,6 +366,20 @@ describe('workflowToYaml', () => {
     expect(yaml).toContain('runId: null');
   });
 
+  it("keeps a stage member's mcpServers", () => {
+    expect(
+      normalizedStageMembers({
+        id: 'stage-mcp',
+        kind: 'stage',
+        label: 'MCP',
+        runId: null,
+        personaIds: [],
+        stageMembers: [{ personaId: 'persona-a', mcpServers: ['example-mcp'] }],
+        position: { x: 0, y: 0 },
+      })[0]?.mcpServers,
+    ).toEqual(['example-mcp']);
+  });
+
   it('normalizes stage members from legacy personaIds and explicit stageMembers', () => {
     expect(
       normalizedStageMembers({

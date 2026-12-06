@@ -72,7 +72,7 @@ Personas once shipped for planning, research and delivery are archived (listed i
 |---|---|
 | Save | Every `personaId` must be declared in `persona_dependencies`; each is pinned to `{id, revision, digest}` |
 | Launch | The run's snapshot carries the full document per alias (`persona_definitions`); a member with no pin is refused |
-| Session | Forge gets `persona_definition`, `model` (stage → launch → `dispatch.default_model`), the alias, event filters and topics; an optional `systemPromptExtra` is appended |
+| Session | Forge gets `persona_definition`, `model` (stage → launch → `dispatch.default_model`), the alias, event filters and topics; an optional `systemPromptExtra` is appended, and the member's optional `mcpServers` go as Forge's `mcp_servers` |
 | Offer | The member's session gateway reads the same contract to decide if an offer is its own |
 
 ## Levers
@@ -82,6 +82,7 @@ Personas once shipped for planning, research and delivery are archived (listed i
 | `ravn.persona_source.adapter` | `personas.adapters.loader.FilesystemPersonaAdapter` | Where Forge reads personas from | Forge config |
 | `ravn.persona_source.kwargs.persona_dirs` | unset: `./.ravn/personas`, `~/.ravn/personas`, then built-ins | When set, replaces the two local directories; built-ins stay last | Forge config |
 | `stageMembers[].model` | `dispatch.default_model` | Model per member | Workflow document |
+| `stageMembers[].mcpServers` | none | MCP servers the member's session gets, by name from Forge's MCP server catalogue; an unknown name fails the launch. Stages that name servers for one member must name the same ones | Workflow document |
 
 ## Tradeoffs
 

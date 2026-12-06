@@ -44,6 +44,8 @@ const stageMemberSchema = z.object({
   budget: z.number().int().nonnegative().default(40),
   consumesEventTypes: z.array(z.string()).default([]),
   eventFilters: stageEventFiltersSchema,
+  /** MCP servers the member's session gets, by name from Forge's catalogue. Unset asks for none. */
+  mcpServers: z.array(z.string().min(1)).optional(),
 });
 export type StageExecutionMode = z.input<typeof stageExecutionModeSchema>;
 export type StageJoinMode = z.input<typeof stageJoinModeSchema>;

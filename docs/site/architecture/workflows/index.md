@@ -52,7 +52,7 @@ decide whether an offer is theirs.
 | `kind` | What it does | Key fields |
 |---|---|---|
 | `trigger` | Where a run starts; emits its event | `dispatchEvent` |
-| `stage` | Work done by one or more personas | `stageMembers[]` (`personaId`, `model`, `consumesEventTypes`, `eventFilters`), `executionMode`, `joinMode`, `maxConcurrent`, `reviewVerdictPolicy` |
+| `stage` | Work done by one or more personas | `stageMembers[]` (`personaId`, `model`, `consumesEventTypes`, `eventFilters`, `mcpServers`), `executionMode`, `joinMode`, `maxConcurrent`, `reviewVerdictPolicy` |
 | `gate` | A decision by a person (or an agent when automated) | `mode` (`human_approval` \| `automated_approval`), `approvalEvent`, `changesRequestedEvent`, `instructions` |
 | `wait` | Parks until an outside condition is observed | `conditions` (e.g. `timer`), `deadlineSeconds` |
 | `subworkflow` | Runs child work and joins on it | `blockedEvent` |

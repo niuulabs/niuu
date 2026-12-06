@@ -1720,6 +1720,7 @@ class TestStepSessions:
         assert "persona_name" not in body
         assert body["source"]["branch"] == "feat/x"
         assert "system_prompt" not in body  # the member has no extra prompt
+        assert "mcp_servers" not in body  # the member asks for no MCP servers
         assert "coordination" not in body  # the run is in no project
         assert session.id == "ses-9"
         assert session.tracker_issue_id == "workflow:run"
@@ -1748,6 +1749,32 @@ class TestStepSessions:
         )
 
         assert json.loads(route.calls[0].request.content)["system_prompt"] == "Only touch probe/."
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_a_members_mcp_servers_are_sent_as_the_sessions_mcp_servers(
+        self, adapter: VolundrHTTPAdapter
+    ):
+        route = respx.post(SESSIONS_URL).mock(
+            return_value=httpx.Response(201, json={"id": "ses-9", "name": "n", "status": "created"})
+        )
+
+        await adapter.create_step_session(
+            StepSessionRequest(
+                name="n",
+                model="m",
+                persona_definition={},
+                tracker_issue_id="workflow:run",
+                run_id=contract.RUN_ID,
+                member="coder",
+                persona_alias="coder",
+                orchestration="engine",
+                mcp_servers=("example-mcp", "another-mcp"),
+            )
+        )
+
+        body = json.loads(route.calls[0].request.content)
+        assert body["mcp_servers"] == ["example-mcp", "another-mcp"]
 
     @pytest.mark.asyncio
     @respx.mock

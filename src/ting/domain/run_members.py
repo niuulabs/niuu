@@ -104,6 +104,39 @@ def member_event_filters(snapshot: Mapping[str, Any], member: str) -> dict[str, 
     return next(iter(found.values()), {})
 
 
+def member_mcp_servers(snapshot: Mapping[str, Any], member: str) -> tuple[str, ...]:
+    """The MCP servers the member's session gets: its stages' ``mcpServers``, by catalogue name.
+
+    A run has one session per member, so stages that name different servers for the same
+    member are refused; a stage that names none (or an empty list) leaves the member to the
+    stages that do. Both spellings count, as for ``consumesEventTypes``.
+    """
+    found: dict[frozenset[str], tuple[str, ...]] = {}
+    for raw in _stage_members(snapshot):
+        if str(raw.get("personaId") or "") != member:
+            continue
+        declared = raw.get("mcpServers")
+        if declared is None:
+            declared = raw.get("mcp_servers")
+        if declared is None:
+            continue
+        if not isinstance(declared, list) or not all(
+            isinstance(name, str) and name.strip() for name in declared
+        ):
+            raise RunMemberError(
+                f"member {member!r} mcpServers must be a list of MCP server names, not {declared!r}"
+            )
+        names = tuple(dict.fromkeys(name.strip() for name in declared))
+        if names:
+            found.setdefault(frozenset(names), names)
+    if len(found) > 1:
+        raise RunMemberError(
+            f"member {member!r} is given different mcpServers by different stages but a "
+            "run has one session per member; give the member one set of mcpServers"
+        )
+    return next(iter(found.values()), ())
+
+
 def member_model(
     snapshot: Mapping[str, Any], member: str, *, launch_model: str, default_model: str
 ) -> str:
