@@ -257,6 +257,29 @@ describe('step engine fields round-trip', () => {
     ).toThrow();
   });
 
+  it("keeps a member's effort and definition and refuses empty or too-long ones", () => {
+    const base = { id: 's', kind: 'stage', label: 'Stage', runId: null, position } as const;
+    const stage = workflowStageNodeSchema.parse({
+      ...base,
+      stageMembers: [
+        { personaId: 'coder', effort: 'high', definition: 'skuldCodex' },
+        { personaId: 'reviewer', reasoningEffort: 'low' },
+        { personaId: 'scribe' },
+      ],
+    });
+    expect(stage.stageMembers[0]).toMatchObject({ effort: 'high', definition: 'skuldCodex' });
+    expect(stage.stageMembers[1]?.reasoningEffort).toBe('low');
+    expect(stage.stageMembers[2]).not.toHaveProperty('effort');
+    expect(stage.stageMembers[2]).not.toHaveProperty('definition');
+    for (const member of [
+      { personaId: 'coder', effort: '' },
+      { personaId: 'coder', definition: '' },
+      { personaId: 'coder', definition: 'd'.repeat(101) },
+    ]) {
+      expect(() => workflowStageNodeSchema.parse({ ...base, stageMembers: [member] })).toThrow();
+    }
+  });
+
   it('leaves maxConcurrent unset on a stage unless the author set it', () => {
     const base = { id: 's', kind: 'stage', label: 'Stage', runId: null, position } as const;
     const unset = workflowStageNodeSchema.parse(base);

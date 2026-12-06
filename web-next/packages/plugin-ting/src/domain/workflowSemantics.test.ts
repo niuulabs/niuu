@@ -229,6 +229,27 @@ describe('workflowSemantics', () => {
     expect(normalized.stageMembers?.[2]).not.toHaveProperty('mcpServers');
   });
 
+  it("keeps a member's effort and definition, and adds neither", () => {
+    const normalized = normalizeStageNode(
+      makeStage({
+        stageMembers: [
+          { personaId: 'coder', effort: 'high', definition: 'skuldCodex' },
+          { personaId: 'reviewer', reasoningEffort: 'low' },
+          { personaId: 'scribe' },
+        ],
+      }),
+    );
+
+    expect(normalized.stageMembers?.[0]).toMatchObject({
+      effort: 'high',
+      definition: 'skuldCodex',
+    });
+    expect(normalized.stageMembers?.[1]?.reasoningEffort).toBe('low');
+    expect(normalized.stageMembers?.[2]).not.toHaveProperty('effort');
+    expect(normalized.stageMembers?.[2]).not.toHaveProperty('reasoningEffort');
+    expect(normalized.stageMembers?.[2]).not.toHaveProperty('definition');
+  });
+
   it('keeps an author-chosen maxConcurrent and never fills one', () => {
     const limited = makeStage({ executionMode: 'parallel', joinMode: 'all', maxConcurrent: 5 });
     expect(normalizeStageNode(limited)).toBe(limited);

@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from ting.domain.run_members import RunMemberError, member_mcp_servers, member_topics
+from ting.domain.run_members import (
+    RunMemberError,
+    member_definition,
+    member_effort,
+    member_mcp_servers,
+    member_topics,
+)
 
 
 def _snapshot(*stages: list[dict]) -> dict:
@@ -78,3 +84,72 @@ def test_mcp_servers_that_are_not_a_list_of_names_are_refused(value: object) -> 
 
     with pytest.raises(RunMemberError, match="list of MCP server names"):
         member_mcp_servers(snapshot, "coder")
+
+
+def test_a_members_effort_is_the_one_its_stages_set_in_either_spelling() -> None:
+    snapshot = _snapshot(
+        [{"personaId": "coder", "effort": " high "}],
+        [{"personaId": "coder"}],
+        [{"personaId": "coder", "reasoningEffort": "high"}],
+        [{"personaId": "reviewer", "reasoningEffort": "low"}],
+        [{"personaId": "scribe"}],
+    )
+
+    assert member_effort(snapshot, "coder") == "high"
+    assert member_effort(snapshot, "reviewer") == "low"
+    assert member_effort(snapshot, "scribe") == ""
+
+
+def test_a_member_given_different_efforts_by_two_stages_is_refused() -> None:
+    snapshot = _snapshot(
+        [{"personaId": "coder", "effort": "high"}],
+        [{"personaId": "coder", "reasoningEffort": "low"}],
+    )
+
+    with pytest.raises(RunMemberError, match="different effort values"):
+        member_effort(snapshot, "coder")
+
+
+@pytest.mark.parametrize("value", ["", "  ", 3, ["high"], {"a": "b"}])
+def test_an_effort_that_is_not_a_non_empty_string_is_refused(value: object) -> None:
+    snapshot = _snapshot([{"personaId": "coder", "effort": value}])
+
+    with pytest.raises(RunMemberError, match="effort must be a reasoning effort level"):
+        member_effort(snapshot, "coder")
+
+
+def test_a_members_definition_is_the_one_its_stages_set() -> None:
+    snapshot = _snapshot(
+        [{"personaId": "coder", "definition": "skuldCodex"}],
+        [{"personaId": "coder"}],
+        [{"personaId": "coder", "definition": "skuldCodex"}],
+        [{"personaId": "scribe"}],
+    )
+
+    assert member_definition(snapshot, "coder") == "skuldCodex"
+    assert member_definition(snapshot, "scribe") == ""
+
+
+def test_a_member_given_different_definitions_by_two_stages_is_refused() -> None:
+    snapshot = _snapshot(
+        [{"personaId": "coder", "definition": "skuldClaude"}],
+        [{"personaId": "coder", "definition": "skuldCodex"}],
+    )
+
+    with pytest.raises(RunMemberError, match="different definition values"):
+        member_definition(snapshot, "coder")
+
+
+@pytest.mark.parametrize("value", ["", " ", 3, ["skuldClaude"]])
+def test_a_definition_that_is_not_a_non_empty_string_is_refused(value: object) -> None:
+    snapshot = _snapshot([{"personaId": "coder", "definition": value}])
+
+    with pytest.raises(RunMemberError, match="definition must be a session definition key"):
+        member_definition(snapshot, "coder")
+
+
+def test_a_definition_longer_than_forge_takes_is_refused() -> None:
+    snapshot = _snapshot([{"personaId": "coder", "definition": "d" * 101}])
+
+    with pytest.raises(RunMemberError, match="101 characters; Forge takes at most 100"):
+        member_definition(snapshot, "coder")

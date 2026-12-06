@@ -72,7 +72,7 @@ Personas once shipped for planning, research and delivery are archived (listed i
 |---|---|
 | Save | Every `personaId` must be declared in `persona_dependencies`; each is pinned to `{id, revision, digest}` |
 | Launch | The run's snapshot carries the full document per alias (`persona_definitions`); a member with no pin is refused |
-| Session | Forge gets `persona_definition`, `model` (stage → launch → `dispatch.default_model`), the alias, event filters and topics; an optional `systemPromptExtra` is appended, and the member's optional `mcpServers` go as Forge's `mcp_servers` |
+| Session | Forge gets `persona_definition`, `model` (stage → launch → `dispatch.default_model`), the alias, event filters and topics; an optional `systemPromptExtra` is appended, the member's optional `mcpServers` go as Forge's `mcp_servers`, its `effort` as `workload_config.reasoningEffort` and its `definition` as Forge's `definition` |
 | Offer | The member's session gateway reads the same contract to decide if an offer is its own |
 
 ## Levers
@@ -83,6 +83,8 @@ Personas once shipped for planning, research and delivery are archived (listed i
 | `ravn.persona_source.kwargs.persona_dirs` | unset: `./.ravn/personas`, `~/.ravn/personas`, then built-ins | When set, replaces the two local directories; built-ins stay last | Forge config |
 | `stageMembers[].model` | `dispatch.default_model` | Model per member | Workflow document |
 | `stageMembers[].mcpServers` | none | MCP servers the member's session gets, by name from Forge's MCP server catalogue; an unknown name fails the launch. Stages that name servers for one member must name the same ones | Workflow document |
+| `stageMembers[].effort` (or `reasoningEffort`) | the harness's default | Reasoning effort level the member's session runs at, in the harness's own terms (e.g. `high`). Stages that set it for one member must set the same one | Workflow document |
+| `stageMembers[].definition` | the session definition the model names in Forge's catalogue | Forge session definition (harness) the member's session runs on, e.g. `skuldClaude` or `skuldCodex`; at most 100 characters. Forge refuses the session if the persona cannot run on it. The launch's playability check still checks the model's own definition. Stages that set it for one member must set the same one | Workflow document |
 
 ## Tradeoffs
 
