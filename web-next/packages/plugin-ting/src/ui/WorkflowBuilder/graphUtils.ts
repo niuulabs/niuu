@@ -49,6 +49,7 @@ export function normalizedStageMembers(node: WorkflowStageNode) {
       budget: member.budget ?? 40,
       consumesEventTypes: member.consumesEventTypes ?? [],
       eventFilters: member.eventFilters ?? {},
+      ...(member.mcpServers !== undefined ? { mcpServers: member.mcpServers } : {}),
     }));
   }
   return (node.personaIds ?? []).map((personaId) => ({

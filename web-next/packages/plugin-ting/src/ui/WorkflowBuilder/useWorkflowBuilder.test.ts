@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
+import { load } from 'js-yaml';
 import { hasMatchingEdge, useWorkflowBuilder } from './useWorkflowBuilder';
+import { serializePortableWorkflow } from '../../domain/workflowPortable';
 import type { Workflow } from '../../domain/workflow';
 import type { PersonaEntry } from './LibraryPanel';
 import type { WorkflowStageModelOption } from './useWorkflowBuilder';
@@ -1574,6 +1576,41 @@ describe('useWorkflowBuilder — stage member updates', () => {
         budget: 75,
       });
     }
+  });
+
+  it("keeps a member's mcpServers through builder edits and the YAML export", () => {
+    const existing: Workflow = {
+      ...makeWorkflow(),
+      nodes: [
+        {
+          id: 'stage-1',
+          kind: 'stage',
+          label: 'Stage 1',
+          runId: null,
+          personaIds: ['coder'],
+          stageMembers: [
+            { personaId: 'coder', model: 'gpt-5.5', budget: 40, mcpServers: ['example-mcp'] },
+          ],
+          position: { x: 100, y: 100 },
+        },
+        makeWorkflow().nodes[1]!,
+      ],
+    };
+    const { result } = renderHook(() => useWorkflowBuilder(existing, PERSONAS, WORKFLOW_MODELS));
+    act(() => result.current.updatePersonaBudget('stage-1', 'coder', 75));
+    act(() => result.current.addPersonaToStage('stage-1', 'reviewer'));
+
+    const exported = load(serializePortableWorkflow(result.current.workflow)) as {
+      graph: { nodes: Array<{ id: string; stageMembers?: Array<Record<string, unknown>> }> };
+    };
+    const members = exported.graph.nodes.find((node) => node.id === 'stage-1')?.stageMembers;
+    expect(members?.[0]).toMatchObject({
+      personaId: 'coder',
+      budget: 75,
+      mcpServers: ['example-mcp'],
+    });
+    expect(members?.[1]).toMatchObject({ personaId: 'reviewer' });
+    expect(members?.[1]).not.toHaveProperty('mcpServers');
   });
 
   it('setWorkflow normalizes stage defaults with the active model list', () => {

@@ -279,6 +279,7 @@ class VolundrHTTPAdapter(VolundrPort):
                     "workflow_orchestration": request.orchestration,
                     **({"hosted_by": request.hosted_by} if request.hosted_by else {}),
                     **({"system_prompt": request.system_prompt} if request.system_prompt else {}),
+                    **({"mcp_servers": list(request.mcp_servers)} if request.mcp_servers else {}),
                     **(
                         {"coordination": _coordination_payload(request.membership)}
                         if request.membership is not None

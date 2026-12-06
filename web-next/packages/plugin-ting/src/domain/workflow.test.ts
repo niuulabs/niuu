@@ -238,6 +238,25 @@ describe('step engine fields round-trip', () => {
     expect(gate.changesRequestedEvent).toBe('review.changes_requested');
   });
 
+  it("keeps a member's mcpServers and refuses an empty server name", () => {
+    const base = { id: 's', kind: 'stage', label: 'Stage', runId: null, position } as const;
+    const stage = workflowStageNodeSchema.parse({
+      ...base,
+      stageMembers: [
+        { personaId: 'coder', mcpServers: ['example-mcp'] },
+        { personaId: 'reviewer' },
+      ],
+    });
+    expect(stage.stageMembers[0]?.mcpServers).toEqual(['example-mcp']);
+    expect('mcpServers' in stage.stageMembers[1]!).toBe(false);
+    expect(() =>
+      workflowStageNodeSchema.parse({
+        ...base,
+        stageMembers: [{ personaId: 'coder', mcpServers: [''] }],
+      }),
+    ).toThrow();
+  });
+
   it('leaves maxConcurrent unset on a stage unless the author set it', () => {
     const base = { id: 's', kind: 'stage', label: 'Stage', runId: null, position } as const;
     const unset = workflowStageNodeSchema.parse(base);

@@ -213,6 +213,22 @@ describe('workflowSemantics', () => {
     expect(normalizeStageNode(alreadyNormalized)).toBe(alreadyNormalized);
   });
 
+  it("keeps a member's mcpServers, including an empty list, and adds none", () => {
+    const normalized = normalizeStageNode(
+      makeStage({
+        stageMembers: [
+          { personaId: 'coder', mcpServers: ['example-mcp'] },
+          { personaId: 'reviewer', mcpServers: [] },
+          { personaId: 'scribe' },
+        ],
+      }),
+    );
+
+    expect(normalized.stageMembers?.[0]?.mcpServers).toEqual(['example-mcp']);
+    expect(normalized.stageMembers?.[1]?.mcpServers).toEqual([]);
+    expect(normalized.stageMembers?.[2]).not.toHaveProperty('mcpServers');
+  });
+
   it('keeps an author-chosen maxConcurrent and never fills one', () => {
     const limited = makeStage({ executionMode: 'parallel', joinMode: 'all', maxConcurrent: 5 });
     expect(normalizeStageNode(limited)).toBe(limited);

@@ -15,6 +15,7 @@ import type {
   WorkflowNode,
   WorkflowNodeKind,
   WorkflowResourceBinding,
+  WorkflowStageMember,
   WorkflowStageNode,
 } from '../../domain/workflow';
 import { resolveWorkflowNode } from '../../domain/workflow';
@@ -285,7 +286,7 @@ function makeDefaultResourceBinding(
 
 function syncStagePersonaIds(node: WorkflowStageNode, defaultModelId = ''): WorkflowStageNode {
   const hasExplicitStageMembers = Object.prototype.hasOwnProperty.call(node, 'stageMembers');
-  const stageMembers = hasExplicitStageMembers
+  const stageMembers: WorkflowStageMember[] = hasExplicitStageMembers
     ? (node.stageMembers ?? [])
     : (node.personaIds ?? []).map((personaId) => ({
         personaId,
@@ -303,6 +304,7 @@ function syncStagePersonaIds(node: WorkflowStageNode, defaultModelId = ''): Work
       budget: member.budget ?? 40,
       consumesEventTypes: member.consumesEventTypes ?? [],
       eventFilters: member.eventFilters ?? {},
+      ...(member.mcpServers !== undefined ? { mcpServers: member.mcpServers } : {}),
     })),
     executionMode: node.executionMode ?? 'parallel',
     joinMode: node.joinMode ?? 'all',
