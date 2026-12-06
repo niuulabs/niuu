@@ -142,6 +142,12 @@ class StepSessionRequest:
     #: The stage member's ``mcpServers``: names from Forge's MCP server catalogue the
     #: session gets (Forge's ``mcp_servers``). Empty asks for none.
     mcp_servers: tuple[str, ...] = ()
+    #: The stage member's ``effort``: the harness's native reasoning effort level the session
+    #: runs at (Forge's ``workload_config.reasoningEffort``). Empty leaves the harness default.
+    reasoning_effort: str = ""
+    #: The stage member's ``definition``: the Forge session definition (harness) the session
+    #: runs on, e.g. ``skuldClaude``. Empty lets Forge pick the one the model names.
+    definition: str = ""
     #: The run's project, the member's role in it, the run as objective and its label,
     #: so Forge shows the run's sessions together; ``None`` for a run in no project.
     membership: SessionMembership | None = None

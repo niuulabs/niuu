@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any
 
 import pytest
@@ -436,6 +437,43 @@ def test_member_mcp_servers_may_name_servers_or_none() -> None:
     graph = base_graph()
     node(graph, "work")["stageMembers"][0]["mcpServers"] = ["example-mcp", "another-mcp"]
     node(graph, "check")["stageMembers"][0]["mcpServers"] = []
+
+    validate_workflow_graph(graph)
+
+
+@pytest.mark.parametrize(
+    ("field", "description"),
+    [
+        ("effort", "a reasoning effort level"),
+        ("reasoningEffort", "a reasoning effort level"),
+        ("definition", "a session definition key"),
+    ],
+)
+@pytest.mark.parametrize("value", ["", "  ", 3, ["high"], {"level": "high"}])
+def test_member_effort_and_definition_must_be_non_empty_strings(
+    field: str, description: str, value: object
+) -> None:
+    graph = base_graph()
+    node(graph, "work")["stageMembers"][0][field] = value
+    refuses(graph, re.escape(f"member 'coder' {field} must be {description} (a non-empty string)"))
+
+
+def test_a_member_sets_effort_in_one_spelling() -> None:
+    graph = base_graph()
+    node(graph, "work")["stageMembers"][0].update(effort="high", reasoningEffort="high")
+    refuses(graph, "sets both effort and reasoningEffort")
+
+
+def test_a_member_definition_is_at_most_what_forge_takes() -> None:
+    graph = base_graph()
+    node(graph, "work")["stageMembers"][0]["definition"] = "d" * 101
+    refuses(graph, "member 'coder' definition is 101 characters; Forge takes at most 100")
+
+
+def test_member_effort_and_definition_may_be_set() -> None:
+    graph = base_graph()
+    node(graph, "work")["stageMembers"][0].update(effort="high", definition="skuldCodex")
+    node(graph, "check")["stageMembers"][0].update(reasoningEffort="low", definition="d" * 100)
 
     validate_workflow_graph(graph)
 

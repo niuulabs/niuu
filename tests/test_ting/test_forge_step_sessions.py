@@ -433,6 +433,50 @@ async def test_a_member_given_two_sets_of_mcp_servers_is_refused() -> None:
     assert forge.create_requests == []
 
 
+async def test_the_members_effort_and_definition_reach_the_session_create() -> None:
+    campaign = _campaign()
+    member = campaign.workflow_snapshot["graph"]["nodes"][0]["stageMembers"][0]
+    member.update(reasoningEffort="high", definition="skuldCodex")
+    sessions, forge = _sessions(campaign)
+
+    await sessions.launch_run(campaign.id, {"coder": PERSONA_REF})
+
+    assert forge.create_requests[0].reasoning_effort == "high"
+    assert forge.create_requests[0].definition == "skuldCodex"
+
+
+async def test_a_member_without_effort_or_definition_asks_for_neither() -> None:
+    campaign = _campaign()
+    _, forge, _unit = await _launched(campaign)
+
+    assert forge.create_requests[0].reasoning_effort == ""
+    assert forge.create_requests[0].definition == ""
+
+
+@pytest.mark.parametrize(
+    ("field", "first", "second", "message"),
+    [
+        ("effort", "high", "low", "different effort values"),
+        ("definition", "skuldClaude", "skuldCodex", "different definition values"),
+    ],
+)
+async def test_a_member_given_two_efforts_or_definitions_is_refused(
+    field: str, first: str, second: str, message: str
+) -> None:
+    campaign = _campaign()
+    nodes = campaign.workflow_snapshot["graph"]["nodes"]
+    nodes[0]["stageMembers"][0][field] = first
+    nodes.append(
+        {"id": "fix", "kind": "stage", "stageMembers": [{"personaId": "coder", field: second}]}
+    )
+    sessions, forge = _sessions(campaign)
+
+    with pytest.raises(StepSessionError, match=message):
+        await sessions.launch_run(campaign.id, {"coder": PERSONA_REF})
+    assert forge.run_room_requests == []  # refused before anything is created
+    assert forge.create_requests == []
+
+
 async def test_a_member_given_two_models_is_refused() -> None:
     snapshot = _campaign().workflow_snapshot
     snapshot["graph"]["nodes"].append(

@@ -281,6 +281,12 @@ class VolundrHTTPAdapter(VolundrPort):
                     **({"system_prompt": request.system_prompt} if request.system_prompt else {}),
                     **({"mcp_servers": list(request.mcp_servers)} if request.mcp_servers else {}),
                     **(
+                        {"workload_config": {"reasoningEffort": request.reasoning_effort}}
+                        if request.reasoning_effort
+                        else {}
+                    ),
+                    **({"definition": request.definition} if request.definition else {}),
+                    **(
                         {"coordination": _coordination_payload(request.membership)}
                         if request.membership is not None
                         else {}

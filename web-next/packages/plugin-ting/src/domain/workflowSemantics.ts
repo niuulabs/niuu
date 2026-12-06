@@ -128,6 +128,9 @@ export function normalizeStageNode(node: WorkflowStageNode): WorkflowStageNode {
     consumesEventTypes: member.consumesEventTypes ?? [],
     eventFilters: member.eventFilters ?? {},
     ...(member.mcpServers !== undefined ? { mcpServers: member.mcpServers } : {}),
+    ...(member.effort !== undefined ? { effort: member.effort } : {}),
+    ...(member.reasoningEffort !== undefined ? { reasoningEffort: member.reasoningEffort } : {}),
+    ...(member.definition !== undefined ? { definition: member.definition } : {}),
   }));
   const shouldFillExecutionDefaults =
     nextStageMembers.length > 0 ||

@@ -24,6 +24,7 @@ from ting.domain.models import (
     WorkflowDependency,
     WorkflowScope,
 )
+from ting.domain.run_members import SESSION_DEFINITION_MAX_LENGTH
 from ting.domain.step_graph import (
     EXECUTION_MODES,
     FLOW_NODE_KINDS,
@@ -1571,6 +1572,47 @@ def _validate_stage_member(node_id: str, member: dict[str, Any]) -> None:
         )
     for field_name in ("mcpServers", "mcp_servers"):
         _validate_member_mcp_servers(node_id, alias, field_name, member.get(field_name))
+    if "effort" in member and "reasoningEffort" in member:
+        raise WorkflowDocumentError(
+            f"Workflow stage {node_id!r} member {alias!r} sets both effort and "
+            "reasoningEffort; set one"
+        )
+    for field_name in ("effort", "reasoningEffort"):
+        _validate_member_text(
+            node_id, alias, field_name, member.get(field_name), "a reasoning effort level"
+        )
+    _validate_member_text(
+        node_id,
+        alias,
+        "definition",
+        member.get("definition"),
+        "a session definition key",
+        max_length=SESSION_DEFINITION_MAX_LENGTH,
+    )
+
+
+def _validate_member_text(
+    node_id: str,
+    alias: object,
+    field_name: str,
+    value: object,
+    description: str,
+    *,
+    max_length: int | None = None,
+) -> None:
+    """An optional member setting that, when set, is one non-empty string."""
+    if value is None:
+        return
+    if not isinstance(value, str) or not value.strip():
+        raise WorkflowDocumentError(
+            f"Workflow stage {node_id!r} member {alias!r} {field_name} must be "
+            f"{description} (a non-empty string)"
+        )
+    if max_length is not None and len(value.strip()) > max_length:
+        raise WorkflowDocumentError(
+            f"Workflow stage {node_id!r} member {alias!r} {field_name} is "
+            f"{len(value.strip())} characters; Forge takes at most {max_length}"
+        )
 
 
 def _validate_member_mcp_servers(
