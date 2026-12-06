@@ -12,6 +12,10 @@ call is one serialised decision on one run:
 * ``resolve_gate`` records a person's (or agent's) decision on an open gate;
 * ``cancel`` ends a run.
 
+Once a change has committed, the engine tells the run's owner about the progress it made (a
+pickup, a close, a gate that waits for a person, a gate's answer) as ``workflow.*`` events
+on Ting's event bus (``ting.domain.workflow_progress``), when it is given one.
+
 The decision itself is the pure ``step_engine.next_actions``; this service reads the
 ledger through ``WorkflowStepRepository``, applies the actions inside the run's
 transaction and, once that has committed, publishes the offers that can go out: the
@@ -70,6 +74,7 @@ from ting.domain.step_instructions import render_offer_instructions
 from ting.domain.step_recovery import check_recoverable
 from ting.domain.step_stuck import Condition
 from ting.domain.workflow_document import validate_workflow_graph
+from ting.domain.workflow_progress import StepProgress, closed, gate_opened, picked_up
 from ting.domain.workflow_steps import (
     EVENT_CLOSE_REJECTED,
     EVENT_MEMBER_LISTENING,
@@ -108,6 +113,7 @@ from ting.domain.workflow_steps import (
     check_fence,
     is_repeat_close,
 )
+from ting.ports.event_bus import EventBusPort, TingEvent
 from ting.ports.workflow_steps import (
     LedgerTransaction,
     OfferSigner,
@@ -167,6 +173,12 @@ class _Ledger:
         self.terminal: str | None = None
         self.cap_hit: str | None = None
         self.failure: str | None = None
+        #: What the owner is told about once the transaction has committed, in order.
+        self.progress: list[StepProgress] = []
+
+    def note_progress(self, progress: StepProgress | None) -> None:
+        if progress is not None:
+            self.progress.append(progress)
 
     def state(self) -> RunState:
         return RunState(
@@ -209,7 +221,10 @@ class _Ledger:
     async def _apply_one(self, action: Action) -> None:
         if isinstance(action, OfferStep):
             await self.save(action.step)
-        elif isinstance(action, QueueStep | OpenGate | OpenWait):
+        elif isinstance(action, OpenGate):
+            await self.save(action.step)
+            self.note_progress(gate_opened(action.step))
+        elif isinstance(action, QueueStep | OpenWait):
             await self.save(action.step)
         elif isinstance(action, MarkStale):
             for step_id in action.step_ids:
@@ -267,8 +282,11 @@ class WorkflowStepEngine:
         definitions: StepRunDefinitions,
         settings: EngineSettings,
         clock: Callable[[], datetime] = _utc_now,
+        event_bus: EventBusPort | None = None,
     ) -> None:
         self._repository = repository
+        #: Where a run's progress is told to its owner after each commit; None tells nobody.
+        self._event_bus = event_bus
         self._sessions = sessions
         self._signer = offers
         self._definitions = definitions
@@ -480,6 +498,7 @@ class WorkflowStepEngine:
                 },
                 source=step.id,
             )
+            ledger.note_progress(picked_up(step))
         get_observability().count(
             "ting_workflow_offer_pickups_total",
             description="Members' pickups of workflow offers that Ting recorded as steps.",
@@ -1290,6 +1309,7 @@ class WorkflowStepEngine:
         now: datetime,
     ) -> None:
         await ledger.save(plan.step)
+        ledger.note_progress(closed(plan.step, produced_event=plan.outcome_event))
         lifecycle = await ledger.append(
             plan.lifecycle_event, plan.lifecycle_payload, source=plan.step.id
         )
@@ -1318,7 +1338,8 @@ class WorkflowStepEngine:
         definition: StepRunDefinition,
         graph: StepGraph,
     ) -> RunState:
-        """Count what the commit decided, publish the offers that can go out, end the unit."""
+        """Tell the owner the progress, count the decision, publish the offers, end the unit."""
+        await self._announce(ledger, definition)
         if ledger.failure is not None:
             self._report_failure(ledger)
         if ledger.terminal is None:
@@ -1326,6 +1347,27 @@ class WorkflowStepEngine:
         else:
             await self._stop_sessions(ledger.run_id)
         return await self._repository.load(ledger.run_id)
+
+    async def _announce(self, ledger: _Ledger, definition: StepRunDefinition) -> None:
+        """Emit the committed progress of the run on the event bus, for its owner.
+
+        Called only after the transaction committed, so nothing is told that did not happen.
+        A report that changed nothing (a repeat) records no progress and tells nothing.
+        """
+        if self._event_bus is None:
+            return
+        for progress in ledger.progress:
+            await self._event_bus.emit(
+                TingEvent(
+                    event=progress.event,
+                    owner_id=definition.owner_id,
+                    data=progress.data(
+                        owner_id=definition.owner_id,
+                        run_slug=definition.run_slug,
+                        run_name=definition.run_name,
+                    ),
+                )
+            )
 
     async def _stop_sessions(self, run_id: UUID) -> None:
         """End the unit of a run that finished; its end is already committed.

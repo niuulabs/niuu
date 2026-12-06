@@ -72,6 +72,7 @@ from ting.adapters.postgres_ticket_coordinators import PostgresTicketCoordinator
 from ting.adapters.postgres_workflow_campaigns import PostgresWorkflowCampaignRepository
 from ting.adapters.postgres_workflow_executions import PostgresWorkflowExecutionRepository
 from ting.adapters.postgres_workflow_steps import PostgresWorkflowStepRepository
+from ting.adapters.subscription_channels import SubscriptionChannelResolver
 from ting.adapters.team_projects import TeamProjects
 from ting.adapters.tracker_factory import TrackerAdapterFactory
 from ting.adapters.volundr_factory import GuildRegistryUnavailableError, VolundrAdapterFactory
@@ -92,6 +93,7 @@ from ting.api.dispatcher import resolve_event_bus as dispatcher_resolve_event_bu
 from ting.api.events import create_events_router, resolve_event_bus
 from ting.api.health import create_health_router
 from ting.api.memory_imports import create_memory_imports_router
+from ting.api.notification_subscriptions import create_notification_subscriptions_router
 from ting.api.phases import create_saga_phases_router
 from ting.api.research import create_research_router, resolve_workflow_campaign_repo
 from ting.api.run_recovery import create_run_recovery_router
@@ -721,6 +723,7 @@ def create_app(
     app.include_router(create_audit_router())
     app.include_router(create_sessions_router())
     app.include_router(create_settings_router())
+    app.include_router(create_notification_subscriptions_router())
     app.include_router(create_workflows_router())
     app.include_router(create_work_router())
     app.include_router(create_run_recovery_router())
@@ -1420,6 +1423,7 @@ def create_app(
                 settings=EngineSettings(
                     step_deadline_seconds=settings.workflow_steps.step_deadline_seconds,
                 ),
+                event_bus=event_bus,
             )
             workflow_runs = WorkflowRuns(
                 engine=step_engine,
@@ -1581,10 +1585,12 @@ def create_app(
             channel_factory = NotificationChannelFactory(integration_repo, credential_store)
             app.state.channel_factory = channel_factory
 
+            subscription_channels = SubscriptionChannelResolver(notification_sub_repo)
             notification_service = NotificationService(
                 event_bus=event_bus,
                 channel_factory=channel_factory,
                 public_origin=public_origin or settings.notification.public_origin,
+                subscriptions=subscription_channels,
             )
             app.state.notification_service = notification_service
             if settings.notification.enabled:
@@ -1688,6 +1694,7 @@ def create_app(
                 await workflow_execution_worker.stop()
             await review_engine.stop()
             await notification_service.stop()
+            await subscription_channels.close()
             if telegram_polling is not None:
                 await telegram_polling.stop()
             await telegram_reply_client.close()

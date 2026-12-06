@@ -9,6 +9,7 @@ that, never the live workflow, so editing a workflow cannot change a run in flig
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -27,7 +28,12 @@ class CampaignStepRunDefinitions(StepRunDefinitions):
         campaign = await self._campaigns.get_campaign(run_id)
         if campaign is None:
             raise LookupError(f"workflow run {run_id} has no campaign, so it has no definition")
-        return definition_of_snapshot(campaign.workflow_snapshot, run_id=run_id)
+        return replace(
+            definition_of_snapshot(campaign.workflow_snapshot, run_id=run_id),
+            owner_id=campaign.owner_id,
+            run_slug=campaign.slug,
+            run_name=campaign.name,
+        )
 
 
 def definition_of_snapshot(snapshot: Mapping[str, Any], *, run_id: UUID) -> StepRunDefinition:

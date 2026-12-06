@@ -13,6 +13,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from tests.test_ting.stubs import InMemoryNotificationSubscriptions
 from ting.adapters.inbound.rest_telegram_webhook import (
     HELP_TEXT,
     ParsedCommand,
@@ -38,7 +39,6 @@ from ting.domain.models import (
 )
 from ting.domain.services.run_review import RunReviewService
 from ting.ports.dispatcher_repository import DispatcherRepository
-from ting.ports.notification_subscriptions import NotificationSubscriptionRepository
 from ting.ports.saga_repository import SagaRepository
 from ting.ports.tracker import TrackerPort
 from ting.ports.volundr import VolundrPort, VolundrSession
@@ -48,10 +48,11 @@ from ting.ports.volundr import VolundrPort, VolundrSession
 # ---------------------------------------------------------------------------
 
 
-class StubNotificationSubRepo(NotificationSubscriptionRepository):
+class StubNotificationSubRepo(InMemoryNotificationSubscriptions):
     """In-memory notification subscription repo for tests."""
 
     def __init__(self, mapping: dict[str, str] | None = None) -> None:
+        super().__init__()
         # chat_id -> owner_id
         self._mapping = mapping or {}
 
