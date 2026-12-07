@@ -42,12 +42,10 @@ class TestResourceContributor:
         contributor = ResourceContributor(resource_provider=provider)
         context = SessionContext(resource_config={"cpu": "4", "memory": "8Gi"})
         result = await contributor.contribute(_make_session(), context)
-        # CPU/memory goes to both skuld (top-level) and devrunner
+        # CPU/memory goes to skuld only; devrunner (the terminal) keeps its chart budget
         assert result.values["resources"]["requests"] == {"cpu": "4", "memory": "8Gi"}
         assert result.values["resources"]["limits"] == {"cpu": "4", "memory": "8Gi"}
-        devrunner_res = result.values["localServices"]["devrunner"]["resources"]
-        assert devrunner_res["requests"] == {"cpu": "4", "memory": "8Gi"}
-        assert devrunner_res["limits"] == {"cpu": "4", "memory": "8Gi"}
+        assert "localServices" not in result.values
         assert "nodeSelector" not in result.values
         assert "tolerations" not in result.values
         assert "runtimeClassName" not in result.values

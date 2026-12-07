@@ -63,11 +63,12 @@ class ResourceContributor(SessionContributor):
         values: dict[str, Any] = {}
 
         # Build per-container resource overrides matching the Helm chart layout.
-        # CPU/memory requests+limits go to both workload containers: Skuld, where
-        # the agent CLI and everything it runs live, and devrunner.
-        # GPU limits always go to devrunner; when gpu_timeslice is enabled,
-        # GPU limits are also set on skuld so both containers share the GPU
-        # via NVIDIA time-slicing.
+        # CPU/memory requests+limits go to Skuld, where the agent CLI, its MCP
+        # servers and everything it runs live. Devrunner only hosts the web
+        # terminal (~30Mi), so it keeps its chart budget unless the session asks
+        # for a GPU: GPU work runs in devrunner, so it then gets the GPU and the
+        # CPU/memory too. With gpu_timeslice, the GPU limits are also set on
+        # Skuld so both containers share the GPU via NVIDIA time-slicing.
         gpu_timeslice = str(resource_config.get("gpu_timeslice", "")).lower() == "true"
 
         if translated.requests or translated.limits:
@@ -78,11 +79,13 @@ class ResourceContributor(SessionContributor):
             cpu_mem_limits = {k: v for k, v in translated.limits.items() if k in ("cpu", "memory")}
             gpu_limits = {k: v for k, v in translated.limits.items() if k not in ("cpu", "memory")}
 
-            # Devrunner always gets user-specified CPU/memory + GPU
+            # Devrunner gets the session's budget only when the session has a GPU.
+            # Copying it there otherwise doubled every session's reservation: a
+            # memory: 8Gi preset asked for 16Gi and no worker could take it (2026-12-06).
             devrunner_resources: dict[str, Any] = {}
-            if cpu_mem_requests:
-                devrunner_resources["requests"] = dict(cpu_mem_requests)
-            if cpu_mem_limits or gpu_limits:
+            if gpu_limits:
+                if cpu_mem_requests:
+                    devrunner_resources["requests"] = dict(cpu_mem_requests)
                 devrunner_resources["limits"] = {**cpu_mem_limits, **gpu_limits}
             if devrunner_resources:
                 values.setdefault("localServices", {}).setdefault("devrunner", {})["resources"] = (
