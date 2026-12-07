@@ -539,6 +539,17 @@ def create_session_log_router(
                 "mostly such frames. The last row of a page is always returned."
             ),
         ),
+        payload_key: list[str] = Query(
+            default=[],
+            description=(
+                "State read, with `kind`: reduce each row's payload to these top-level "
+                "keys (repeat the parameter for several; JSON nulls left out) and leave "
+                "out rows that carry none of them. A restarting broker reads the author "
+                "of its human messages this way: a `user` frame is mostly tool output, "
+                "and a long session's would not fit its restart budget. Cannot be "
+                "combined with collapse_terminal_runs, which reads whole frames."
+            ),
+        ),
     ) -> list[SessionLogEntryResponse]:
         """Replay the session transcript from a cursor (full fidelity), gated by the
         same internal-visibility filter as the live and replay read paths."""
@@ -554,6 +565,11 @@ def create_session_log_router(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="collapse_terminal_runs requires kind",
             )
+        if payload_key and (not kind or collapse_terminal_runs):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="payload_key requires kind and no collapse_terminal_runs",
+            )
         if kind:
             if not show_internal or include_seeds:
                 raise HTTPException(
@@ -563,7 +579,11 @@ def create_session_log_router(
             # Every row of the named kinds, as stored: a read-path filter dropping some
             # of them would make a short page look like the end of the log.
             rows = await log_repository.read_after_kinds(
-                session_id, after_seq=after, limit=limit, kinds=frozenset(kind)
+                session_id,
+                after_seq=after,
+                limit=limit,
+                kinds=frozenset(kind),
+                payload_keys=frozenset(payload_key),
             )
             if collapse_terminal_runs:
                 # The page keeps its last row, so a reader's cursor still advances by it.

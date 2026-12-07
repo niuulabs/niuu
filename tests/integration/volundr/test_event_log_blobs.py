@@ -85,6 +85,36 @@ async def test_images_are_stored_once_and_read_back_unchanged(txn_pool):
     assert [e.payload for e in kinds] == [frames[2].payload]
 
 
+async def test_a_projected_kind_read_returns_only_the_named_keys(txn_pool):
+    """The broker's author read: the image in a ``user`` frame never leaves Postgres."""
+    log = PostgresSessionEventLog(txn_pool, blobs=BLOBS)
+    sid = uuid4()
+    frames = _frames(sid)
+    author = {"user_id": "u-ada", "display_name": "Ada"}
+    authored = SessionLogEntry(
+        session_id=sid,
+        seq=4,
+        kind="user",
+        payload={"type": "user", "author": author, "content": "hi", "note": None},
+        ts=datetime.now(UTC),
+    )
+    await log.append([*frames, authored])
+
+    rows = await log.read_after_kinds(
+        sid, kinds=frozenset({"user"}), payload_keys=frozenset({"author", "note"})
+    )
+    turn_ends = await log.read_after_kinds(
+        sid, kinds=frozenset({"user", "claude_hook"}), payload_keys=frozenset({"type"})
+    )
+
+    assert [(e.seq, e.payload) for e in rows] == [(4, {"author": author})]
+    assert [(e.seq, e.payload) for e in turn_ends] == [
+        (1, {"type": "claude_hook"}),
+        (2, {"type": "user"}),
+        (4, {"type": "user"}),
+    ]
+
+
 async def test_identical_retry_is_a_no_op_and_not_a_conflict(txn_pool):
     log = PostgresSessionEventLog(txn_pool, blobs=BLOBS)
     sid = uuid4()

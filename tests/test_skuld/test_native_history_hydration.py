@@ -24,6 +24,7 @@ from skuld.history_hydration import (
 from tests.test_adapters.test_rest_session_log import InMemoryLog, allow_log_access
 from tests.test_skuld.workflow_support import MEMBER_MESH, MEMBER_STEPS, PERSONA
 from volundr.adapters.inbound.rest_session_log import create_session_log_router
+from volundr.domain.log_projection import project_payload
 
 _SID = "native-recovered-session"
 _FORGE_SID = "5f0c8a52-9d1e-4b7a-8c3f-2a6e1d4b9c70"  # Forge's routes take a UUID
@@ -90,6 +91,13 @@ def _client(rows=None, *, head=10, pages=None, fail_after=None, delay=0):
         assert kinds, "a restart read must name the kinds it folds"
         limit = int(request.url.params["limit"])
         kept = [row for row in rows if row["seq"] > after and row["kind"] in kinds]
+        payload_keys = frozenset(request.url.params.get_list("payload_key"))
+        if payload_keys:
+            # Forge's projection: only the named keys, rows carrying none left out.
+            projected = [
+                {**row, "payload": project_payload(row["payload"], payload_keys)} for row in kept
+            ]
+            kept = [row for row in projected if row["payload"] is not None]
         if request.url.params.get("collapse_terminal_runs") != "true":
             return httpx.Response(200, json=kept[:limit])  # the state read
         # The conversation read: only the kinds the rebuild folds, terminal runs collapsed.
@@ -457,6 +465,47 @@ async def test_state_read_refuses_a_forge_without_the_kind_filter():
     async with _state_client({0: _history()}) as client:
         with pytest.raises(ValueError, match="predates the kind filter"):
             await _read_state(client)
+
+
+async def _read_authors(client):
+    return await fetch_durable_state_frames(
+        client,
+        session_id=_SID,
+        path=f"/api/v1/forge/sessions/{_SID}/log",
+        kinds=frozenset({"user"}),
+        head=10,
+        timeout_seconds=5,
+        page_size=1000,
+        max_frames=100,
+        max_bytes=1 << 20,
+        payload_keys=frozenset({"author"}),
+    )
+
+
+async def test_projected_state_read_asks_for_the_keys_and_not_the_gaps():
+    asked = []
+    author = {"user_id": "u-ada", "display_name": "Ada"}
+
+    async def handle(request):
+        asked.append(request.url.params)
+        if int(request.url.params["after"]):
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json=[_row(7, "user", {"author": author})])
+
+    async with httpx.AsyncClient(
+        base_url="http://forge.test", transport=httpx.MockTransport(handle)
+    ) as client:
+        frames = await _read_authors(client)
+
+    assert [(frame.seq, frame.payload) for frame in frames] == [(7, {"author": author})]
+    assert asked[0].get_list("kind") == ["user"]
+    assert asked[0].get_list("payload_key") == ["author"]
+
+
+async def test_projected_state_read_refuses_a_forge_without_the_projection():
+    async with _state_client({0: [_history()[0]]}) as client:
+        with pytest.raises(ValueError, match="predates the projection"):
+            await _read_authors(client)
 
 
 async def test_state_read_past_its_frame_budget_raises_and_counts():

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -39,6 +39,7 @@ from niuu.ports.identity import (
 from niuu.ports.integrations import IntegrationRepository  # noqa: F401
 from niuu.ports.session_proxy import SessionProxyTarget
 from tracker.ports import IssueTrackerProvider, ProjectMappingRepository  # noqa: F401
+from volundr.domain.log_projection import project_payload
 from volundr.domain.models import (  # noqa: F401
     HOSTED_MEMBERS_KEY,
     Chronicle,
@@ -1594,12 +1595,17 @@ class SessionEventLogRepository(ABC):
         after_seq: int = 0,
         limit: int = 1000,
         kinds: frozenset[str] = frozenset(),
+        payload_keys: frozenset[str] = frozenset(),
     ) -> list[SessionLogEntry]:
         """Like :meth:`read_after`, keeping only rows whose ``kind`` is in ``kinds``.
 
         Up to ``limit`` kept rows; an empty list means the log holds no more rows of
-        those kinds. This concrete default filters :meth:`read_after` pages so in-memory
-        fakes inherit it; SQL adapters override it to filter in the query.
+        those kinds. With ``payload_keys``, each row's payload is reduced to those
+        top-level keys (null ones left out) and a row carrying none of them is left out,
+        so a reader that needs one small field of a bulky kind (the author of a ``user``
+        frame, whose payload is mostly tool output) never receives the bulk. This
+        concrete default filters :meth:`read_after` pages so in-memory fakes inherit it;
+        SQL adapters override it to filter and project in the query.
         """
         kept: list[SessionLogEntry] = []
         while len(kept) < limit:
@@ -1607,7 +1613,15 @@ class SessionEventLogRepository(ABC):
             if not page:
                 break
             after_seq = page[-1].seq
-            kept.extend(row for row in page if row.kind in kinds)
+            for row in page:
+                if row.kind not in kinds:
+                    continue
+                if not payload_keys:
+                    kept.append(row)
+                    continue
+                projected = project_payload(row.payload, payload_keys)
+                if projected is not None:
+                    kept.append(replace(row, payload=projected))
             if len(page) < limit:
                 break
         return kept[:limit]

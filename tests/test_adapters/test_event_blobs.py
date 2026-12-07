@@ -17,6 +17,7 @@ from volundr.adapters.outbound._event_blobs import (
     MissingEventBlobError,
     externalize,
     hydrate,
+    present_refs,
     run_pattern,
 )
 from volundr.adapters.outbound._jsonb import dumps_jsonb
@@ -168,3 +169,11 @@ class TestAdapter:
         assert entry.payload == payload
         blob_sql = pool.fetch.call_args_list[1].args[0]
         assert "FROM session_event_blobs" in blob_sql
+
+
+def test_present_refs_keeps_only_the_tokens_a_projection_still_holds():
+    kept, dropped, foreign = "a" * 64, "b" * 64, "c" * 64
+    text = json.dumps({"author": f"{TOKEN_PREFIX}{kept}", "note": f"{TOKEN_PREFIX}{foreign}"})
+
+    assert present_refs(text, [dropped, kept]) == [kept]
+    assert present_refs(text, None) == []

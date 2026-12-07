@@ -100,6 +100,16 @@ def externalize(serialized: str, runs: re.Pattern[str]) -> tuple[str, list[Event
     return text, list(blobs.values())
 
 
+def present_refs(serialized: str, refs: Iterable[str] | None) -> list[str]:
+    """The hashes of *refs* whose token still occurs in *serialized*.
+
+    A projection keeps part of a payload; the blobs its other parts referenced are not
+    needed to restore it, so a reader narrows the row's references to these.
+    """
+    wanted = set(refs or ())
+    return sorted(sha for sha in set(_TOKEN.findall(serialized)) if sha in wanted)
+
+
 def hydrate(serialized: str, refs: Iterable[str] | None, blobs: Mapping[str, EventBlob]) -> str:
     """Restore the runs a row replaced (``refs``); fail loudly if one is missing."""
     wanted = set(refs or ())

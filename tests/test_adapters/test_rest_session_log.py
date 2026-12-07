@@ -773,6 +773,62 @@ class TestKindFilter:
         assert resp.status_code == 422
         assert "collapse_terminal_runs requires kind" in resp.json()["detail"]
 
+    def test_payload_keys_reduce_rows_and_leave_out_those_without_them(self):
+        """The author read of a restarting broker: one field of a bulky kind."""
+        client, _ = _client()
+        sid = str(uuid4())
+        author = {"user_id": "u-ada", "display_name": "Ada"}
+        output = [{"type": "tool_result", "content": "x" * 1000}]
+        entries = [
+            {
+                "seq": 1,
+                "kind": "user",
+                "payload": {"type": "user", "author": author, "content": "hi"},
+            },
+            {"seq": 2, "kind": "user", "payload": {"type": "user", "content": output}},
+            {"seq": 3, "kind": "user", "payload": {"type": "user", "author": None, "content": "x"}},
+            {"seq": 4, "kind": "assistant", "payload": {"type": "assistant", "author": author}},
+            {"seq": 5, "kind": "user_confirmed", "payload": {"type": "user", "author": author}},
+        ]
+        client.post(f"/api/v1/forge/sessions/{sid}/log", json={"entries": entries})
+
+        rows = client.get(
+            f"/api/v1/forge/sessions/{sid}/log",
+            params=[
+                ("show_internal", "true"),
+                ("kind", "user"),
+                ("kind", "user_confirmed"),
+                ("payload_key", "author"),
+            ],
+        ).json()
+
+        assert [(row["seq"], row["payload"]) for row in rows] == [
+            (1, {"author": author}),
+            (5, {"author": author}),
+        ]
+
+    def test_payload_keys_require_a_kind_read_without_collapsing(self):
+        client, _ = _client()
+        sid = self._logged(client)
+
+        unnamed = client.get(
+            f"/api/v1/forge/sessions/{sid}/log",
+            params={"show_internal": "true", "payload_key": "author"},
+        )
+        collapsed = client.get(
+            f"/api/v1/forge/sessions/{sid}/log",
+            params=[
+                ("show_internal", "true"),
+                ("kind", "terminal_frame"),
+                ("collapse_terminal_runs", "true"),
+                ("payload_key", "type"),
+            ],
+        )
+
+        for resp in (unnamed, collapsed):
+            assert resp.status_code == 422
+            assert "payload_key requires kind" in resp.json()["detail"]
+
     def test_cannot_be_combined_with_seeds(self):
         client, _ = _client()
         sid = self._logged(client)

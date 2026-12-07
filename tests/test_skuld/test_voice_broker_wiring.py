@@ -62,7 +62,10 @@ def _frame(event: str, call_id: str = "C1", at_ms: int = 1_000, **fields):
 
 
 def _history_frames(*payloads: dict, kind: str = VOICE_CALL_FRAME) -> list[SimpleNamespace]:
-    return [SimpleNamespace(kind=kind, payload=payload) for payload in payloads]
+    return [
+        SimpleNamespace(seq=seq, kind=kind, payload=payload)
+        for seq, payload in enumerate(payloads, start=1)
+    ]
 
 
 class TestStartVoiceChannel:
@@ -169,10 +172,20 @@ class TestHistoryUnrestored:
 
 
 def _patch_history(monkeypatch, fetch_state):
-    """Serve the broker's two restart reads: *fetch_state* answers the state read."""
+    """Serve the broker's restart reads: *fetch_state* answers the whole state read.
+
+    The projected reads (authors, turn ends) find nothing: these logs hold no human
+    messages or turn ends.
+    """
     module = importlib.import_module("skuld.broker")
+
+    async def state_reads(client, **kwargs):
+        if kwargs.get("payload_keys"):
+            return []
+        return await fetch_state(client, **kwargs)
+
     monkeypatch.setattr(module, "read_durable_head", AsyncMock(return_value=1))
-    monkeypatch.setattr(module, "fetch_durable_state_frames", fetch_state)
+    monkeypatch.setattr(module, "fetch_durable_state_frames", state_reads)
     monkeypatch.setattr(module, "fetch_durable_history", AsyncMock(return_value=[]))
 
 

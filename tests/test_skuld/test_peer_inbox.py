@@ -127,7 +127,7 @@ def _sent_texts(broker: Broker) -> list[str]:
 def _restart_frames(broker: Broker) -> list[SimpleNamespace]:
     """The broker's durable log as hydration hands it back after a restart."""
     return [
-        SimpleNamespace(kind=e["kind"], payload=e["payload"])
+        SimpleNamespace(seq=e["seq"], kind=e["kind"], payload=e["payload"])
         for e in broker._event_log_buffer
         if e["kind"] == PEER_MESSAGE_FRAME
     ]
@@ -537,7 +537,8 @@ class TestRestart:
         await _accept(before, _message())
         frames = _restart_frames(before)
 
-        _serve_restart_reads(monkeypatch, AsyncMock(return_value=frames))
+        # The whole state read holds the inbox; the projected author/turn-end reads none.
+        _serve_restart_reads(monkeypatch, AsyncMock(side_effect=[frames, [], []]))
         after = _inbox_broker(tmp_path)
         after._rejoin_room_members = AsyncMock()
         assert not after._settings.session.resume_session_id
@@ -589,6 +590,66 @@ class TestRestart:
         assert after._history_incomplete is False
         acceptance = await _accept(after, _message("msg-2"))
         assert acceptance.duplicate is False
+
+    async def test_tool_output_past_the_budget_costs_no_broker_state(self, tmp_path) -> None:
+        """A long session restarts over Forge's real log route.
+
+        Its ``user`` frames are mostly tool output (paint-locomotive-shed-and-shop held 94
+        MiB of them on 2026-12-07, past the 64 MiB budget). The broker reads them only for
+        their authors, projected by Forge, so the inbox, the authors and the open-question
+        fold restore however much output the session produced. The conversation fold,
+        which needs that output, still hits the budget loudly and on its own.
+        """
+        cap_telemetry.reset_cap_hits()
+        before = _inbox_broker(tmp_path, activity="active")
+        await _accept(before, _message())
+        held = [e for e in before._event_log_buffer if e["kind"] == PEER_MESSAGE_FRAME]
+        seq = held[-1]["seq"]
+        humans = [
+            {
+                "seq": seq + n,
+                "kind": "user",
+                "payload": {
+                    "type": "user",
+                    "content": f"hello from {name}",
+                    "author": MessageAuthor(f"u-{name}", name).to_dict(),
+                },
+            }
+            for n, name in ((1, "ada"), (2, "bob"))
+        ]
+        output = {"type": "tool_result", "tool_use_id": "t", "content": "x" * 8000}
+        tool_results = [
+            {
+                "seq": seq + 2 + n,
+                "kind": "user",
+                "payload": {"type": "user", "message": {"content": [output]}, "content": [output]},
+            }
+            for n in range(1, 20)
+        ]
+        turn_end = {"seq": seq + 22, "kind": "result", "payload": {"type": "result", "result": ""}}
+        app = FastAPI()
+        repo = InMemoryLog()
+        app.include_router(create_session_log_router(repo, session_service=allow_log_access(app)))
+        async with httpx.AsyncClient(
+            base_url="http://forge.test", transport=httpx.ASGITransport(app=app)
+        ) as client:
+            stored = await client.post(
+                f"/api/v1/forge/sessions/{SESSION_ID}/log",
+                json={"entries": [*held, *humans, *tool_results, turn_end]},
+            )
+            assert stored.status_code == 201
+            after = _inbox_broker(tmp_path, history_hydration_max_bytes=64 * 1024)
+            after._http_client = client
+            after._rejoin_room_members = AsyncMock()
+
+            await after._hydrate_conversation_history()
+
+        assert sum(len(json.dumps(frame)) for frame in tool_results) > 64 * 1024
+        assert after._peer_inbox_restore_failure is None
+        assert after._peer_messages_waiting() is True
+        assert after._human_author_ids == {"u-ada", "u-bob"}
+        assert cap_telemetry.degraded_counts() == {"skuld.history.conversation": 1}
+        assert cap_telemetry.cap_hit_counts() == {"history_hydration_max_bytes": 1}
 
     async def test_an_inbox_that_could_not_be_restored_refuses_peers_loudly(
         self, tmp_path, monkeypatch

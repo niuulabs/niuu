@@ -38,6 +38,7 @@ from volundr.adapters.outbound._event_blobs import (
     externalize,
     fetch_blobs,
     hydrate_row,
+    present_refs,
     run_pattern,
 )
 from volundr.adapters.outbound._jsonb import dumps_jsonb, force_scrub_json, scrub_text
@@ -53,6 +54,15 @@ from volundr.domain.session_usage import fold_usage, observation, parse_json, pr
 from volundr.domain.tool_frames import TURN_KIND
 
 logger = logging.getLogger(__name__)
+
+
+def _with_present_blob_refs(row: asyncpg.Record) -> dict:
+    """*row* as a mapping whose ``blob_refs`` name only tokens its payload still holds."""
+    narrowed = dict(row)
+    refs = narrowed["blob_refs"]
+    if refs:
+        narrowed["blob_refs"] = present_refs(narrowed["payload"], refs)
+    return narrowed
 
 
 def _sql_list(values: Iterable[str]) -> str:
@@ -555,7 +565,12 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         after_seq: int = 0,
         limit: int = 1000,
         kinds: frozenset[str] = frozenset(),
+        payload_keys: frozenset[str] = frozenset(),
     ) -> list[SessionLogEntry]:
+        if payload_keys:
+            return await self._read_after_kinds_projected(
+                session_id, after_seq=after_seq, limit=limit, kinds=kinds, keys=payload_keys
+            )
         rows = await self._pool.fetch(
             f"""SELECT {_ROW_COLUMNS}
                FROM session_event_log
@@ -568,6 +583,47 @@ class PostgresSessionEventLog(SessionEventLogRepository):
             sorted(kinds),
         )
         return await self._to_entries(self._pool, rows, off_loop=True)
+
+    async def _read_after_kinds_projected(
+        self,
+        session_id: UUID,
+        *,
+        after_seq: int,
+        limit: int,
+        kinds: frozenset[str],
+        keys: frozenset[str],
+    ) -> list[SessionLogEntry]:
+        """The rows of *kinds* that carry one of *keys*, each payload reduced to them.
+
+        Projected in the query, so a ``user`` frame's tool output (megabytes of it in a
+        long session) never leaves Postgres when the reader wants only its author. The
+        rule is :func:`volundr.domain.log_projection.project_payload`'s. A row's blob
+        references are narrowed to the tokens its projected payload still holds, so
+        blobs the projection left behind are not fetched.
+        """
+        rows = await self._pool.fetch(
+            """SELECT session_id, seq, kind, role, request_id, ts, blob_refs, payload
+               FROM (
+                   SELECT l.session_id, l.seq, l.kind, l.role, l.request_id, l.ts,
+                          l.blob_refs,
+                          (SELECT jsonb_object_agg(e.key, e.value)
+                             FROM jsonb_each(l.payload) AS e
+                            WHERE e.key = ANY($5::text[])
+                              AND jsonb_typeof(e.value) <> 'null') AS payload
+                     FROM session_event_log AS l
+                    WHERE l.session_id = $1 AND l.seq > $2 AND l.kind = ANY($4::text[])
+               ) AS projected
+               WHERE payload IS NOT NULL
+               ORDER BY seq ASC
+               LIMIT $3""",
+            session_id,
+            after_seq,
+            limit,
+            sorted(kinds),
+            sorted(keys),
+        )
+        narrowed = [_with_present_blob_refs(row) for row in rows]
+        return await self._to_entries(self._pool, narrowed)
 
     async def read_seqs(self, session_id: UUID, seqs: list[int]) -> list[SessionLogEntry]:
         if not seqs:
@@ -686,7 +742,7 @@ class PostgresSessionEventLog(SessionEventLogRepository):
     async def _to_entries(
         cls,
         conn: asyncpg.Pool | asyncpg.Connection,
-        rows: list[asyncpg.Record],
+        rows: list[asyncpg.Record] | list[dict],
         *,
         off_loop: bool = False,
     ) -> list[SessionLogEntry]:

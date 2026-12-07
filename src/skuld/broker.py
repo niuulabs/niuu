@@ -232,16 +232,27 @@ RUNTIME_STATE_FRAME_KINDS = frozenset(
         MESH_SUBSCRIPTION_FRAME,
         ROOM_MEMBER_FRAME,
         VOICE_CALL_FRAME,
-        # The authors of human messages.
-        "user",
-        "user_confirmed",
-        # Open questions and permission requests, and the turn end that closes them.
+        # Open questions and permission requests.
         "ask_user_question",
         "ask_user_resolved",
         "control_request",
         "permission_resolved",
-        "result",
     }
+)
+
+#: State the broker reads from bulky frame kinds, one field each, with Forge's payload
+#: projection: (kinds, the payload keys it needs, what the read is). A ``user`` frame is
+#: mostly tool output and a long session holds hundreds of megabytes of it, so reading
+#: these whole made the state read the size of the conversation (2026-12-07). The
+#: projected reads leave out log gaps; the whole read above includes them.
+PROJECTED_STATE_READS: tuple[tuple[frozenset[str], frozenset[str], str], ...] = (
+    (
+        frozenset({"user", "user_confirmed"}),
+        frozenset({AUTHOR_KEY}),
+        "The authors of the session's human messages",
+    ),
+    # The turn end that closes open questions and permission requests.
+    (frozenset({"result"}), frozenset({"type"}), "The session's turn ends"),
 )
 
 
@@ -5032,14 +5043,7 @@ class Broker(
         }
         try:
             head = await read_durable_head(client, path=path, max_bytes=budget["max_bytes"])
-            frames = await fetch_durable_state_frames(
-                client,
-                session_id=self.session_id,
-                path=path,
-                kinds=RUNTIME_STATE_FRAME_KINDS,
-                head=head,
-                **budget,
-            )
+            frames = await self._fetch_durable_runtime_state(client, path, head, budget)
             self._restore_durable_runtime_state(frames)
         except Exception as exc:
             if self._settings.workflow_steps.enabled:
@@ -5061,6 +5065,38 @@ class Broker(
             return
         await self._hydrate_conversation_turns(client, path, head, budget)
         await self._rejoin_room_members()
+
+    async def _fetch_durable_runtime_state(
+        self, client: httpx.AsyncClient, path: str, head: int, budget: dict
+    ) -> list:
+        """The frames the broker's state folds, up to *head*, in log order.
+
+        The state kinds are read whole (gap sentinels included); the bulky kinds only
+        for the one field each restorer reads (``PROJECTED_STATE_READS``). Each read is
+        budgeted on its own, so the state read is the size of the state, however long
+        the session ran.
+        """
+        frames = await fetch_durable_state_frames(
+            client,
+            session_id=self.session_id,
+            path=path,
+            kinds=RUNTIME_STATE_FRAME_KINDS,
+            head=head,
+            **budget,
+        )
+        for kinds, payload_keys, what in PROJECTED_STATE_READS:
+            frames += await fetch_durable_state_frames(
+                client,
+                session_id=self.session_id,
+                path=path,
+                kinds=kinds,
+                head=head,
+                payload_keys=payload_keys,
+                what=what,
+                **budget,
+            )
+        # Each read is in seq order; the controls fold needs them interleaved.
+        return sorted(frames, key=lambda frame: frame.seq)
 
     async def _hydrate_conversation_turns(
         self, client: httpx.AsyncClient, path: str, head: int, budget: dict

@@ -105,6 +105,7 @@ async def fetch_durable_state_frames(
     max_frames: int,
     max_bytes: int,
     collapse_terminal_runs: bool = False,
+    payload_keys: frozenset[str] = frozenset(),
     what: str = "Durable session state",
 ) -> list[_HistoryFrame]:
     """Every frame of *kinds* up to *head*, read with Forge's kind filter.
@@ -114,9 +115,16 @@ async def fetch_durable_state_frames(
     mostly terminal frames. Asking for only these kinds keeps a restart's state read
     the size of that state, not of the whole conversation. Gap and conflict sentinels
     are read too: a lost frame of one of these kinds must not look like none.
+
+    With *payload_keys*, Forge returns only the rows of *kinds* that carry one of those
+    keys, each payload reduced to them: the author of a ``user`` frame without the tool
+    output that makes up the rest of it. Such a read leaves out the gap and conflict
+    sentinels (they carry none of the keys), so it is only ever made alongside a whole
+    read of the same horizon that includes them.
     """
-    wanted = kinds | _GAP_KINDS
+    wanted = kinds if payload_keys else kinds | _GAP_KINDS
     params = [("show_internal", "true"), *(("kind", k) for k in sorted(wanted))]
+    params.extend(("payload_key", key) for key in sorted(payload_keys))
     if collapse_terminal_runs:
         # A Forge without the option returns every terminal frame: the same turns, larger.
         params.append(("collapse_terminal_runs", "true"))
@@ -147,10 +155,24 @@ async def fetch_durable_state_frames(
                         "frame; it predates the kind filter. Upgrade Forge to this broker's "
                         "release"
                     )
+                if payload_keys:
+                    _require_projected(row, payload_keys)
                 frames.append(_history_frame(row, session_id=session_id))
                 if len(frames) > max_frames:
                     raise HistoryBudgetExceededError(MAX_FRAMES_KNOB, what)
         return frames
+
+
+def _require_projected(row: dict, payload_keys: frozenset[str]) -> None:
+    """Refuse a row Forge did not reduce to *payload_keys*: it predates the projection."""
+    payload = row.get("payload")
+    if isinstance(payload, dict) and payload and payload.keys() <= payload_keys:
+        return
+    raise ValueError(
+        f"Forge answered a projected log read (payload_key={sorted(payload_keys)}) with a "
+        f"{row.get('kind')!r} frame it did not reduce to those keys; it predates the "
+        "projection. Upgrade Forge to this broker's release"
+    )
 
 
 async def fetch_durable_history(
