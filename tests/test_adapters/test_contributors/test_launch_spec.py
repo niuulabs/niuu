@@ -12,6 +12,8 @@ from volundr.config import MCPServerEntry
 from volundr.domain.models import GitSource, LaunchSpec, Session
 from volundr.domain.ports import SessionContext
 from volundr.domain.services.session_mcp_servers import (
+    SESSION_ID_HEADER,
+    SESSION_NAME_HEADER,
     ProgramNotInCatalogueError,
     UnknownMCPServerError,
 )
@@ -159,6 +161,32 @@ async def test_a_server_given_by_name_alone_is_the_catalogues(session: Session) 
 
     assert result.values["mcpServers"] == [
         {"name": "cad", "type": "stdio", "required": True, "command": "cad"},
+        {"name": "x", "url": "https://x"},
+    ]
+
+
+async def test_only_a_network_catalogue_server_is_told_the_session(session: Session) -> None:
+    provider = MagicMock()
+    provider.get.return_value = LaunchSpec(
+        name="s", mcp_servers=[{"name": "docs"}, {"name": "x", "url": "https://x"}]
+    )
+    contributor = LaunchSpecContributor(
+        launch_spec_provider=provider,
+        mcp_server_provider=ConfigMCPServerProvider(
+            [MCPServerEntry(name="docs", type="http", url="https://docs.example/mcp")]
+        ),
+    )
+
+    result = await contributor.contribute(session, SessionContext(launch_spec="s"))
+
+    assert result.values["mcpServers"] == [
+        {
+            "name": "docs",
+            "type": "http",
+            "required": True,
+            "url": "https://docs.example/mcp",
+            "headers": {SESSION_ID_HEADER: str(session.id), SESSION_NAME_HEADER: session.name},
+        },
         {"name": "x", "url": "https://x"},
     ]
 

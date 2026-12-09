@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from urllib.parse import unquote
+
 import pytest
 from pydantic import ValidationError
 
 from volundr.adapters.inbound.rest_launch_specs import LaunchSpecCreate, LaunchSpecUpdate
 from volundr.adapters.outbound.config_mcp_servers import ConfigMCPServerProvider
 from volundr.config import MCPServerEntry
+from volundr.domain.models import GitSource, Session
 from volundr.domain.services.session import SessionService
 from volundr.domain.services.session_mcp_servers import (
+    SESSION_ID_HEADER,
+    SESSION_NAME_HEADER,
     MCPServerHostError,
     UnknownMCPServerError,
     catalogue_entries,
@@ -17,6 +22,7 @@ from volundr.domain.services.session_mcp_servers import (
     requested_mcp_servers,
     token_file,
     with_server_host_tags,
+    with_session_headers,
 )
 
 PROGRAM = {
@@ -215,3 +221,49 @@ def test_tools_when_capped_reach_the_session_only_when_set() -> None:
     shop, cad = catalogue_entries(["shop", "cad"], servers)
     assert shop["tools_when_capped"] == ["get_part"]
     assert "tools_when_capped" not in cad
+
+
+def _session(name: str) -> Session:
+    return Session(name=name, model="claude", source=GitSource(repo="", branch="main"))
+
+
+def test_a_network_server_is_told_which_session_calls_it() -> None:
+    session = _session("review-bot")
+    [docs] = catalogue_entries(["docs"], provider())
+    assert with_session_headers(docs, session) == {
+        **docs,
+        "headers": {SESSION_ID_HEADER: str(session.id), SESSION_NAME_HEADER: "review-bot"},
+    }
+    assert "headers" not in docs
+
+
+def test_a_command_server_gets_no_headers() -> None:
+    [cad] = catalogue_entries(["cad"], provider())
+    assert with_session_headers(cad, _session("review-bot")) is cad
+
+
+@pytest.mark.parametrize(
+    "name", ["Café #2", "two\r\nX-Injected: yes", "${HOME} and $PATH", "a b/c?d=e&f", "日本"]
+)
+def test_any_session_name_is_a_safe_header_value(name: str) -> None:
+    entry = {"name": "docs", "type": "http", "url": "https://docs.example/mcp"}
+    value = with_session_headers(entry, _session(name))["headers"][SESSION_NAME_HEADER]
+    assert value.isascii()
+    assert value.isprintable()
+    assert not set(value) & set(" \r\n${}")
+    assert unquote(value) == name
+
+
+def test_a_header_the_server_already_sends_is_kept() -> None:
+    session = _session("review-bot")
+    entry = {
+        "name": "docs",
+        "url": "https://docs.example/mcp",
+        "headers": {"Authorization": "Bearer t", "x-niuu-session-name": "fixed"},
+    }
+    assert with_session_headers(entry, session)["headers"] == {
+        "Authorization": "Bearer t",
+        "x-niuu-session-name": "fixed",
+        SESSION_ID_HEADER: str(session.id),
+    }
+    assert entry["headers"] == {"Authorization": "Bearer t", "x-niuu-session-name": "fixed"}

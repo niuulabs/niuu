@@ -4,15 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from typing import Any
+from urllib.parse import quote
 
 from credentials.models import MCPServerConfig
 from credentials.ports import MCPServerProvider
 from niuu.domain.oauth_credentials import mcp_token_path
+from volundr.domain.models import Session
 from volundr.domain.session_runtimes import HOST_SELECTOR_KEY
 
 #: Where a session's requested server names live in its workload config, so that a restart
 #: gives the session the same servers.
 MCP_SERVERS_KEY = "mcp_servers"
+#: Headers a catalogue server reached over the network gets on every request, so that it
+#: can attribute work to the niuu session that made the request.
+SESSION_ID_HEADER = "X-Niuu-Session-Id"
+SESSION_NAME_HEADER = "X-Niuu-Session-Name"
 
 
 class ProgramNotInCatalogueError(ValueError):
@@ -130,3 +136,20 @@ def session_entry(server: MCPServerConfig) -> dict[str, Any]:
     if server.tools_when_capped:
         entry["tools_when_capped"] = list(server.tools_when_capped)
     return entry
+
+
+def with_session_headers(entry: dict[str, Any], session: Session) -> dict[str, Any]:
+    """*entry* sending the session's id and name to its ``url``; a server with none is as is.
+
+    Both values are percent-encoded (UTF-8), so any session name is a valid header value
+    (no line breaks or non-ASCII characters reach a request) and no ``${VAR}`` in it is
+    expanded by an engine. A header the entry already sends, in any case, is kept.
+    """
+    if not entry.get("url"):
+        return entry
+    headers = dict(entry.get("headers") or {})
+    sent = {name.lower() for name in headers}
+    for name, value in ((SESSION_ID_HEADER, str(session.id)), (SESSION_NAME_HEADER, session.name)):
+        if name.lower() not in sent:
+            headers[name] = quote(value, safe="")
+    return {**entry, "headers": headers}
