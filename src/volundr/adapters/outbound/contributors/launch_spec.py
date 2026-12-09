@@ -21,6 +21,7 @@ from volundr.domain.services.session_mcp_servers import (
     catalogue_entries,
     catalogue_servers,
     refuse_own_programs,
+    with_session_headers,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,7 @@ class LaunchSpecContributor(SessionContributor):
         spec = self._resolve(context.launch_spec)
         if spec is None:
             return SessionContribution(values=values)
-        self._apply(values, spec)
+        self._apply(values, spec, session)
         return SessionContribution(values=values)
 
     def _resolve(self, name: str | None) -> LaunchSpec | None:
@@ -69,7 +70,7 @@ class LaunchSpecContributor(SessionContributor):
             logger.info("Using default launch spec: %s", default.name)
         return default
 
-    def _mcp_server(self, server: dict[str, Any]) -> dict[str, Any]:
+    def _mcp_server(self, server: dict[str, Any], session: Session) -> dict[str, Any]:
         """A launch spec's server; one that gives only a name is the catalogue's."""
         refuse_own_programs([server])
         if server.get("command") or server.get("url"):
@@ -88,9 +89,9 @@ class LaunchSpecContributor(SessionContributor):
                 f"MCP server {entry['name']!r} sends its session owner's stored credential, "
                 "which a launch spec cannot attach; ask for it with mcp_servers on create"
             )
-        return entry
+        return with_session_headers(entry, session)
 
-    def _apply(self, values: dict, source: LaunchSpec) -> None:
+    def _apply(self, values: dict, source: LaunchSpec, session: Session) -> None:
         """Merge runtime config from a launch spec into values.
 
         A K8s-native resource config (``requests``/``limits``) passes through as
@@ -112,7 +113,9 @@ class LaunchSpecContributor(SessionContributor):
         if source.env_secret_refs:
             values["envSecretRefs"] = source.env_secret_refs
         if source.mcp_servers:
-            values["mcpServers"] = [self._mcp_server(server) for server in source.mcp_servers]
+            values["mcpServers"] = [
+                self._mcp_server(server, session) for server in source.mcp_servers
+            ]
         if source.system_prompt:
             values.setdefault("session", {})["systemPrompt"] = source.system_prompt
         if source.workload_config:

@@ -16,7 +16,11 @@ from volundr.adapters.outbound.contributors.session_mcp import (
 from volundr.config import MCPServerEntry
 from volundr.domain.models import GitSource, LaunchSpec, Session
 from volundr.domain.ports import SessionContext
-from volundr.domain.services.session_mcp_servers import UnknownMCPServerError
+from volundr.domain.services.session_mcp_servers import (
+    SESSION_ID_HEADER,
+    SESSION_NAME_HEADER,
+    UnknownMCPServerError,
+)
 
 
 @pytest.fixture
@@ -481,3 +485,25 @@ class TestServersAskedForByName:
         )
         with pytest.raises(ValueError, match="OpenShell cannot be given"):
             await contributor.contribute(session, context)
+
+    async def test_a_network_catalogue_server_is_told_the_session(self, session):
+        contributor = SessionMCPContributor(
+            mcp_server_provider=ConfigMCPServerProvider(
+                [MCPServerEntry(name="docs", type="http", url="https://docs.example/mcp")]
+            )
+        )
+        result = await contributor.contribute(
+            session, SessionContext(workload_config={"mcp_servers": ["docs"]})
+        )
+        assert result.values["mcpServers"] == [
+            {
+                "name": "docs",
+                "type": "http",
+                "required": True,
+                "url": "https://docs.example/mcp",
+                "headers": {
+                    SESSION_ID_HEADER: str(session.id),
+                    SESSION_NAME_HEADER: session.name,
+                },
+            }
+        ]

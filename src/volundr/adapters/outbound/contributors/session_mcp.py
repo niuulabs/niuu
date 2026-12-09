@@ -22,6 +22,7 @@ from volundr.domain.services.session_mcp_servers import (
     catalogue_servers,
     requested_mcp_servers,
     session_entry,
+    with_session_headers,
 )
 
 logger = logging.getLogger(__name__)
@@ -405,7 +406,7 @@ class SessionMCPContributor(SessionContributor):
             self._refuse_credentials(requested)
         servers = [
             *self._mimir_servers(self._resolve_workload(context)),
-            *(session_entry(server) for server in requested),
+            *(with_session_headers(session_entry(server), session) for server in requested),
         ]
         if not servers:
             return SessionContribution()

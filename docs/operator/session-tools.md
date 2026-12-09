@@ -36,6 +36,11 @@ mcpServers:
   Settings → Credentials; its field `token` (or `credential_key`) is sent to `url` as a bearer
   token. The token stays in the credential store: the config only names it. A launch spec
   cannot attach such a server, and a session on OpenShell cannot have one.
+- A `url` server is sent the session's id and name with every request, in the headers
+  `X-Niuu-Session-Id` and `X-Niuu-Session-Name` (both percent-encoded UTF-8), so that it can
+  attribute work to the niuu session. They are the session's as it starts; a rename reaches
+  the server at the next start. Only catalogue servers get them: a server a launch spec gives
+  with its own `url` does not.
 - To upgrade, change the version, URLs and digests. Sessions that start afterwards get it.
 
 ### A tool only some hosts have
