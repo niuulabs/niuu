@@ -1311,3 +1311,34 @@ class TestFluxSessionProxyTarget:
         sample_session.status = status
 
         assert pod_manager.session_proxy_target(sample_session) is None
+
+
+class TestFluxServerBrokerTarget:
+    """Forge's background reads (notification images) carry no user credential, so they
+    must not leave through the public chat endpoint, which answers 401 "Jwt is missing"."""
+
+    async def test_an_ordinary_running_session_is_read_at_its_own_service(
+        self, pod_manager, sample_session
+    ):
+        sample_session.status = SessionStatus.RUNNING
+
+        target = await pod_manager.server_broker_target(sample_session)
+
+        host = f"skuld-{sample_session.id}.test-ns.svc.cluster.local"
+        assert target.connect_host == host
+        assert target.http_url("/api/files/presented/pf_1") == (
+            f"http://{host}:8080/api/files/presented/pf_1",
+            f"{host}:8080",
+        )
+
+    @pytest.mark.parametrize(
+        "status",
+        [s for s in SessionStatus if s is not SessionStatus.RUNNING],
+    )
+    async def test_a_session_that_is_not_running_has_no_broker_to_reach(
+        self, pod_manager, sample_session, status
+    ):
+        sample_session.status = status
+
+        with pytest.raises(ValueError, match="has no broker to reach"):
+            await pod_manager.server_broker_target(sample_session)

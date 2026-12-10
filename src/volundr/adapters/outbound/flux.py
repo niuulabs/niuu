@@ -726,6 +726,20 @@ class FluxPodManager(
             connect_port=self._session_service_port,
         )
 
+    async def server_broker_target(self, session: Session) -> SessionProxyTarget:
+        """The session pod's own Service, for Forge's background reads of its broker.
+
+        The chat endpoint is the public gateway address, which answers "Jwt is
+        missing" to work that carries no user credential. A deployment that
+        enforces a JWT at the pod itself still refuses these reads, loudly.
+        """
+        target = self.session_proxy_target(session)
+        if target is None:
+            raise ValueError(
+                f"Session {session.id} is {session.status.value}, so it has no broker to reach"
+            )
+        return target
+
     async def broker_target(self, session: Session) -> SessionProxyTarget | None:
         """Where Forge reaches the broker of a member of a unit.
 

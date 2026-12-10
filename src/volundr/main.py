@@ -1527,7 +1527,7 @@ def create_app(
                 integration_repository=integration_repo,
                 guild_instance=guild_membership.instance if guild_membership else None,
                 session_lookup=repository.get,
-                broker_target=pod_manager.broker_target,
+                broker_target=pod_manager.server_broker_target,
             )
             notification_service, notification_image_worker = notification_feed or (None, None)
             app.state.notification_service = notification_service

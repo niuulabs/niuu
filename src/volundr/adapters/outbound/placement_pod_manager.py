@@ -175,6 +175,9 @@ class PlacementPodManager(PodManager):
     async def broker_target(self, session: Session) -> SessionProxyTarget | None:
         return await self._for(session).broker_target(session)
 
+    async def server_broker_target(self, session: Session) -> SessionProxyTarget | None:
+        return await self._for(session).server_broker_target(session)
+
     async def session_proxy_target(self, session: Session) -> SessionProxyTarget | None:
         child = self._for(session)
         resolve = getattr(child, "session_proxy_target", None)

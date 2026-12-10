@@ -840,6 +840,18 @@ class PodManager(ABC):
         """
         return None
 
+    async def server_broker_target(self, session: Session) -> SessionProxyTarget | None:
+        """Where Forge's own background work reads the session's broker.
+
+        Forge work with no caller (the notification image worker) carries no user
+        credential, so it cannot go back out through a chat endpoint that sits behind
+        the identity gateway. A manager whose chat endpoint is such a public address
+        returns the broker's in-cluster target here, and raises ``ValueError`` while
+        the session has none. Otherwise this is ``broker_target``: None means the chat
+        endpoint, which then has to be reachable as it is.
+        """
+        return await self.broker_target(session)
+
     def initial_code_endpoint(self, session: Session) -> str | None:
         """Return the deterministic code endpoint before pods are ready, if known."""
         return None
