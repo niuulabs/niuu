@@ -277,6 +277,12 @@ def create_app(
                         notification_attachment_timeout_seconds=(
                             loaded_settings.guild_notification_attachment_timeout_seconds
                         ),
+                        session_file_connect_timeout_seconds=(
+                            loaded_settings.session_file_stream.connect_timeout_seconds
+                        ),
+                        session_file_read_timeout_seconds=(
+                            loaded_settings.session_file_stream.read_timeout_seconds
+                        ),
                     )
                 )
                 app.include_router(

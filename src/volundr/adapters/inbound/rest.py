@@ -20,6 +20,14 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from niuu.adapters.inbound.session_file_stream import (
+    IDENTITY_ENCODING,
+    UpstreamStreamResponse,
+    body_headers,
+    open_stream,
+    read_and_close,
+    stream_timeout,
+)
 from niuu.domain.broker_contract import BROKER_CONTRACT, contract_state
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
@@ -2271,6 +2279,8 @@ def create_router(
     runtime_build: dict | None = None,
     session_status_host: str | None = None,
     runtime_health_timeout: float = 3.0,
+    session_file_connect_timeout: float = 10.0,
+    session_file_read_timeout: float = 60.0,
     history_max_turns: int = 15,
     history_max_bytes: int = 256 * 1024,
     session_participant_service: SessionParticipantService,
@@ -4179,22 +4189,13 @@ def create_router(
             raise HTTPException(403, f"Access denied to session {session_id}")
         return role
 
-    async def _proxy_session_api(
-        request: Request,
-        session_id: UUID,
-        *path_segments: str,
-        timeout: float = 30.0,
-        forward_statuses: frozenset[int] = frozenset(),
-        passthrough_statuses: frozenset[int] = frozenset(),
-        room_role: str | None = None,
-    ) -> httpx.Response:
-        """Call the session broker's ``/api/<path>``; an error answer becomes 502, except
-        the statuses in *forward_statuses*, which reach the caller with the broker's detail,
-        and those in *passthrough_statuses*, whose response is returned for the caller to
-        relay whole (a structured error body).
+    #: Streamed downloads and uploads (LEX-3349): a connect limit and a limit on the
+    #: gap between chunks, never on the whole transfer.
+    session_file_timeout = stream_timeout(
+        connect_seconds=session_file_connect_timeout, read_seconds=session_file_read_timeout
+    )
 
-        *room_role* is the caller's resolved room role, stamped for the broker's own role
-        gate: Forge dials the broker on loopback, where a missing header reads as owner."""
+    async def _session_api_target(session_id: UUID) -> str:
         try:
             _, base_url = await forge.get_session_proxy_target(session_id)
         except LookupError:
@@ -4207,7 +4208,9 @@ def create_router(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Session {session_id} has no active endpoint",
             ) from None
+        return base_url
 
+    def _session_api_headers(request: Request, room_role: str | None) -> dict[str, str]:
         headers: dict[str, str] = {}
         for name in ("authorization", "content-type", "accept"):
             value = request.headers.get(name)
@@ -4215,6 +4218,103 @@ def create_router(
                 headers[name] = value
         if room_role is not None:
             headers[ROOM_ROLE_HEADER] = room_role
+        return headers
+
+    def _session_api_refusal(
+        session_id: UUID,
+        response: httpx.Response,
+        path_segments: tuple[str, ...],
+        forward_statuses: frozenset[int],
+    ) -> HTTPException:
+        """A broker's error answer as the caller sees it: forwarded, or 502."""
+        if response.status_code in forward_statuses:
+            return HTTPException(
+                status_code=response.status_code,
+                detail=_broker_error_detail(response),
+            )
+        logger.warning(
+            "Session API proxy failed for session %s path=%s status=%d",
+            _sanitize_log(session_id),
+            _sanitize_log("/".join(path_segments)),
+            response.status_code,
+        )
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to fetch session API: {response.status_code}",
+        )
+
+    def _session_pod_unreachable(
+        session_id: UUID, path_segments: tuple[str, ...], error: httpx.RequestError
+    ) -> HTTPException:
+        logger.warning(
+            "Session API proxy connection failed for session %s path=%s: %s",
+            _sanitize_log(session_id),
+            _sanitize_log("/".join(path_segments)),
+            _sanitize_log(error),
+        )
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not connect to session pod: {error}",
+        )
+
+    async def _stream_session_api(
+        request: Request,
+        session_id: UUID,
+        *path_segments: str,
+        forward_statuses: frozenset[int] = frozenset(),
+        room_role: str | None = None,
+    ) -> tuple[httpx.Response, httpx.AsyncClient]:
+        """GET the broker's ``/api/<path>`` as a stream (LEX-3349).
+
+        Returns the open 2xx response and its client, for :class:`UpstreamStreamResponse`
+        to relay and close. An error answer maps exactly as in ``_proxy_session_api``;
+        both are closed before it is raised."""
+        base_url = await _session_api_target(session_id)
+        headers = {**_session_api_headers(request, room_role), **IDENTITY_ENCODING}
+        try:
+            proxy_url, routing_headers = _http_proxy_target(
+                _session_proxy_url(base_url, "api", *path_segments)
+            )
+        except httpx.RequestError as e:
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
+        headers.update(routing_headers)
+        client = httpx.AsyncClient(timeout=session_file_timeout, follow_redirects=True)
+        outgoing = client.build_request(
+            "GET",
+            proxy_url,
+            params=list(request.query_params.multi_items()),
+            headers=headers,
+        )
+        try:
+            upstream = await open_stream(client, outgoing)
+        except httpx.RequestError as e:
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
+        if upstream.is_success:
+            return upstream, client
+        try:
+            await read_and_close(upstream, client)
+        except httpx.RequestError as e:
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
+        raise _session_api_refusal(session_id, upstream, path_segments, forward_statuses) from None
+
+    async def _proxy_session_api(
+        request: Request,
+        session_id: UUID,
+        *path_segments: str,
+        timeout: float | httpx.Timeout = 30.0,
+        forward_statuses: frozenset[int] = frozenset(),
+        passthrough_statuses: frozenset[int] = frozenset(),
+        room_role: str | None = None,
+    ) -> httpx.Response:
+        """Call the session broker's ``/api/<path>``; an error answer becomes 502, except
+        the statuses in *forward_statuses*, which reach the caller with the broker's detail,
+        and those in *passthrough_statuses*, whose response is returned for the caller to
+        relay whole (a structured error body).
+
+        *room_role* is the caller's resolved room role, stamped for the broker's own role
+        gate: Forge dials the broker on loopback, where a missing header reads as owner."""
+        base_url = await _session_api_target(session_id)
+        headers = _session_api_headers(request, room_role)
         body = await request.body()
         try:
             proxy_url, routing_headers = _http_proxy_target(
@@ -4234,32 +4334,11 @@ def create_router(
         except httpx.HTTPStatusError as e:
             if e.response.status_code in passthrough_statuses:
                 return e.response
-            if e.response.status_code in forward_statuses:
-                raise HTTPException(
-                    status_code=e.response.status_code,
-                    detail=_broker_error_detail(e.response),
-                ) from None
-            logger.warning(
-                "Session API proxy failed for session %s path=%s status=%d",
-                _sanitize_log(session_id),
-                _sanitize_log("/".join(path_segments)),
-                e.response.status_code,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to fetch session API: {e.response.status_code}",
+            raise _session_api_refusal(
+                session_id, e.response, path_segments, forward_statuses
             ) from None
         except httpx.RequestError as e:
-            logger.warning(
-                "Session API proxy connection failed for session %s path=%s: %s",
-                _sanitize_log(session_id),
-                _sanitize_log("/".join(path_segments)),
-                _sanitize_log(e),
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Could not connect to session pod: {e}",
-            ) from None
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
 
     @router.get("/sessions/{session_id}/files", tags=["Sessions"])
     async def list_session_files(
@@ -4276,15 +4355,19 @@ def create_router(
         request: Request,
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> Response:
-        """Download a file from a live session through the owning Skuld broker."""
-        response = await _proxy_session_api(request, session_id, "files", "download")
-        headers = {}
-        disposition = response.headers.get("content-disposition")
+        """Download a file from a live session through the owning Skuld broker.
+
+        Streamed as it arrives (LEX-3349): no total time limit, no copy in memory."""
+        upstream, client = await _stream_session_api(request, session_id, "files", "download")
+        headers = body_headers(upstream)
+        disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
-            media_type=response.headers.get("content-type", "application/octet-stream"),
+        return UpstreamStreamResponse(
+            upstream,
+            client,
+            label=f"download of session {_sanitize_log(session_id)}",
+            media_type=upstream.headers.get("content-type", "application/octet-stream"),
             headers=headers,
         )
 
@@ -4329,7 +4412,9 @@ def create_router(
         # The live broker serves present-file copies to any room member and resolved
         # links (LEX-2110) to the owner only: it judges by the role Forge resolves here.
         room_role = await _caller_room_role(request, session_id)
-        response = await _proxy_session_api(
+        # Streamed as it arrives (LEX-3349): a session on a slow link sends a large file
+        # for minutes, and the caller gets the bytes as they come.
+        upstream, client = await _stream_session_api(
             request,
             session_id,
             *PRESENTED_FILE_ROUTE,
@@ -4338,16 +4423,19 @@ def create_router(
             room_role=room_role,
         )
         # The live broker's staged copy is just as agent-supplied: the same safety policy.
-        media_type = response.headers.get("content-type", "application/octet-stream")
+        media_type = upstream.headers.get("content-type", "application/octet-stream")
         headers = {
+            **body_headers(upstream),
             "cache-control": PRESENTED_FILE_LIVE_CACHE,
             **presented_file_safety_headers(media_type),
         }
-        disposition = response.headers.get("content-disposition")
+        disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
+        return UpstreamStreamResponse(
+            upstream,
+            client,
+            label=f"presented file {_sanitize_log(file_id)} of session {_sanitize_log(session_id)}",
             media_type=media_type,
             headers=headers,
         )
@@ -4447,7 +4535,9 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Upload one or more files to a live session through the owning Skuld broker."""
-        response = await _proxy_session_api(request, session_id, "files", "upload")
+        response = await _proxy_session_api(
+            request, session_id, "files", "upload", timeout=session_file_timeout
+        )
         payload = response.json()
         return payload if isinstance(payload, dict) else {"entries": []}
 
@@ -4457,7 +4547,9 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Write a file body to a live session through the owning Skuld broker."""
-        response = await _proxy_session_api(request, session_id, "files", "upload")
+        response = await _proxy_session_api(
+            request, session_id, "files", "upload", timeout=session_file_timeout
+        )
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
 

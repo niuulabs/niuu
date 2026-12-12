@@ -27,6 +27,13 @@ from niuu.session_proxy import SessionProxyGuardMissingError, bridge_websocket
 from volundr.adapters.outbound.identity import AllowAllIdentityAdapter
 
 
+def _streamed(mocked) -> httpx.Response:
+    """The broker's answer as the proxy's GET stream receives it (LEX-3349)."""
+    return httpx.Response(
+        mocked.status_code, headers=dict(mocked.headers), stream=httpx.ByteStream(mocked.content)
+    )
+
+
 async def _allow_attach(session_id, user_id, tenant_id, roles) -> bool:
     return True
 
@@ -112,13 +119,15 @@ class TestStandaloneSessionProxyRoutes:
         with patch("httpx.AsyncClient") as mock_client_cls:
             mock_client = AsyncMock()
             mock_client.request = AsyncMock(return_value=mock_response)
+            mock_client.build_request = MagicMock()
+            mock_client.send = AsyncMock(return_value=_streamed(mock_response))
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
             resp = client.get("/s/sess-open/api/conversation/history")
 
         assert resp.status_code == 200
-        request = mock_client.request.await_args
+        request = mock_client.build_request.call_args
         assert request.kwargs["url"] == (
             "http://openshell.openshell.svc.cluster.local:8080/api/conversation/history"
         )
@@ -177,6 +186,8 @@ def _mock_http_client(mock_client_cls) -> AsyncMock:
     response.headers = {"content-type": "application/json"}
     mock_client = AsyncMock()
     mock_client.request = AsyncMock(return_value=response)
+    mock_client.build_request = MagicMock()
+    mock_client.send = AsyncMock(return_value=_streamed(response))
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=False)
     mock_client_cls.return_value = mock_client
@@ -256,7 +267,7 @@ class TestSessionProxyIdentityPolicy:
             )
 
         assert resp.status_code == 200
-        request = mock_client.request.await_args.kwargs
+        request = mock_client.build_request.call_args.kwargs
         assert request["params"] == {"limit": "5"}
         identity = {k: v for k, v in request["headers"].items() if k.startswith("x-auth-")}
         assert identity == {
@@ -312,7 +323,7 @@ class TestHttpProxyAttachGuard:
             resp = TestClient(app).get("/s/sess/api/conversation/history")
 
         assert resp.status_code == 403
-        mock_client.request.assert_not_called()
+        mock_client.build_request.assert_not_called()
 
     def test_owner_allowed(self, tmp_path) -> None:
         seen: list[tuple] = []
@@ -545,7 +556,7 @@ class TestRoomRoleHeader:
             )
 
         assert resp.status_code == 200
-        headers = mock_client.request.await_args.kwargs["headers"]
+        headers = mock_client.build_request.call_args.kwargs["headers"]
         assert headers["x-niuu-room-role"] == "viewer"
 
     def test_http_stamps_viewer_when_no_role_can_be_resolved(self, tmp_path) -> None:
@@ -560,7 +571,7 @@ class TestRoomRoleHeader:
             )
 
         assert resp.status_code == 200
-        headers = mock_client.request.await_args.kwargs["headers"]
+        headers = mock_client.build_request.call_args.kwargs["headers"]
         assert headers["x-niuu-room-role"] == "viewer"
 
 

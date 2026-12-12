@@ -1386,6 +1386,14 @@ config:
   conversationTailGrowth: 2
   # -- Timeout (seconds) for the runtime-version health probe against a session's runtime
   runtimeHealthTimeoutSeconds: 3.0
+  # -- Session downloads, presented files and uploads relayed by Forge (LEX-3349). Bodies
+  # stream with no total limit; these bound connecting and the silence between chunks
+  # (and the wait for an upload's answer).
+  sessionFileStream:
+    # -- Longest wait to connect to the session's gateway or broker
+    connectTimeoutSeconds: 10.0
+    # -- Longest silence between two chunks of a streamed file
+    readTimeoutSeconds: 60.0
   # -- Log level (debug, info, warning, error)
   logLevel: info
   # -- Log format (json, text)

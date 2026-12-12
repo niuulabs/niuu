@@ -1687,6 +1687,8 @@ def create_app(
                 if pod_manager.runtime_backend == "process"
                 else None,
                 runtime_health_timeout=settings.runtime_health_timeout_seconds,
+                session_file_connect_timeout=settings.session_file_stream.connect_timeout_seconds,
+                session_file_read_timeout=settings.session_file_stream.read_timeout_seconds,
                 history_max_turns=settings.conversation_recent_max_turns,
                 history_max_bytes=settings.conversation_recent_max_bytes,
                 session_participant_service=session_participant_service,

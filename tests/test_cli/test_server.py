@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from starlette.testclient import TestClient
@@ -32,6 +33,13 @@ from niuu.ports.embedded_database import ConnectionInfo
 from niuu.ports.plugin import APIRouteDomain
 from niuu.ports.session_proxy import SessionProxyTarget
 from tests.test_cli.conftest import FakePlugin
+
+
+def _streamed(mocked) -> httpx.Response:
+    """The broker's answer as the proxy's GET stream receives it (LEX-3349)."""
+    return httpx.Response(
+        mocked.status_code, headers=dict(mocked.headers), stream=httpx.ByteStream(mocked.content)
+    )
 
 
 class TestSkuldPortRegistry:
@@ -667,6 +675,8 @@ class TestRootServerBuildApp:
         with patch("httpx.AsyncClient") as mock_client_cls:
             mock_client = AsyncMock()
             mock_client.request = AsyncMock(return_value=mock_response)
+            mock_client.build_request = MagicMock()
+            mock_client.send = AsyncMock(return_value=_streamed(mock_response))
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
@@ -699,13 +709,15 @@ class TestRootServerBuildApp:
         with patch("httpx.AsyncClient") as mock_client_cls:
             mock_client = AsyncMock()
             mock_client.request = AsyncMock(return_value=mock_response)
+            mock_client.build_request = MagicMock()
+            mock_client.send = AsyncMock(return_value=_streamed(mock_response))
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
             resp = client.get("/s/sess-open/api/conversation/history")
 
         assert resp.status_code == 200
-        request = mock_client.request.await_args
+        request = mock_client.build_request.call_args
         assert request.kwargs["url"] == (
             "http://openshell.openshell.svc.cluster.local:8080/api/conversation/history"
         )
@@ -724,6 +736,8 @@ class TestRootServerBuildApp:
         with patch("httpx.AsyncClient") as mock_client_cls:
             mock_client = AsyncMock()
             mock_client.request = AsyncMock(side_effect=httpx.ConnectError("Connection refused"))
+            mock_client.build_request = MagicMock()
+            mock_client.send = AsyncMock(side_effect=httpx.ConnectError("Connection refused"))
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client

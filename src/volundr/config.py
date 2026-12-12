@@ -4123,6 +4123,34 @@ class ArtifactsConfig(BaseModel):
     type_names: dict[str, str] = Field(default_factory=_default_artifact_type_names)
 
 
+class SessionFileStreamConfig(BaseModel):
+    """Timeouts for a session's files relayed through Forge (LEX-3349).
+
+    Downloads and presented files stream from the session to the caller as they
+    arrive, so there is no total limit: a 43 MB file at 25 KB/s (a lossy runner
+    link) takes half an hour and still arrives. What is bounded is connecting and
+    the silence between chunks."""
+
+    connect_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        description=(
+            "Longest wait to open the connection to the session's gateway or broker. "
+            "A hit answers 502 before any byte is sent."
+        ),
+    )
+    read_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            "Longest silence between two chunks of a streamed file (and the longest wait "
+            "for a session's answer to an upload, which a buffering gateway only gives "
+            "once the whole body reached the session). A hit before the answer starts is "
+            "a 502; after it started, the transfer ends truncated and a warning is logged."
+        ),
+    )
+
+
 class ProjectsConfig(BaseModel):
     """Storage adapters and bounded checkpoint limits; workflows live in agent skills."""
 
@@ -4303,6 +4331,10 @@ class Settings(BaseSettings):
         le=65535,
         validation_alias=AliasChoices("server_port", "NIUU_SERVER_PORT"),
         description="Port of the shared Niuu host used by local session brokers.",
+    )
+    session_file_stream: SessionFileStreamConfig = Field(
+        default_factory=SessionFileStreamConfig,
+        description="Timeouts for session downloads, presented files and uploads relayed by Forge.",
     )
     tool_result_preview: ToolResultPreviewConfig = Field(
         default_factory=ToolResultPreviewConfig,

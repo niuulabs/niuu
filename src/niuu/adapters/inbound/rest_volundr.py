@@ -7,10 +7,10 @@ import json
 import logging
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any, Literal
-from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 import httpx
@@ -59,6 +59,14 @@ from niuu.adapters.inbound.remote_urls import (
 )
 from niuu.adapters.inbound.remote_urls import (
     forward_websocket_identity_headers as _forward_websocket_headers,
+)
+from niuu.adapters.inbound.session_file_stream import (
+    IDENTITY_ENCODING,
+    EmbeddedPassthroughResponse,
+    UpstreamStreamResponse,
+    body_headers,
+    open_stream,
+    read_and_close,
 )
 from niuu.adapters.inbound.source_health import (
     SOURCE_FAILURES_HEADER,
@@ -1189,6 +1197,44 @@ async def _session_route_guard(connection: HTTPConnection) -> None:
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=refusal)
 
 
+RawHeaders = list[tuple[bytes, bytes]]
+
+
+def body_headers_of(headers: Mapping[str, str]) -> dict[str, str]:
+    """``content-length``/``content-encoding`` of a relayed body (lower-case names)."""
+    return {
+        name: value
+        for name in ("content-length", "content-encoding")
+        if (value := headers.get(name))
+    }
+
+
+def _download_headers(node: Mapping[str, str]) -> dict[str, str]:
+    """A session download keeps its type and disposition."""
+    headers = {"content-type": node.get("content-type") or "application/octet-stream"}
+    if disposition := node.get("content-disposition"):
+        headers["content-disposition"] = disposition
+    return headers
+
+
+def _presented_file_headers(node: Mapping[str, str]) -> dict[str, str]:
+    """Agent-supplied content (judge R16-1): the safety policy is enforced here too,
+    whatever the node sent, and the node's cache policy is kept only when it is one of
+    the two known policies (an old or wrong node's answer is never cached)."""
+    media_type = node.get("content-type") or "application/octet-stream"
+    cache = node.get("cache-control")
+    headers = {
+        "content-type": media_type,
+        "cache-control": (
+            cache if cache in PRESENTED_FILE_CACHE_POLICIES else PRESENTED_FILE_LIVE_CACHE
+        ),
+        **presented_file_safety_headers(media_type),
+    }
+    if disposition := node.get("content-disposition"):
+        headers["content-disposition"] = disposition
+    return headers
+
+
 def create_volundr_router(
     service: InstanceService,
     *,
@@ -1203,6 +1249,8 @@ def create_volundr_router(
     feedless_recheck_seconds: float | None = None,
     session_owner_ttl_seconds: float | None = None,
     notification_attachment_timeout_seconds: float = 90.0,
+    session_file_connect_timeout_seconds: float = 10.0,
+    session_file_read_timeout_seconds: float = 60.0,
 ) -> APIRouter:
     """Create a registry-aware Forge runtime router.
 
@@ -1210,7 +1258,9 @@ def create_volundr_router(
     own public origin, served at ``GET /guild`` with the node it fronts.
     ``notification_attachment_timeout_seconds`` bounds the calls that stage
     attachments on a node (it copies url attachments first) and each read of an
-    attachment streamed back from one.
+    attachment streamed back from one. ``session_file_*_timeout_seconds`` bound a
+    session download or presented file streamed from a remote node: connecting, and
+    the gap between chunks (no total limit, LEX-3349).
     """
     router = APIRouter(
         prefix="/api/v1/forge",
@@ -5218,6 +5268,88 @@ def create_volundr_router(
             embedded_app=embedded_forge_app,
         )
 
+    async def _stream_session_file(
+        request: Request,
+        principal: Principal,
+        session_id: str,
+        *,
+        path: str,
+        success_headers: Callable[[Mapping[str, str]], dict[str, str]],
+    ) -> Response:
+        """GET a session file from the owning node, streamed as it arrives (LEX-3349).
+
+        The embedded Forge runs with this request's own ``receive``/``send`` (no copy in
+        memory; its error answers reach the caller as it wrote them). A remote node is
+        read with an httpx stream: an error answer maps as ``_ensure_remote_success``
+        does, a 2xx is relayed with *success_headers* of the node's headers.
+        """
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        accept = {"accept": value} if (value := request.headers.get("accept")) else {}
+        query = urlencode(_query_params(request)).encode()
+        if _uses_embedded_transport(instance):
+            if embedded_forge_app is None:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Embedded Forge target is not available in this process",
+                )
+
+            def adjust(status_code: int, raw: list[tuple[bytes, bytes]]) -> RawHeaders:
+                if status_code >= 400:
+                    return raw
+                given = {name.decode().lower(): value.decode() for name, value in raw}
+                kept = {**body_headers_of(given), **success_headers(given)}
+                return [(name.encode(), value.encode()) for name, value in kept.items()]
+
+            return EmbeddedPassthroughResponse(
+                embedded_forge_app,
+                method="GET",
+                path=f"/api/v1/forge{path}",
+                query_string=query,
+                headers={**_forward_local_headers(request), **accept},
+                client=request.scope.get("client"),
+                on_start=adjust,
+            )
+        if presented_session_claims(request) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=LOCAL_NODE_ONLY_DETAIL.format(instance_id=instance.id),
+            )
+        try:
+            url = build_remote_url(instance.base_url, "/api/v1/forge", path)
+            # httpx's read timeout is the gap between chunks: no total limit.
+            client = await build_guild_httpx_client(
+                instance,
+                dial_url=instance.base_url,
+                timeout_seconds=session_file_read_timeout_seconds,
+                connect_timeout_seconds=session_file_connect_timeout_seconds,
+            )
+        except (ValueError, GuildTransportError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        outgoing = client.build_request(
+            "GET",
+            url,
+            params=_query_params(request),
+            headers={**_forward_headers(request), **accept, **IDENTITY_ENCODING},
+        )
+        try:
+            upstream = await open_stream(client, outgoing)
+            if not upstream.is_success:
+                await read_and_close(upstream, client)
+        except httpx.RequestError as exc:
+            raise HTTPException(
+                status_code=502, detail=f"the node did not answer ({type(exc).__name__})"
+            ) from exc
+        _ensure_remote_success(upstream)
+        return UpstreamStreamResponse(
+            upstream,
+            client,
+            label=f"{path} from node {instance.id}",
+            headers={**body_headers(upstream), **success_headers(upstream.headers)},
+            media_type=upstream.headers.get("content-type", "application/octet-stream"),
+        )
+
     @router.get("/sessions/{session_id}/files")
     async def list_session_files(
         request: Request,
@@ -5241,22 +5373,12 @@ def create_volundr_router(
         session_id: str = Path(description="Volundr session identifier"),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
-        response = await _proxy_session_file_api(
+        return await _stream_session_file(
             request,
             principal,
             session_id,
-            method="GET",
             path=f"/sessions/{session_id}/files/download",
-        )
-        _ensure_remote_success(response)
-        headers: dict[str, str] = {}
-        disposition = response.headers.get("content-disposition")
-        if disposition:
-            headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
-            media_type=response.headers.get("content-type", "application/octet-stream"),
-            headers=headers,
+            success_headers=_download_headers,
         )
 
     @router.post("/sessions/{session_id}/files/resolve")
@@ -5311,32 +5433,12 @@ def create_volundr_router(
         file_id: str = Path(description="Opaque presented-file id (present-file command)"),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
-        response = await _proxy_session_file_api(
+        return await _stream_session_file(
             request,
             principal,
             session_id,
-            method="GET",
             path=f"/sessions/{session_id}/files/presented/{file_id}",
-        )
-        _ensure_remote_success(response)
-        # Agent-supplied content (judge R16-1): the safety policy is enforced here too, whatever
-        # the node sent, and the node's cache policy is kept (never cached when it sent none).
-        cache = response.headers.get("cache-control")
-        media_type = response.headers.get("content-type", "application/octet-stream")
-        headers: dict[str, str] = {
-            # Only the two known policies pass; anything else (an old or wrong node) isn't cached.
-            "cache-control": (
-                cache if cache in PRESENTED_FILE_CACHE_POLICIES else PRESENTED_FILE_LIVE_CACHE
-            ),
-            **presented_file_safety_headers(media_type),
-        }
-        disposition = response.headers.get("content-disposition")
-        if disposition:
-            headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
-            media_type=response.headers.get("content-type", "application/octet-stream"),
-            headers=headers,
+            success_headers=_presented_file_headers,
         )
 
     @router.put("/sessions/{session_id}/files/presented/{file_id}")

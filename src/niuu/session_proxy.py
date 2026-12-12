@@ -16,6 +16,12 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket
 from starlette.responses import JSONResponse, Response
 
 from identity.adapters.http_auth import extract_principal
+from niuu.adapters.inbound.session_file_stream import (
+    UpstreamStreamResponse,
+    end_to_end_headers,
+    open_stream,
+    read_and_close,
+)
 from niuu.config import NiuuSettings
 from niuu.domain.models import Principal
 from niuu.domain.session_endpoint import BROKER_UNAVAILABLE_HEADER
@@ -33,6 +39,42 @@ def _log_broker_failure(session_id: str, method: str, path: str, reason: str, de
     """One line saying why a proxied read to a session broker failed (LEX-1847)."""
     logger.warning(
         "Session %s broker failed %s %s: %s (%s)", session_id, method, path, reason, detail
+    )
+
+
+def _broker_timeout(session_id: str, method: str, path: str, exc: Exception) -> JSONResponse:
+    _log_broker_failure(
+        session_id,
+        method,
+        path,
+        f"no answer within {PROXY_READ_TIMEOUT_SECONDS:g} s",
+        type(exc).__name__,
+    )
+    return JSONResponse(
+        {"detail": "Skuld broker did not answer in time"},
+        status_code=504,
+        headers={BROKER_UNAVAILABLE_HEADER: "timeout"},
+    )
+
+
+def _broker_unreachable(session_id: str, method: str, path: str, exc: Exception) -> JSONResponse:
+    _log_broker_failure(session_id, method, path, "could not connect", str(exc))
+    return JSONResponse(
+        {"detail": "Skuld broker not ready"},
+        status_code=502,
+        headers={BROKER_UNAVAILABLE_HEADER: "connect"},
+    )
+
+
+def _broker_transport_failed(
+    session_id: str, method: str, path: str, exc: Exception
+) -> JSONResponse:
+    # A broker that dropped mid-response (crash, protocol error): name it too.
+    _log_broker_failure(session_id, method, path, "transport failed", repr(exc))
+    return JSONResponse(
+        {"detail": "Skuld broker connection failed"},
+        status_code=502,
+        headers={BROKER_UNAVAILABLE_HEADER: "transport"},
     )
 
 
@@ -880,6 +922,50 @@ def register_session_proxy_routes(app: FastAPI, skuld_reg: SkuldPortRegistry) ->
             headers["Host"] = service_host
         body = await request.body()
 
+        # A GET's answer streams (LEX-3349): a session on a slow link sends a large file
+        # for minutes, and buffering it here made the caller's wait for headers a
+        # whole-file time limit. PROXY_READ_TIMEOUT_SECONDS bounds the gap between chunks.
+        if request.method == "GET":
+            client = httpx.AsyncClient(timeout=PROXY_READ_TIMEOUT_SECONDS)
+            outgoing = client.build_request(
+                method="GET",
+                url=url,
+                params=params,
+                headers=headers,
+                content=body if body else None,
+            )
+            try:
+                streamed = await open_stream(client, outgoing)
+            except httpx.TimeoutException as exc:
+                return _broker_timeout(session_id, request.method, proxy_path, exc)
+            except httpx.ConnectError as exc:
+                return _broker_unreachable(session_id, request.method, proxy_path, exc)
+            except httpx.TransportError as exc:
+                return _broker_transport_failed(session_id, request.method, proxy_path, exc)
+            if streamed.status_code < 500:
+                return UpstreamStreamResponse(
+                    streamed,
+                    client,
+                    label=f"session {session_id} broker GET {proxy_path}",
+                    headers=end_to_end_headers(streamed),
+                )
+            try:
+                await read_and_close(streamed, client)
+            except httpx.TransportError as exc:
+                return _broker_transport_failed(session_id, request.method, proxy_path, exc)
+            _log_broker_failure(
+                session_id,
+                request.method,
+                proxy_path,
+                f"broker answered {streamed.status_code}",
+                _broker_detail(streamed),
+            )
+            return Response(
+                content=streamed.content,
+                status_code=streamed.status_code,
+                headers=dict(streamed.headers),
+            )
+
         try:
             async with httpx.AsyncClient(timeout=PROXY_READ_TIMEOUT_SECONDS) as client:
                 resp = await client.request(
@@ -903,37 +989,11 @@ def register_session_proxy_routes(app: FastAPI, skuld_reg: SkuldPortRegistry) ->
                 headers=dict(resp.headers),
             )
         except httpx.TimeoutException as exc:
-            _log_broker_failure(
-                session_id,
-                request.method,
-                proxy_path,
-                f"no answer within {PROXY_READ_TIMEOUT_SECONDS:g} s",
-                type(exc).__name__,
-            )
-            return JSONResponse(
-                {"detail": "Skuld broker did not answer in time"},
-                status_code=504,
-                headers={BROKER_UNAVAILABLE_HEADER: "timeout"},
-            )
+            return _broker_timeout(session_id, request.method, proxy_path, exc)
         except httpx.ConnectError as exc:
-            _log_broker_failure(
-                session_id, request.method, proxy_path, "could not connect", str(exc)
-            )
-            return JSONResponse(
-                {"detail": "Skuld broker not ready"},
-                status_code=502,
-                headers={BROKER_UNAVAILABLE_HEADER: "connect"},
-            )
+            return _broker_unreachable(session_id, request.method, proxy_path, exc)
         except httpx.TransportError as exc:
-            # A broker that dropped mid-response (crash, protocol error): name it too.
-            _log_broker_failure(
-                session_id, request.method, proxy_path, "transport failed", repr(exc)
-            )
-            return JSONResponse(
-                {"detail": "Skuld broker connection failed"},
-                status_code=502,
-                headers={BROKER_UNAVAILABLE_HEADER: "transport"},
-            )
+            return _broker_transport_failed(session_id, request.method, proxy_path, exc)
 
     @app.get("/s/{session_id}/health", include_in_schema=False)
     async def skuld_health_proxy(request: Request, session_id: str) -> Response:

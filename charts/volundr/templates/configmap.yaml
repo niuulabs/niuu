@@ -47,6 +47,9 @@ data:
     conversation_tail_initial_frames: {{ .Values.config.conversationTailInitialFrames | default 2000 }}
     conversation_tail_growth: {{ .Values.config.conversationTailGrowth | default 2 }}
     runtime_health_timeout_seconds: {{ .Values.config.runtimeHealthTimeoutSeconds | default 3.0 }}
+    session_file_stream:
+      connect_timeout_seconds: {{ .Values.config.sessionFileStream.connectTimeoutSeconds | default 10.0 }}
+      read_timeout_seconds: {{ .Values.config.sessionFileStream.readTimeoutSeconds | default 60.0 }}
     preview_cache_dir: {{ .Values.previewCache.mountPath | default "/volundr/preview-cache" | quote }}
     {{- with .Values.previewCache.edges }}
     tool_result_preview: {{ toJson . }}
