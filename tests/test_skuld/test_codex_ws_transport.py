@@ -3712,6 +3712,14 @@ class TestReasoningEffort:
         for effort in ("high", "xhigh", "ultra"):
             assert _normalize_codex_effort(effort, "gpt-6.2-astra") == effort
 
+    def test_effort_helpers_recognize_gpt_6_3_astra(self) -> None:
+        # Codex 0.177.3's bundled metadata lists low..max plus ultra for GPT-6.3 Astra,
+        # so a Forge session may ask for high, xhigh or ultra.
+        assert _model_supports_ultra("gpt-6.3-astra") is True
+        assert _codex_effort_for_model("gpt-6.3-astra") == "ultra"
+        for effort in ("high", "xhigh", "ultra"):
+            assert _normalize_codex_effort(effort, "gpt-6.3-astra") == effort
+
     def test_effort_helpers_recognize_gpt_6_2_sol(self) -> None:
         # Codex 0.172.0's bundled metadata lists low..max plus ultra for GPT-6.2 Sol.
         assert _model_supports_ultra("gpt-6.2-sol") is True

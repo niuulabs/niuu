@@ -119,6 +119,7 @@ class TestBifrostConfig:
         assert sol.session_definition == "skuldCodex"
         openai_ids = [m.id for m in models if m.session_definition == "skuldCodex"]
         assert openai_ids == [
+            "gpt-6.3-astra",
             "gpt-6.2-astra",
             "gpt-6-astra",
             "gpt-6.2-sol",
@@ -145,6 +146,17 @@ class TestBifrostConfig:
         assert luna.tier == ManagedModelTier.BALANCED
         assert luna.effort_levels == ["low", "medium", "high", "xhigh", "max"]
         assert sol.default_effort == luna.default_effort == "xhigh"
+
+    def test_gpt_6_3_astra_offers_high_xhigh_and_ultra(self):
+        # Codex 0.177.3's bundled metadata lists low..max plus ultra for GPT-6.3 Astra.
+        from bifrost.config import _default_models
+
+        astra = next(m for m in _default_models() if m.id == "gpt-6.3-astra")
+        assert astra.name == "GPT-6.3 Astra"
+        assert astra.session_definition == "skuldCodex"
+        assert astra.effort_levels == ["low", "medium", "high", "xhigh", "max", "ultra"]
+        assert astra.default_effort == "xhigh"
+        assert astra.cost_per_million_tokens == 40.0
 
     def test_gpt_6_2_astra_offers_high_xhigh_and_ultra(self):
         from bifrost.config import _default_models

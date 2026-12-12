@@ -152,6 +152,23 @@ describe('QuickLaunch', () => {
       ),
     );
   });
+  it('offers GPT-6.3 Astra for Codex at ultra effort', async () => {
+    const { startSession } = setup();
+    await ready();
+    fireEvent.click(screen.getByRole('button', { name: /Codex.*OpenAI/ }));
+    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gpt-6.3-astra' } });
+    fireEvent.change(screen.getByLabelText('Effort'), { target: { value: 'ultra' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Launch Codex' }));
+    await waitFor(() =>
+      expect(startSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          definition: 'skuldCodex',
+          model: 'gpt-6.3-astra',
+          workloadConfig: { reasoningEffort: 'ultra' },
+        }),
+      ),
+    );
+  });
   it('offers GPT-6.2 Astra for Codex at extra-high effort', async () => {
     const { startSession } = setup();
     await ready();
