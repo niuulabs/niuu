@@ -569,8 +569,11 @@ class NiuuSettings(BaseSettings):
     without depending on ``volundr.config.Settings``.
     """
 
+    # No ``yaml_file`` here: it would be fixed when this module is imported, before the
+    # CLI's ``--config``/``--home`` set NIUU_CONFIG. The path is resolved each time the
+    # settings are built (``settings_customise_sources``), as volundr.config.Settings
+    # does, so every hop reads the same file (LEX-3349).
     model_config = SettingsConfigDict(
-        yaml_file=_config_paths(),
         yaml_file_encoding="utf-8",
         env_nested_delimiter="__",
         extra="ignore",
@@ -615,5 +618,5 @@ class NiuuSettings(BaseSettings):
         return (
             init_settings,
             env_settings,
-            YamlConfigSettingsSource(settings_cls),
+            YamlConfigSettingsSource(settings_cls, yaml_file=_config_paths()),
         )

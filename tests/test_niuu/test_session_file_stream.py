@@ -121,12 +121,29 @@ async def test_gateway_mid_body_stall_truncates_with_one_warning(tmp_path, caplo
     assert len([r for r in caplog.records if "broke after" in r.getMessage()]) == 1
 
 
-async def test_gateway_no_answer_in_time_is_still_504(tmp_path, monkeypatch) -> None:
+async def test_gateway_no_answer_in_time_is_still_504(tmp_path, monkeypatch, caplog) -> None:
     monkeypatch.setattr(session_proxy, "PROXY_READ_TIMEOUT_SECONDS", 0.4)
     async with slow_server(SlowBody(chunks=[b"x"], stall_before_headers=2.0)) as server:
-        out = await drive_asgi(_gateway(tmp_path, server.port), "/s/sess/api/files")
+        with caplog.at_level(logging.WARNING):
+            out = await drive_asgi(_gateway(tmp_path, server.port), "/s/sess/api/files")
     assert out.status == 504
     assert out.headers["x-niuu-broker-unavailable"] == "timeout"
+    assert any("no answer within 0.4 s" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("exc", "named"),
+    [
+        (httpx.ConnectTimeout("x"), "could not connect within 10 s"),
+        (httpx.PoolTimeout("x"), "no free connection within 10 s"),
+        (httpx.WriteTimeout("x"), "could not send within 60 s"),
+        (httpx.ReadTimeout("x"), "no answer within 60 s"),
+    ],
+)
+def test_the_504_log_names_the_limit_that_fired(exc, named) -> None:
+    """Review r2: a connect timeout on a file route was logged as the 60 s read limit."""
+    timeout = stream_timeout(connect_seconds=10, read_seconds=60)
+    assert session_proxy._fired_limit(exc, timeout) == named
 
 
 async def test_gateway_broker_5xx_is_still_relayed_whole(tmp_path) -> None:
@@ -225,6 +242,26 @@ async def test_gateway_decoded_5xx_body_drops_the_wire_encoding(tmp_path) -> Non
     assert out.body == plain
     assert "content-encoding" not in out.headers
     assert out.headers["content-length"] == str(len(plain))
+
+
+async def test_gateway_keeps_a_coding_httpx_did_not_decode(tmp_path) -> None:
+    """Review r2: only a coding httpx decoded loses its label. A br body (no Brotli
+    decoder here) is relayed as received, still labelled br, with its own length."""
+    from httpx._decoders import SUPPORTED_DECODERS
+
+    assert "br" not in SUPPORTED_DECODERS  # this case is what the test is about
+    opaque = bytes(range(40))
+    body = SlowBody(
+        chunks=[opaque],
+        status=503,
+        headers={"content-type": "application/json", "content-encoding": "br"},
+    )
+    async with slow_server(body) as server:
+        out = await drive_asgi(_gateway(tmp_path, server.port), "/s/sess/api/files")
+    assert out.status == 503
+    assert out.body == opaque
+    assert out.headers["content-encoding"] == "br"
+    assert out.headers["content-length"] == str(len(opaque))
 
 
 async def test_gateway_drops_headers_the_connection_header_names(tmp_path) -> None:
@@ -574,28 +611,43 @@ async def test_facade_remote_upload_waits_the_configured_gap(
 
 
 def test_the_gateway_reads_the_shared_session_file_stream_key(tmp_path, monkeypatch) -> None:
-    """One ``session_file_stream`` key in the platform config times every hop."""
+    """One ``session_file_stream`` key in the platform config times every hop.
+
+    Review r2: NIUU_CONFIG is set here only after ``niuu.config`` was imported (at
+    the top of this module), as the CLI's ``--config``/``--home`` set it. The settings
+    used to fix their file at import, so in mini mode the gateway read another file
+    (or none) and kept the 60 s default while Forge used the configured value."""
+    import niuu.config
+
+    assert niuu.config.NiuuSettings is NiuuSettings  # imported before NIUU_CONFIG is set
     config = tmp_path / "config.yaml"
     config.write_text(
-        "session_file_stream:\n  connect_timeout_seconds: 7\n  read_timeout_seconds: 90\n"
+        "session_file_stream:\n"
+        "  connect_timeout_seconds: 7\n"
+        "  read_timeout_seconds: 95\n"
+        "host:\n"
+        "  cors_origins: [https://forge.example]\n"
     )
     monkeypatch.setenv("NIUU_CONFIG", str(config))
-    # NiuuSettings resolves NIUU_CONFIG at import (the live units set it in their
-    # environment, so it is there by then); point the imported class at the file.
-    monkeypatch.setitem(NiuuSettings.model_config, "yaml_file", [config])
     from volundr.config import Settings
 
-    niuu = NiuuSettings().session_file_stream
+    settings = NiuuSettings()
+    niuu = settings.session_file_stream
     forge = Settings().session_file_stream
-    assert (niuu.connect_timeout_seconds, niuu.read_timeout_seconds) == (7, 90)
-    assert (forge.connect_timeout_seconds, forge.read_timeout_seconds) == (7, 90)
+    assert (niuu.connect_timeout_seconds, niuu.read_timeout_seconds) == (7, 95)
+    assert (forge.connect_timeout_seconds, forge.read_timeout_seconds) == (7, 95)
+    # The other sections of the same file arrive the same way.
+    assert settings.host.cors_origins == ["https://forge.example"]
 
 
 async def test_open_stream_closes_the_client_when_the_request_cannot_be_built() -> None:
+    from niuu.adapters.inbound import session_file_stream
+
     client = httpx.AsyncClient()
     with pytest.raises(httpx.InvalidURL):
         await open_stream(client, "GET", "http://[::1/x")
     assert client.is_closed
+    assert not session_file_stream._CLOSING  # the held close finished and let go
 
 
 def _slow_closing_upstream(released: asyncio.Event) -> httpx.Response:

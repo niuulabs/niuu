@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from typing import Any
 
 import anyio
 import httpx
+from httpx._decoders import SUPPORTED_DECODERS  # what .content is decoded with
 from starlette.responses import Response, StreamingResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -86,14 +87,19 @@ def end_to_end_headers(upstream: httpx.Response) -> dict[str, str]:
 
 
 def decoded_body_headers(upstream: httpx.Response) -> dict[str, str]:
-    """The end-to-end headers of a body httpx already read and decoded.
+    """The end-to-end headers of a body httpx already read (``.content``).
 
-    ``content-encoding`` and ``content-length`` described the bytes on the wire, not
-    the decoded ``.content`` relayed: both go, and the response sets its own length."""
+    ``content-length`` described the bytes on the wire and goes (the response sets its
+    own). ``content-encoding`` goes only when httpx decoded every coding it lists; a
+    coding httpx cannot decode (br, zstd without their packages) is passed through
+    as received, so it keeps its label."""
+    codings = upstream.headers.get_list("content-encoding", split_commas=True)
+    decoded = all(coding.strip().lower() in SUPPORTED_DECODERS for coding in codings)
+    dropped = {"content-length", "content-encoding"} if decoded else {"content-length"}
     return {
         name: value
         for name, value in end_to_end_headers(upstream).items()
-        if name.lower() not in {"content-encoding", "content-length"}
+        if name.lower() not in dropped
     }
 
 
@@ -111,8 +117,7 @@ async def open_stream(
         outgoing = client.build_request(method, url, **request_kwargs)
         return await client.send(outgoing, stream=True)
     except BaseException:
-        with anyio.CancelScope(shield=True):
-            await asyncio.shield(asyncio.ensure_future(client.aclose()))
+        await _finish_closing(client.aclose())
         raise
 
 
@@ -128,17 +133,23 @@ async def _close_both(upstream: httpx.Response, client: httpx.AsyncClient) -> No
         await client.aclose()
 
 
-async def close_stream(upstream: httpx.Response, client: httpx.AsyncClient) -> None:
-    """Close *upstream* and then *client*, the client even if the first close fails.
+async def _finish_closing(close: Coroutine[Any, Any, None]) -> None:
+    """Run *close* so that no cancellation stops it half-way (review r1).
 
-    A cancellation cannot stop it half-way (review r1): an anyio cancel scope (the
-    server's disconnect handling) waits for it, and a task cancelled outright (a
-    server shutting down) leaves it to finish in its own task."""
-    closing = asyncio.ensure_future(_close_both(upstream, client))
+    An anyio cancel scope (the server's disconnect handling) waits for it; a task
+    cancelled outright (a server shutting down) leaves it to finish in its own task,
+    held in ``_CLOSING`` until done."""
+    closing = asyncio.ensure_future(close)
     _CLOSING.add(closing)
     closing.add_done_callback(_CLOSING.discard)
     with anyio.CancelScope(shield=True):
         await asyncio.shield(closing)
+
+
+async def close_stream(upstream: httpx.Response, client: httpx.AsyncClient) -> None:
+    """Close *upstream* and then *client*, the client even if the first close fails,
+    and never stopped half-way by a cancellation."""
+    await _finish_closing(_close_both(upstream, client))
 
 
 async def read_and_close(upstream: httpx.Response, client: httpx.AsyncClient) -> None:

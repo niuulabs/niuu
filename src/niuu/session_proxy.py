@@ -58,16 +58,21 @@ def _log_broker_failure(session_id: str, method: str, path: str, reason: str, de
     )
 
 
+def _fired_limit(exc: Exception, timeout: httpx.Timeout) -> str:
+    """Which limit of *timeout* *exc* hit, named for the log (review r2)."""
+    if isinstance(exc, httpx.ConnectTimeout):
+        return f"could not connect within {timeout.connect:g} s"
+    if isinstance(exc, httpx.PoolTimeout):
+        return f"no free connection within {timeout.pool:g} s"
+    if isinstance(exc, httpx.WriteTimeout):
+        return f"could not send within {timeout.write:g} s"
+    return f"no answer within {timeout.read:g} s"
+
+
 def _broker_timeout(
-    session_id: str, method: str, path: str, exc: Exception, *, limit_seconds: float
+    session_id: str, method: str, path: str, exc: Exception, *, timeout: httpx.Timeout
 ) -> JSONResponse:
-    _log_broker_failure(
-        session_id,
-        method,
-        path,
-        f"no answer within {limit_seconds:g} s",
-        type(exc).__name__,
-    )
+    _log_broker_failure(session_id, method, path, _fired_limit(exc, timeout), type(exc).__name__)
     return JSONResponse(
         {"detail": "Skuld broker did not answer in time"},
         status_code=504,
@@ -957,8 +962,7 @@ def register_session_proxy_routes(
         # A session's files are timed by ``session_file_stream`` (a gap between chunks,
         # no total); every other call keeps the short limit.
         file_route = _is_file_body_route(request.method, unquoted_path)
-        timeout = file_timeout if file_route else PROXY_READ_TIMEOUT_SECONDS
-        limit = file_stream.read_timeout_seconds if file_route else PROXY_READ_TIMEOUT_SECONDS
+        timeout = file_timeout if file_route else httpx.Timeout(PROXY_READ_TIMEOUT_SECONDS)
         request_kwargs = {"params": params, "headers": headers, "content": body or None}
 
         # A GET's answer streams (LEX-3349): a session on a slow link sends a large file
@@ -969,9 +973,7 @@ def register_session_proxy_routes(
             try:
                 streamed = await open_stream(client, "GET", url, **request_kwargs)
             except httpx.TimeoutException as exc:
-                return _broker_timeout(
-                    session_id, request.method, proxy_path, exc, limit_seconds=limit
-                )
+                return _broker_timeout(session_id, request.method, proxy_path, exc, timeout=timeout)
             except httpx.ConnectError as exc:
                 return _broker_unreachable(session_id, request.method, proxy_path, exc)
             except httpx.TransportError as exc:
@@ -986,9 +988,7 @@ def register_session_proxy_routes(
             try:
                 await read_and_close(streamed, client)
             except httpx.TimeoutException as exc:
-                return _broker_timeout(
-                    session_id, request.method, proxy_path, exc, limit_seconds=limit
-                )
+                return _broker_timeout(session_id, request.method, proxy_path, exc, timeout=timeout)
             except httpx.TransportError as exc:
                 return _broker_transport_failed(session_id, request.method, proxy_path, exc)
             _log_broker_failure(
@@ -1021,7 +1021,7 @@ def register_session_proxy_routes(
                 headers=decoded_body_headers(resp),
             )
         except httpx.TimeoutException as exc:
-            return _broker_timeout(session_id, request.method, proxy_path, exc, limit_seconds=limit)
+            return _broker_timeout(session_id, request.method, proxy_path, exc, timeout=timeout)
         except httpx.ConnectError as exc:
             return _broker_unreachable(session_id, request.method, proxy_path, exc)
         except httpx.TransportError as exc:
