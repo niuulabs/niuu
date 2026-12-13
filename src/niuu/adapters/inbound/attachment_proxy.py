@@ -18,7 +18,9 @@ from typing import Any
 import httpx
 from fastapi import HTTPException, status
 from starlette.responses import Response, StreamingResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp
+
+from niuu.adapters.inbound.session_file_stream import EmbeddedPassthroughResponse
 
 #: Request headers forwarded to the node beside the identity headers.
 FORWARDED_REQUEST_HEADERS = ("range", "if-range", "if-none-match")
@@ -47,7 +49,7 @@ def forwarded_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return {name: value for name in FORWARDED_REQUEST_HEADERS if (value := headers.get(name))}
 
 
-class EmbeddedAttachmentResponse(Response):
+class EmbeddedAttachmentResponse(EmbeddedPassthroughResponse):
     """Runs the embedded node's route with the facade's ``send``: a pure pass-through."""
 
     def __init__(
@@ -58,28 +60,7 @@ class EmbeddedAttachmentResponse(Response):
         headers: Mapping[str, str],
         client: Any = None,
     ) -> None:
-        # Response.__init__ is not called: this response writes nothing of its own.
-        self._app = app
-        self._scope: Scope = {
-            "type": "http",
-            "asgi": {"version": "3.0", "spec_version": "2.3"},
-            "http_version": "1.1",
-            "method": "GET",
-            "scheme": "http",
-            "server": ("embedded.local", 80),
-            "client": client,
-            "root_path": "",
-            "path": path,
-            "raw_path": path.encode(),
-            "query_string": b"",
-            "headers": [(b"host", b"embedded.local")]
-            + [(name.lower().encode(), value.encode()) for name, value in headers.items()],
-            "extensions": {},
-        }
-        self.background = None
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self._app(self._scope, receive, send)
+        super().__init__(app, method="GET", path=path, headers=headers, client=client)
 
 
 async def stream_remote_attachment(

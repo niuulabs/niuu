@@ -9,6 +9,7 @@ whole-file time limit. The Guild facade in front of Forge buffered the same way.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import logging
 from unittest.mock import AsyncMock
 
@@ -23,11 +24,23 @@ from identity.adapters.identity import AllowAllIdentityAdapter
 from niuu.adapters.inbound.rest_volundr import create_volundr_router
 from niuu.adapters.inbound.session_file_stream import (
     EmbeddedPassthroughResponse,
+    UpstreamStreamResponse,
+    close_stream,
+    open_stream,
+    relay_stream,
     stream_timeout,
 )
 from niuu.app import SkuldPortRegistry, register_session_proxy_routes
-from tests.support.slow_http import SlowBody, drive_asgi, slow_server, synthetic_chunks
-from tests.test_niuu.test_rest_volundr import StubInstanceService, _instance
+from niuu.config import NiuuSettings, SessionFileStreamConfig
+from tests.support.guild_instances import StubInstanceService
+from tests.support.guild_instances import make_instance as _instance
+from tests.support.slow_http import (
+    SlowBody,
+    drive_asgi,
+    refusing_port,
+    slow_server,
+    synthetic_chunks,
+)
 
 FID = "pf_" + "c" * 32
 SID = "00000000-0000-4000-8000-000000000001"
@@ -39,20 +52,36 @@ async def _allow(*_args) -> bool:
     return True
 
 
-def _gateway(tmp_path, port: int) -> FastAPI:
+def _gateway(tmp_path, port: int, *, file_read: float = 1.0) -> FastAPI:
     reg = SkuldPortRegistry(state_file=tmp_path / "forge-state.json", dev_identity=True)
     reg.set_ownership_guard(_allow)
     reg.register("sess", port)
     app = FastAPI()
-    register_session_proxy_routes(app, reg)
+    register_session_proxy_routes(
+        app,
+        reg,
+        session_file_stream=SessionFileStreamConfig(
+            connect_timeout_seconds=1.0, read_timeout_seconds=file_read
+        ),
+    )
     return app
+
+
+def _remote_owner(monkeypatch, port: int):
+    remote = _instance("node", base_url=f"http://127.0.0.1:{port}", is_default=True)
+
+    async def owner(*_args, **_kwargs):
+        return remote, {}
+
+    monkeypatch.setattr(rest_volundr, "_find_session_owner_anywhere", owner)
+    return remote
 
 
 # ----------------------------------------------------------------------- the gateway
 
 
-async def test_gateway_streams_a_slow_get_past_its_read_timeout(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(session_proxy, "PROXY_READ_TIMEOUT_SECONDS", 0.3)
+async def test_gateway_streams_a_slow_get_past_its_read_timeout(tmp_path) -> None:
+    """20 chunks 50 ms apart against a 1 s gap limit: the file streams, never buffered."""
     chunks = synthetic_chunks(MB, MB // 20)
     async with slow_server(SlowBody(chunks=chunks, gap=0.05)) as server:
         first_while_sending: list[bool] = []
@@ -76,13 +105,13 @@ async def test_gateway_streams_a_slow_get_past_its_read_timeout(tmp_path, monkey
     assert len(out.chunks) > 1
 
 
-async def test_gateway_mid_body_stall_truncates_with_one_warning(tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(session_proxy, "PROXY_READ_TIMEOUT_SECONDS", 0.2)
+async def test_gateway_mid_body_stall_truncates_with_one_warning(tmp_path, caplog):
     chunks = synthetic_chunks(48 * 1024, 16 * 1024)
     async with slow_server(SlowBody(chunks=chunks, stall_after=1)) as server:
         with caplog.at_level(logging.WARNING):
             out = await drive_asgi(
-                _gateway(tmp_path, server.port), f"/s/sess/api/files/presented/{FID}"
+                _gateway(tmp_path, server.port, file_read=0.4),
+                f"/s/sess/api/files/presented/{FID}",
             )
         await asyncio.wait_for(server.peer_closed.wait(), timeout=2)
 
@@ -93,8 +122,8 @@ async def test_gateway_mid_body_stall_truncates_with_one_warning(tmp_path, monke
 
 
 async def test_gateway_no_answer_in_time_is_still_504(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(session_proxy, "PROXY_READ_TIMEOUT_SECONDS", 0.2)
-    async with slow_server(SlowBody(chunks=[b"x"], stall_before_headers=1.0)) as server:
+    monkeypatch.setattr(session_proxy, "PROXY_READ_TIMEOUT_SECONDS", 0.4)
+    async with slow_server(SlowBody(chunks=[b"x"], stall_before_headers=2.0)) as server:
         out = await drive_asgi(_gateway(tmp_path, server.port), "/s/sess/api/files")
     assert out.status == 504
     assert out.headers["x-niuu-broker-unavailable"] == "timeout"
@@ -123,6 +152,124 @@ async def test_gateway_caller_leaving_closes_the_broker_stream(tmp_path) -> None
         await asyncio.wait_for(server.peer_closed.wait(), timeout=2)
         assert not server.finished_sending.is_set()
     assert not out.completed
+
+
+async def test_gateway_file_routes_wait_the_configured_gap_not_the_short_limit(
+    tmp_path, monkeypatch
+) -> None:
+    """Review r1 (High): a gap longer than the gateway's short limit (30 s live, 0.4 s
+    here) but shorter than ``session_file_stream.read_timeout_seconds`` (60 s live,
+    1.5 s here) no longer cuts a session's file; every other call keeps the short limit."""
+    monkeypatch.setattr(session_proxy, "PROXY_READ_TIMEOUT_SECONDS", 0.4)
+    chunks = synthetic_chunks(4 * 1024, 1024)
+    for path, query in ((f"files/presented/{FID}", b""), ("files/download", b"path=a")):
+        async with slow_server(SlowBody(chunks=chunks, gap=0.8)) as server:
+            gateway = _gateway(tmp_path, server.port, file_read=1.5)
+            out = await drive_asgi(gateway, f"/s/sess/api/{path}", query=query)
+        assert out.error is None, (path, out.error)
+        assert out.completed, path
+        assert out.body == b"".join(chunks)
+
+    async with slow_server(SlowBody(chunks=chunks, gap=0.8)) as server:
+        gateway = _gateway(tmp_path, server.port, file_read=1.5)
+        listing = await drive_asgi(gateway, "/s/sess/api/files")
+    assert listing.status == 200
+    assert not listing.completed
+    assert listing.body == chunks[0]
+
+
+async def test_gateway_upload_waits_the_configured_gap(tmp_path, monkeypatch) -> None:
+    """The broker answers an upload once the whole body arrived: that wait is the file
+    gap limit; a small call (mkdir) keeps the short one."""
+    monkeypatch.setattr(session_proxy, "PROXY_READ_TIMEOUT_SECONDS", 0.4)
+    answer = SlowBody(
+        chunks=[b'{"entries": []}'],
+        stall_before_headers=0.8,
+        headers={"content-type": "application/json"},
+    )
+    async with slow_server(answer) as server:
+        gateway = _gateway(tmp_path, server.port, file_read=2.0)
+        transport = httpx.ASGITransport(app=gateway)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gw") as client:
+            upload = await client.put(
+                "/s/sess/api/files/upload", params={"path": "a.txt"}, content=b"synthetic"
+            )
+            mkdir = await client.post("/s/sess/api/files/mkdir", params={"path": "d"})
+    assert upload.status_code == 200, upload.text
+    assert mkdir.status_code == 504
+    assert mkdir.headers["x-niuu-broker-unavailable"] == "timeout"
+
+
+async def test_gateway_5xx_body_that_stalls_is_still_504(tmp_path, monkeypatch) -> None:
+    """Review r1: a broker 5xx whose body never finishes was a 504 before streaming."""
+    monkeypatch.setattr(session_proxy, "PROXY_READ_TIMEOUT_SECONDS", 0.4)
+    body = SlowBody(chunks=[b'{"detail":', b' "late"}'], status=503, stall_after=1)
+    async with slow_server(body) as server:
+        out = await drive_asgi(_gateway(tmp_path, server.port), "/s/sess/api/files")
+    assert out.status == 504
+    assert out.headers["x-niuu-broker-unavailable"] == "timeout"
+
+
+async def test_gateway_decoded_5xx_body_drops_the_wire_encoding(tmp_path) -> None:
+    """Review r1: httpx decodes a gzip error body; its wire length and encoding must not
+    describe the decoded bytes relayed."""
+    plain = b'{"detail": "broker broke, at some length to compress"}'
+    body = SlowBody(
+        chunks=[gzip.compress(plain)],
+        status=503,
+        headers={"content-type": "application/json", "content-encoding": "gzip"},
+    )
+    async with slow_server(body) as server:
+        out = await drive_asgi(_gateway(tmp_path, server.port), "/s/sess/api/files")
+    assert out.status == 503
+    assert out.body == plain
+    assert "content-encoding" not in out.headers
+    assert out.headers["content-length"] == str(len(plain))
+
+
+async def test_gateway_drops_headers_the_connection_header_names(tmp_path) -> None:
+    body = SlowBody(
+        chunks=[b"pdf"],
+        headers={
+            "content-type": "application/pdf",
+            "connection": "x-hop-detail",
+            "x-hop-detail": "this hop only",
+            "x-kept": "yes",
+        },
+    )
+    async with slow_server(body) as server:
+        out = await drive_asgi(
+            _gateway(tmp_path, server.port), f"/s/sess/api/files/presented/{FID}"
+        )
+    assert out.status == 200
+    assert out.body == b"pdf"
+    assert "x-hop-detail" not in out.headers
+    assert "connection" not in out.headers
+    assert out.headers["x-kept"] == "yes"
+
+
+@pytest.mark.parametrize(
+    "raw_disposition",
+    [
+        b'attachment; filename="caf\xe9.pdf"',  # Latin-1
+        'attachment; filename="café.pdf"'.encode(),  # UTF-8
+    ],
+)
+async def test_gateway_relays_a_non_ascii_filename_byte_for_byte(tmp_path, raw_disposition):
+    """Review r1: a non-ASCII content-disposition made building the response fail with
+    both httpx objects open; it now goes on exactly as the broker sent it."""
+    body = SlowBody(
+        chunks=[b"pdf"],
+        headers={"content-disposition": raw_disposition.decode("latin-1")},
+    )
+    async with slow_server(body) as server:
+        out = await drive_asgi(
+            _gateway(tmp_path, server.port), f"/s/sess/api/files/presented/{FID}"
+        )
+        await asyncio.wait_for(server.peer_closed.wait(), timeout=2)
+    assert out.error is None, out.error
+    assert out.status == 200
+    assert (b"content-disposition", raw_disposition) in out.raw_headers
 
 
 # ------------------------------------------------------------------------ the facade
@@ -261,14 +408,9 @@ async def test_facade_streams_a_remote_node(monkeypatch) -> None:
         headers={"content-type": "application/pdf", "cache-control": "private, no-store"},
     )
     async with slow_server(body) as server:
-        remote = _instance("node", base_url=f"http://127.0.0.1:{server.port}", is_default=True)
-
-        async def owner(*_args, **_kwargs):
-            return remote, {}
-
-        monkeypatch.setattr(rest_volundr, "_find_session_owner_anywhere", owner)
+        remote = _remote_owner(monkeypatch, server.port)
         out = await drive_asgi(
-            _facade(None, instance=remote, read_timeout=0.3),
+            _facade(None, instance=remote, read_timeout=0.6),
             f"/api/v1/forge/sessions/{SID}/files/presented/{FID}",
             headers=OWNER,
         )
@@ -288,12 +430,7 @@ async def test_facade_maps_a_remote_nodes_refusal(monkeypatch) -> None:
         headers={"content-type": "application/json"},
     )
     async with slow_server(body) as server:
-        remote = _instance("node", base_url=f"http://127.0.0.1:{server.port}", is_default=True)
-
-        async def owner(*_args, **_kwargs):
-            return remote, {}
-
-        monkeypatch.setattr(rest_volundr, "_find_session_owner_anywhere", owner)
+        remote = _remote_owner(monkeypatch, server.port)
         out = await drive_asgi(
             _facade(None, instance=remote),
             f"/api/v1/forge/sessions/{SID}/files/presented/{FID}",
@@ -304,24 +441,225 @@ async def test_facade_maps_a_remote_nodes_refusal(monkeypatch) -> None:
 
 
 async def test_facade_remote_node_down_is_502(monkeypatch) -> None:
-    async with slow_server(SlowBody(chunks=[b""])) as server:
-        port = server.port
-    remote = _instance("node", base_url=f"http://127.0.0.1:{port}", is_default=True)
+    with refusing_port() as port:
+        remote = _remote_owner(monkeypatch, port)
+        out = await drive_asgi(
+            _facade(None, instance=remote),
+            f"/api/v1/forge/sessions/{SID}/files/download",
+            query=b"path=x",
+            headers=OWNER,
+        )
+    assert out.status == 502
 
-    async def owner(*_args, **_kwargs):
-        return remote, {}
 
-    monkeypatch.setattr(rest_volundr, "_find_session_owner_anywhere", owner)
+@pytest.mark.parametrize("status", [302, 307, 304])
+async def test_facade_remote_redirect_is_a_502_not_a_relay(monkeypatch, status) -> None:
+    """Review r1: a 3xx (the client never follows one) was consumed, then relayed."""
+    body = SlowBody(chunks=[b""], status=status, headers={"location": "http://elsewhere/"})
+    async with slow_server(body) as server:
+        remote = _remote_owner(monkeypatch, server.port)
+        out = await drive_asgi(
+            _facade(None, instance=remote),
+            f"/api/v1/forge/sessions/{SID}/files/presented/{FID}",
+            headers=OWNER,
+        )
+        await asyncio.wait_for(server.peer_closed.wait(), timeout=2)
+    assert out.error is None, out.error
+    assert out.status == 502
+    assert f"answered {status} instead of the file".encode() in out.body
+
+
+async def test_facade_remote_mid_body_stall_truncates_with_one_warning(monkeypatch, caplog):
+    chunks = synthetic_chunks(48 * 1024, 16 * 1024)
+    async with slow_server(SlowBody(chunks=chunks, stall_after=1)) as server:
+        remote = _remote_owner(monkeypatch, server.port)
+        with caplog.at_level(logging.WARNING):
+            out = await drive_asgi(
+                _facade(None, instance=remote, read_timeout=0.4),
+                f"/api/v1/forge/sessions/{SID}/files/presented/{FID}",
+                headers=OWNER,
+            )
+        await asyncio.wait_for(server.peer_closed.wait(), timeout=2)
+    assert out.status == 200
+    assert not out.completed
+    assert out.body == chunks[0]
+    assert isinstance(out.error, httpx.ReadTimeout)
+    assert len([r for r in caplog.records if "broke after" in r.getMessage()]) == 1
+
+
+async def test_facade_embedded_break_truncates_the_transfer() -> None:
+    """The embedded Forge's own relay breaking reaches the caller as a truncation."""
+    node = FastAPI()
+
+    @node.get("/api/v1/forge/sessions/{sid}")
+    async def session_row(sid: str):
+        return {"id": sid, "name": "s", "owner_id": "dev-user", "tenant_id": "tenant-a"}
+
+    @node.get("/api/v1/forge/sessions/{sid}/files/presented/{fid}")
+    async def presented(sid: str, fid: str):
+        async def body():
+            yield b"first"
+            raise httpx.ReadError("the session's link dropped")
+
+        return StreamingResponse(
+            body(), media_type="application/pdf", headers={"content-length": "100"}
+        )
+
     out = await drive_asgi(
-        _facade(None, instance=remote),
+        _facade(node), f"/api/v1/forge/sessions/{SID}/files/presented/{FID}", headers=OWNER
+    )
+    assert out.status == 200
+    assert out.body == b"first"
+    assert not out.completed
+    assert isinstance(out.error, httpx.ReadError)
+
+
+async def test_facade_embedded_keeps_a_latin1_filename() -> None:
+    """Review r1: raw headers were decoded as UTF-8, which refused a Latin-1 byte."""
+    out = await drive_asgi(
+        _facade(_latin1_node()),
         f"/api/v1/forge/sessions/{SID}/files/download",
         query=b"path=x",
         headers=OWNER,
     )
-    assert out.status == 502
+    assert out.error is None, out.error
+    assert out.status == 200
+    assert (b"content-disposition", b'attachment; filename="caf\xe9.bin"') in out.raw_headers
+
+
+def _latin1_node() -> FastAPI:
+    node = FastAPI()
+
+    @node.get("/api/v1/forge/sessions/{sid}")
+    async def session_row(sid: str):
+        return {"id": sid, "name": "s", "owner_id": "dev-user", "tenant_id": "tenant-a"}
+
+    @node.get("/api/v1/forge/sessions/{sid}/files/download")
+    async def download(sid: str, path: str):
+        # Starlette writes header values as Latin-1: this is the byte 0xE9 on the wire.
+        return StreamingResponse(
+            iter([b"bin"]),
+            media_type="application/octet-stream",
+            headers={"content-disposition": 'attachment; filename="caf\xe9.bin"'},
+        )
+
+    return node
+
+
+@pytest.mark.parametrize(("read_timeout", "answered"), [(0.4, False), (2.0, True)])
+async def test_facade_remote_upload_waits_the_configured_gap(
+    monkeypatch, read_timeout, answered
+) -> None:
+    """Review r1: a remote node's upload answer had the 30 s default, not the file gap."""
+    answer = SlowBody(
+        chunks=[b'{"entries": []}'],
+        stall_before_headers=1.2,
+        headers={"content-type": "application/json"},
+    )
+    async with slow_server(answer) as server:
+        remote = _remote_owner(monkeypatch, server.port)
+        facade = _facade(None, instance=remote, read_timeout=read_timeout)
+        transport = httpx.ASGITransport(app=facade, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://guild") as client:
+            response = await client.put(
+                f"/api/v1/forge/sessions/{SID}/files/upload",
+                params={"path": "a.txt"},
+                content=b"synthetic",
+                headers=OWNER,
+            )
+    assert (response.status_code == 200) is answered, response.text
 
 
 # ----------------------------------------------------------------------- the helpers
+
+
+def test_the_gateway_reads_the_shared_session_file_stream_key(tmp_path, monkeypatch) -> None:
+    """One ``session_file_stream`` key in the platform config times every hop."""
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "session_file_stream:\n  connect_timeout_seconds: 7\n  read_timeout_seconds: 90\n"
+    )
+    monkeypatch.setenv("NIUU_CONFIG", str(config))
+    # NiuuSettings resolves NIUU_CONFIG at import (the live units set it in their
+    # environment, so it is there by then); point the imported class at the file.
+    monkeypatch.setitem(NiuuSettings.model_config, "yaml_file", [config])
+    from volundr.config import Settings
+
+    niuu = NiuuSettings().session_file_stream
+    forge = Settings().session_file_stream
+    assert (niuu.connect_timeout_seconds, niuu.read_timeout_seconds) == (7, 90)
+    assert (forge.connect_timeout_seconds, forge.read_timeout_seconds) == (7, 90)
+
+
+async def test_open_stream_closes_the_client_when_the_request_cannot_be_built() -> None:
+    client = httpx.AsyncClient()
+    with pytest.raises(httpx.InvalidURL):
+        await open_stream(client, "GET", "http://[::1/x")
+    assert client.is_closed
+
+
+def _slow_closing_upstream(released: asyncio.Event) -> httpx.Response:
+    class SlowClose(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b""
+
+        async def aclose(self) -> None:
+            await asyncio.sleep(0.2)
+            released.set()
+
+    return httpx.Response(200, stream=SlowClose())
+
+
+async def test_close_stream_finishes_inside_a_cancelled_scope() -> None:
+    """Review r1: the server's disconnect handling cancels the relay's scope mid-close;
+    the client is still closed before the scope exits."""
+    import anyio
+
+    released = asyncio.Event()
+    client = httpx.AsyncClient()
+    async with anyio.create_task_group() as group:
+        group.start_soon(close_stream, _slow_closing_upstream(released), client)
+        await asyncio.sleep(0.05)
+        group.cancel_scope.cancel()
+    assert released.is_set()
+    assert client.is_closed
+
+
+async def test_close_stream_finishes_when_its_task_is_cancelled() -> None:
+    """A task cancelled outright (a server shutting down) still closes the client."""
+    released = asyncio.Event()
+    client = httpx.AsyncClient()
+    task = asyncio.create_task(close_stream(_slow_closing_upstream(released), client))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(released.wait(), timeout=2)
+    for _ in range(50):
+        if client.is_closed:
+            break
+        await asyncio.sleep(0.01)
+    assert client.is_closed
+
+
+async def test_relay_stream_closes_both_when_the_response_cannot_be_built() -> None:
+    """Review r1: building the response could fail after the upstream was open."""
+    closed: list[bool] = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b""
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    upstream = httpx.Response(200, headers={"x": "ascii"}, stream=Stream())
+    client = httpx.AsyncClient()
+    with pytest.raises(UnicodeEncodeError):
+        # Our own value cannot be sent in the upstream's (ASCII) header encoding.
+        await relay_stream(upstream, client, label="t", headers={"x-own": "\u2603"})
+    assert closed == [True]
+    assert client.is_closed
 
 
 def test_stream_timeout_bounds_the_gap_not_the_total() -> None:
@@ -345,8 +683,6 @@ async def test_embedded_passthrough_without_a_hook_is_the_app_itself() -> None:
 
 @pytest.mark.parametrize("status", [200, 206])
 async def test_a_broken_relay_names_the_bytes_it_relayed(status, caplog) -> None:
-    from niuu.adapters.inbound.session_file_stream import UpstreamStreamResponse
-
     class Broken(httpx.AsyncByteStream):
         async def __aiter__(self):
             yield b"abc"

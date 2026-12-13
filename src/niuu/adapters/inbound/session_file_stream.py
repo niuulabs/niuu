@@ -9,8 +9,9 @@ streams: the caller gets the first bytes as they arrive and no hop holds the fil
 * :class:`UpstreamStreamResponse` relays an httpx response opened with
   ``stream=True``. It always closes that response and its client, whether the
   body finished, failed or the caller went away. A transfer that breaks after the
-  answer started is logged once and re-raised, so the server aborts the
-  connection: the caller sees a truncated transfer, never a short 200.
+  answer started logs one warning naming it and is re-raised, so the server logs
+  the error and aborts the connection: the caller sees a truncated transfer,
+  never a short 200.
 * :class:`EmbeddedPassthroughResponse` runs a same-process ASGI app with the
   caller's own ``receive``/``send`` (no copy in memory), with an optional hook
   that adjusts the answer's headers.
@@ -20,10 +21,12 @@ streams: the caller gets the first bytes as they arrive and no hop holds the fil
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
 
+import anyio
 import httpx
 from starlette.responses import Response, StreamingResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -60,39 +63,82 @@ def stream_timeout(*, connect_seconds: float, read_seconds: float) -> httpx.Time
     )
 
 
-def body_headers(upstream: httpx.Response) -> dict[str, str]:
+def body_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """``content-length`` and ``content-encoding`` of a raw-relayed body, as sent."""
     return {
         name: value
         for name in ("content-length", "content-encoding")
-        if (value := upstream.headers.get(name))
+        if (value := headers.get(name))
     }
+
+
+def _connection_tokens(headers: Mapping[str, str]) -> set[str]:
+    """The header names a ``Connection`` header declares hop-by-hop (RFC 9110 7.6.1)."""
+    value = headers.get("connection") or ""
+    return {token.strip().lower() for token in value.split(",") if token.strip()}
 
 
 def end_to_end_headers(upstream: httpx.Response) -> dict[str, str]:
-    """Every header of *upstream* except the hop-by-hop ones."""
+    """Every header of *upstream* except the hop-by-hop ones, fixed or named by
+    ``Connection``."""
+    dropped = HOP_BY_HOP_HEADERS | _connection_tokens(upstream.headers)
+    return {name: value for name, value in upstream.headers.items() if name.lower() not in dropped}
+
+
+def decoded_body_headers(upstream: httpx.Response) -> dict[str, str]:
+    """The end-to-end headers of a body httpx already read and decoded.
+
+    ``content-encoding`` and ``content-length`` described the bytes on the wire, not
+    the decoded ``.content`` relayed: both go, and the response sets its own length."""
     return {
         name: value
-        for name, value in upstream.headers.items()
-        if name.lower() not in HOP_BY_HOP_HEADERS
+        for name, value in end_to_end_headers(upstream).items()
+        if name.lower() not in {"content-encoding", "content-length"}
     }
 
 
-async def open_stream(client: httpx.AsyncClient, request: httpx.Request) -> httpx.Response:
-    """Send *request* with ``stream=True``; *client* is closed if that fails."""
+async def open_stream(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    **request_kwargs: Any,
+) -> httpx.Response:
+    """Build and send a request with ``stream=True``.
+
+    *client* is closed if either step fails (an invalid URL included), so the caller
+    owns it only once a response came back."""
     try:
-        return await client.send(request, stream=True)
+        outgoing = client.build_request(method, url, **request_kwargs)
+        return await client.send(outgoing, stream=True)
     except BaseException:
-        await client.aclose()
+        with anyio.CancelScope(shield=True):
+            await asyncio.shield(asyncio.ensure_future(client.aclose()))
         raise
 
 
-async def close_stream(upstream: httpx.Response, client: httpx.AsyncClient) -> None:
-    """Close *upstream* and then *client*, the client even if the first close fails."""
+#: Close tasks still running after their caller was cancelled (held so none is
+#: collected half-way).
+_CLOSING: set[asyncio.Task[None]] = set()
+
+
+async def _close_both(upstream: httpx.Response, client: httpx.AsyncClient) -> None:
     try:
         await upstream.aclose()
     finally:
         await client.aclose()
+
+
+async def close_stream(upstream: httpx.Response, client: httpx.AsyncClient) -> None:
+    """Close *upstream* and then *client*, the client even if the first close fails.
+
+    A cancellation cannot stop it half-way (review r1): an anyio cancel scope (the
+    server's disconnect handling) waits for it, and a task cancelled outright (a
+    server shutting down) leaves it to finish in its own task."""
+    closing = asyncio.ensure_future(_close_both(upstream, client))
+    _CLOSING.add(closing)
+    closing.add_done_callback(_CLOSING.discard)
+    with anyio.CancelScope(shield=True):
+        await asyncio.shield(closing)
 
 
 async def read_and_close(upstream: httpx.Response, client: httpx.AsyncClient) -> None:
@@ -103,10 +149,26 @@ async def read_and_close(upstream: httpx.Response, client: httpx.AsyncClient) ->
         await close_stream(upstream, client)
 
 
+async def relay_stream(
+    upstream: httpx.Response,
+    client: httpx.AsyncClient,
+    **kwargs: Any,
+) -> UpstreamStreamResponse:
+    """An :class:`UpstreamStreamResponse` of *upstream*; both are closed if building
+    it fails, since nothing else would."""
+    try:
+        return UpstreamStreamResponse(upstream, client, **kwargs)
+    except BaseException:
+        await close_stream(upstream, client)
+        raise
+
+
 class UpstreamStreamResponse(StreamingResponse):
     """Relay an httpx response opened with ``stream=True``, closing it in every case.
 
-    *label* names the transfer in the one warning logged when it breaks midway.
+    *label* names the transfer in the warning logged when it breaks midway (the server
+    then logs the re-raised error with its traceback and aborts the connection).
+    Header values are sent as the upstream's bytes; build it with :func:`relay_stream`.
     """
 
     def __init__(
@@ -125,9 +187,18 @@ class UpstreamStreamResponse(StreamingResponse):
         super().__init__(
             self._relay(),
             status_code=upstream.status_code if status_code is None else status_code,
-            headers=headers,
-            media_type=media_type,
         )
+        given = dict(headers or {})
+        if media_type is not None and not any(n.lower() == "content-type" for n in given):
+            given["content-type"] = media_type
+        # Encoded back with the encoding httpx decoded the upstream's headers with, so
+        # a value taken from them (a non-ASCII filename in content-disposition) goes on
+        # byte for byte, never re-encoded nor refused.
+        encoding = upstream.headers.encoding
+        self.raw_headers = [
+            (name.lower().encode("latin-1"), value.encode(encoding))
+            for name, value in given.items()
+        ]
 
     async def _relay(self) -> AsyncIterator[bytes]:
         relayed = 0

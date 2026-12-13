@@ -623,6 +623,36 @@ class TestConfigMapTemplate:
         assert configured.a2a_public_base_url == "https://guild.example"
         assert configured.a2a_reply_timeout_seconds == 20
 
+    def test_session_file_stream_renders_defaults_overrides_and_survives_null(self):
+        """LEX-3349: the file timeouts render; a null or missing ``sessionFileStream``
+        (review r1) renders the defaults instead of failing the template."""
+        from niuu.config import SessionFileStreamConfig
+
+        def render(*extra: str) -> SessionFileStreamConfig:
+            result = subprocess.run(
+                ["helm", "template", "test", str(CHART_DIR), *extra],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            documents = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+            configmap = next(
+                doc
+                for doc in documents
+                if doc.get("kind") == "ConfigMap"
+                and doc.get("metadata", {}).get("name") == "test-volundr"
+            )
+            config = yaml.safe_load(configmap["data"]["config.yaml"])
+            return SessionFileStreamConfig.model_validate(config["session_file_stream"])
+
+        defaults = (10.0, 60.0)
+        rendered = render()
+        assert (rendered.connect_timeout_seconds, rendered.read_timeout_seconds) == defaults
+        nulled = render("--set", "config.sessionFileStream=null")
+        assert (nulled.connect_timeout_seconds, nulled.read_timeout_seconds) == defaults
+        set_ = render("--set", "config.sessionFileStream.readTimeoutSeconds=90")
+        assert (set_.connect_timeout_seconds, set_.read_timeout_seconds) == (10.0, 90.0)
+
     def test_artifact_and_presented_file_sections_render_into_config(self):
         from volundr.config import ArtifactsConfig, HostIdentityConfig, PresentedFilesConfig
 

@@ -718,8 +718,9 @@ class TestRootServerBuildApp:
 
         assert resp.status_code == 200
         request = mock_client.build_request.call_args
-        assert request.kwargs["url"] == (
-            "http://openshell.openshell.svc.cluster.local:8080/api/conversation/history"
+        assert request.args == (
+            "GET",
+            "http://openshell.openshell.svc.cluster.local:8080/api/conversation/history",
         )
         assert request.kwargs["headers"]["Host"] == ("forge-123--skuld.openshell.localhost:8080")
 

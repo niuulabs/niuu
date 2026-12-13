@@ -22,10 +22,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from niuu.adapters.inbound.session_file_stream import (
     IDENTITY_ENCODING,
-    UpstreamStreamResponse,
     body_headers,
     open_stream,
     read_and_close,
+    relay_stream,
     stream_timeout,
 )
 from niuu.domain.broker_contract import BROKER_CONTRACT, contract_state
@@ -4279,14 +4279,14 @@ def create_router(
             raise _session_pod_unreachable(session_id, path_segments, e) from None
         headers.update(routing_headers)
         client = httpx.AsyncClient(timeout=session_file_timeout, follow_redirects=True)
-        outgoing = client.build_request(
-            "GET",
-            proxy_url,
-            params=list(request.query_params.multi_items()),
-            headers=headers,
-        )
         try:
-            upstream = await open_stream(client, outgoing)
+            upstream = await open_stream(
+                client,
+                "GET",
+                proxy_url,
+                params=list(request.query_params.multi_items()),
+                headers=headers,
+            )
         except httpx.RequestError as e:
             raise _session_pod_unreachable(session_id, path_segments, e) from None
         if upstream.is_success:
@@ -4359,11 +4359,11 @@ def create_router(
 
         Streamed as it arrives (LEX-3349): no total time limit, no copy in memory."""
         upstream, client = await _stream_session_api(request, session_id, "files", "download")
-        headers = body_headers(upstream)
+        headers = body_headers(upstream.headers)
         disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return UpstreamStreamResponse(
+        return await relay_stream(
             upstream,
             client,
             label=f"download of session {_sanitize_log(session_id)}",
@@ -4425,14 +4425,14 @@ def create_router(
         # The live broker's staged copy is just as agent-supplied: the same safety policy.
         media_type = upstream.headers.get("content-type", "application/octet-stream")
         headers = {
-            **body_headers(upstream),
+            **body_headers(upstream.headers),
             "cache-control": PRESENTED_FILE_LIVE_CACHE,
             **presented_file_safety_headers(media_type),
         }
         disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return UpstreamStreamResponse(
+        return await relay_stream(
             upstream,
             client,
             label=f"presented file {_sanitize_log(file_id)} of session {_sanitize_log(session_id)}",

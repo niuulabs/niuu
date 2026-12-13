@@ -63,10 +63,10 @@ from niuu.adapters.inbound.remote_urls import (
 from niuu.adapters.inbound.session_file_stream import (
     IDENTITY_ENCODING,
     EmbeddedPassthroughResponse,
-    UpstreamStreamResponse,
     body_headers,
     open_stream,
     read_and_close,
+    relay_stream,
 )
 from niuu.adapters.inbound.source_health import (
     SOURCE_FAILURES_HEADER,
@@ -659,6 +659,7 @@ async def _request_remote(
     extra_headers: dict[str, str] | None = None,
     embedded_app: ASGIApp | None = None,
     timeout: float = 30.0,
+    connect_timeout: float | None = None,
     node_relay: bool = False,
 ) -> httpx.Response:
     embedded = _uses_embedded_transport(instance)
@@ -703,7 +704,10 @@ async def _request_remote(
 
     try:
         client = await build_guild_httpx_client(
-            instance, dial_url=dial_url, timeout_seconds=timeout
+            instance,
+            dial_url=dial_url,
+            timeout_seconds=timeout,
+            connect_timeout_seconds=connect_timeout,
         )
     except GuildTransportError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -1198,15 +1202,6 @@ async def _session_route_guard(connection: HTTPConnection) -> None:
 
 
 RawHeaders = list[tuple[bytes, bytes]]
-
-
-def body_headers_of(headers: Mapping[str, str]) -> dict[str, str]:
-    """``content-length``/``content-encoding`` of a relayed body (lower-case names)."""
-    return {
-        name: value
-        for name in ("content-length", "content-encoding")
-        if (value := headers.get(name))
-    }
 
 
 def _download_headers(node: Mapping[str, str]) -> dict[str, str]:
@@ -5243,13 +5238,24 @@ def create_volundr_router(
         *,
         method: str,
         path: str,
+        carries_file: bool = False,
     ) -> httpx.Response:
+        """A session file call on the owning node. *carries_file* (an upload) times it
+        with ``session_file_stream`` instead of the short default (LEX-3349)."""
         instance, _ = await _find_session_owner(
             service,
             principal,
             request,
             session_id,
             embedded_app=embedded_forge_app,
+        )
+        timing: dict[str, Any] = (
+            {
+                "timeout": session_file_read_timeout_seconds,
+                "connect_timeout": session_file_connect_timeout_seconds,
+            }
+            if carries_file
+            else {}
         )
         extra_headers: dict[str, str] = {}
         for name in ("content-type", "accept"):
@@ -5266,6 +5272,7 @@ def create_volundr_router(
             content_body=body if body else None,
             extra_headers=extra_headers,
             embedded_app=embedded_forge_app,
+            **timing,
         )
 
     async def _stream_session_file(
@@ -5298,9 +5305,16 @@ def create_volundr_router(
             def adjust(status_code: int, raw: list[tuple[bytes, bytes]]) -> RawHeaders:
                 if status_code >= 400:
                     return raw
-                given = {name.decode().lower(): value.decode() for name, value in raw}
-                kept = {**body_headers_of(given), **success_headers(given)}
-                return [(name.encode(), value.encode()) for name, value in kept.items()]
+                # Latin-1 maps every byte to one character and back: a header value
+                # (a non-ASCII filename in content-disposition) goes on byte for byte.
+                given = {
+                    name.decode("latin-1").lower(): value.decode("latin-1") for name, value in raw
+                }
+                kept = {**body_headers(given), **success_headers(given)}
+                return [
+                    (name.encode("latin-1"), value.encode("latin-1"))
+                    for name, value in kept.items()
+                ]
 
             return EmbeddedPassthroughResponse(
                 embedded_forge_app,
@@ -5327,26 +5341,33 @@ def create_volundr_router(
             )
         except (ValueError, GuildTransportError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        outgoing = client.build_request(
-            "GET",
-            url,
-            params=_query_params(request),
-            headers={**_forward_headers(request), **accept, **IDENTITY_ENCODING},
-        )
         try:
-            upstream = await open_stream(client, outgoing)
+            upstream = await open_stream(
+                client,
+                "GET",
+                url,
+                params=_query_params(request),
+                headers={**_forward_headers(request), **accept, **IDENTITY_ENCODING},
+            )
             if not upstream.is_success:
                 await read_and_close(upstream, client)
         except httpx.RequestError as exc:
             raise HTTPException(
                 status_code=502, detail=f"the node did not answer ({type(exc).__name__})"
             ) from exc
-        _ensure_remote_success(upstream)
-        return UpstreamStreamResponse(
+        if not upstream.is_success:
+            # An error maps as everywhere else; any other answer (a redirect: the
+            # client never follows one, see build_guild_httpx_client) is not the file.
+            _ensure_remote_success(upstream)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"node {instance.id} answered {upstream.status_code} instead of the file",
+            )
+        return await relay_stream(
             upstream,
             client,
             label=f"{path} from node {instance.id}",
-            headers={**body_headers(upstream), **success_headers(upstream.headers)},
+            headers={**body_headers(upstream.headers), **success_headers(upstream.headers)},
             media_type=upstream.headers.get("content-type", "application/octet-stream"),
         )
 
@@ -5501,6 +5522,7 @@ def create_volundr_router(
             session_id,
             method="POST",
             path=f"/sessions/{session_id}/files/upload",
+            carries_file=True,
         )
         _ensure_remote_success(response)
         payload = response.json()
@@ -5518,6 +5540,7 @@ def create_volundr_router(
             session_id,
             method="PUT",
             path=f"/sessions/{session_id}/files/upload",
+            carries_file=True,
         )
         _ensure_remote_success(response)
         payload = response.json()

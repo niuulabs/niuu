@@ -891,7 +891,9 @@ def create_app(
                 if skuld_reg is None:
                     skuld_reg = SkuldPortRegistry()
                     app.state.session_proxy_registry = skuld_reg
-                    register_session_proxy_routes(app, skuld_reg)
+                    register_session_proxy_routes(
+                        app, skuld_reg, session_file_stream=settings.session_file_stream
+                    )
                 if hasattr(pod_manager, "set_skuld_registry"):
                     pod_manager.set_skuld_registry(skuld_reg)
 

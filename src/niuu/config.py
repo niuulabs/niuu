@@ -392,6 +392,39 @@ def _config_paths() -> list[Path]:
     ]
 
 
+class SessionFileStreamConfig(BaseModel):
+    """Timeouts for a session's files relayed through Forge (LEX-3349).
+
+    Downloads and presented files stream from the session to the caller as they
+    arrive, so there is no total limit: a 43 MB file at 25 KB/s (a lossy runner
+    link) takes half an hour and still arrives. What is bounded is connecting and
+    the silence between chunks.
+
+    One top-level ``session_file_stream`` key in the platform config serves every
+    hop that relays these files: the session gateway (``/s/{id}/api/files/...``,
+    read through :class:`NiuuSettings`), Forge's file routes and the Guild facade
+    (read through ``volundr.config.Settings``)."""
+
+    connect_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        description=(
+            "Longest wait to open the connection to the session's gateway or broker. "
+            "A hit answers 502 before any byte is sent."
+        ),
+    )
+    read_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            "Longest silence between two chunks of a streamed file (and the longest wait "
+            "for a session's answer to an upload, which a buffering gateway only gives "
+            "once the whole body reached the session). A hit before the answer starts is "
+            "a 502; after it started, the transfer ends truncated and a warning is logged."
+        ),
+    )
+
+
 class NiuuHostConfig(BaseSettings):
     """Typed behavior for the unified local Niuu host."""
 
@@ -549,6 +582,10 @@ class NiuuSettings(BaseSettings):
         default_factory=NiuuHostConfig,
     )
     host_identity: HostIdentityConfig = Field(default_factory=HostIdentityConfig)
+    session_file_stream: SessionFileStreamConfig = Field(
+        default_factory=SessionFileStreamConfig,
+        description="Timeouts the session gateway uses to relay a session's files.",
+    )
     auth_mode: str = Field(
         default="envoy",
         description=(

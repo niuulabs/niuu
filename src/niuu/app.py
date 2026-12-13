@@ -698,7 +698,9 @@ def build_root_app(
     )
 
     if "skuld-proxy" in active_mounts:
-        register_session_proxy_routes(root, skuld_reg)
+        register_session_proxy_routes(
+            root, skuld_reg, session_file_stream=NiuuSettings().session_file_stream
+        )
 
     live_config_template: str | None = None
 

@@ -9,10 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
+
+import uvicorn
+
+#: The longest a test server's teardown may take (it cuts its own connections first).
+TEARDOWN_SECONDS = 5.0
 
 
 @dataclass
@@ -21,6 +27,7 @@ class SlowBody:
 
     ``stall_before_headers`` waits before the status line; ``stall_after`` (a chunk
     index) stops sending after that many chunks and holds the connection open.
+    Header values are sent as Latin-1, so a test can put any byte in one.
     """
 
     chunks: list[bytes]
@@ -44,9 +51,13 @@ class SlowServer:
 @contextlib.asynccontextmanager
 async def slow_server(body: SlowBody) -> AsyncIterator[SlowServer]:
     state: SlowServer | None = None
+    handlers: set[asyncio.Task] = set()
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         assert state is not None
+        current = asyncio.current_task()
+        if current is not None:
+            handlers.add(current)
         try:
             head = await reader.readuntil(b"\r\n\r\n")
             state.requests.append(head.decode("latin-1"))
@@ -59,18 +70,18 @@ async def slow_server(body: SlowBody) -> AsyncIterator[SlowServer]:
                 lines.append(f"content-length: {total}")
             else:
                 lines.append("connection: close")
-            writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
+            writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
             await writer.drain()
             for index, chunk in enumerate(body.chunks):
                 if body.stall_after is not None and index == body.stall_after:
                     await reader.read()  # hold until the proxy hangs up
                     state.peer_closed.set()
                     return
+                if index and body.gap:
+                    await asyncio.sleep(body.gap)
                 writer.write(chunk)
                 await writer.drain()
                 state.chunks_sent += 1
-                if body.gap:
-                    await asyncio.sleep(body.gap)
             state.finished_sending.set()
             # Wait for the client to hang up (keep-alive) so a close is observable.
             await reader.read()
@@ -86,7 +97,46 @@ async def slow_server(body: SlowBody) -> AsyncIterator[SlowServer]:
         yield state
     finally:
         server.close()
-        await server.wait_closed()
+        # Every check on the peer happens inside the context: whatever is still
+        # talking now is cut, so a proxy that never hung up cannot hang the run.
+        for task in handlers:
+            task.cancel()
+        await asyncio.gather(*handlers, return_exceptions=True)
+        await asyncio.wait_for(server.wait_closed(), timeout=TEARDOWN_SECONDS)
+
+
+@contextlib.contextmanager
+def refusing_port() -> Any:
+    """A local port that refuses connections: bound, never listening, held for the
+    test (no other process can take it in between)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        yield sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+@contextlib.asynccontextmanager
+async def asgi_server(app: Any) -> AsyncIterator[int]:
+    """Serve *app* with uvicorn on a free local port, for a hop dialled over a real
+    socket (httpx enforces its timeouts only there). Yields the port."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    config = uvicorn.Config(app, lifespan="off", log_level="warning", access_log=False)
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve(sockets=[sock]))
+    try:
+        while not server.started:
+            if task.done():
+                task.result()
+            await asyncio.sleep(0.01)
+        yield sock.getsockname()[1]
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, timeout=TEARDOWN_SECONDS)
+        sock.close()
 
 
 def synthetic_chunks(total: int, size: int) -> list[bytes]:
@@ -99,6 +149,7 @@ def synthetic_chunks(total: int, size: int) -> list[bytes]:
 class Relayed:
     status: int | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    raw_headers: list[tuple[bytes, bytes]] = field(default_factory=list)
     chunks: list[bytes] = field(default_factory=list)
     chunk_times: list[float] = field(default_factory=list)
     completed: bool = False
@@ -155,7 +206,10 @@ async def drive_asgi(
             raise OSError("client went away")
         if message["type"] == "http.response.start":
             out.status = message["status"]
-            out.headers = {k.decode().lower(): v.decode() for k, v in message["headers"]}
+            out.raw_headers = list(message["headers"])
+            out.headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1") for k, v in message["headers"]
+            }
             return
         if message["type"] != "http.response.body":
             return
