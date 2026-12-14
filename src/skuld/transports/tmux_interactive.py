@@ -184,10 +184,42 @@ _OPTIONAL_HIGH_VOLUME_HOOK_EVENTS = [
 
 _SLASH_COMMAND_ROW_RE = re.compile(r"^(/\S+)\s{2,}(.+?)\s*$")
 # A numbered selection row in an interactive Claude menu, e.g. " 1. Allow" or
-# "❯ 2. Allow & don't ask again". The single source of truth for menu parsing —
-# the tmux test harness (tests/support/forge/tmux_page.py) imports this so it
-# parses menus exactly the way the shipped transport does.
+# "❯ 2. Allow & don't ask again". Whether such a line is a row of the menu is
+# decided by _menu_row_lines; the tmux test harness (tests/support/forge/tmux_page.py)
+# parses through it too, so it reads menus exactly the way the shipped transport does.
 _MENU_ROW_RE = re.compile(r"^\s*[❯>\s]*([1-9])[.)]\s+(.+?)\s*$")
+
+
+def _menu_row_lines(lines: list[str]) -> list[tuple[int, int, str]]:
+    """The last numbered menu in ``lines``, as (line index, digit, text) per row.
+
+    Claude writes what belongs to a row (an option's description, a wrapped
+    label or typed answer) on the lines directly under it, indented to the
+    column where the row's text starts, past its digit; the next row starts its
+    digit at the menu's left edge again. So a line under a row that reaches its
+    text column is that row's, even when it reads like a row: a description
+    "1. Dry-fit every joint…" is option 1's text, not option 1. The first line
+    that does not reach the column (a blank, the next row, anything else) ends
+    the row. A digit that does not follow the last one starts a newer menu:
+    when two are on screen, the last one owns input, and an old first row is
+    never combined with a newer menu's later rows.
+    """
+    rows: list[tuple[int, int, str]] = []
+    text_column: int | None = None  # Of the row whose lines are being read.
+    for index, line in enumerate(lines):
+        match = _MENU_ROW_RE.match(line)
+        start = match.start(1) if match else len(line) - len(line.lstrip())
+        if text_column is not None and line.strip() and start >= text_column:
+            continue
+        text_column = None
+        if match is None:
+            continue
+        digit = int(match.group(1))
+        if rows and digit <= rows[-1][1]:
+            rows.clear()
+        rows.append((index, digit, match.group(2).strip()))
+        text_column = match.start(2)
+    return rows
 
 
 def _display_columns(line: str) -> list[int]:
@@ -3460,15 +3492,7 @@ class TmuxInteractiveTransport(CLITransport):
 
     @staticmethod
     def _menu_rows(screen: str) -> list[tuple[int, str]]:
-        rows: list[tuple[int, str]] = []
-        for line in screen.splitlines():
-            match = _MENU_ROW_RE.match(line)
-            if match:
-                digit = int(match.group(1))
-                if rows and digit <= rows[-1][0]:
-                    rows.clear()
-                rows.append((digit, match.group(2).strip()))
-        return rows
+        return [(digit, text) for _, digit, text in _menu_row_lines(screen.splitlines())]
 
     async def _capture_question_screen(self, *, pane_id: str | None = None) -> str:
         capture = await self._run_tmux("capture-pane", "-t", self._target_pane(pane_id), "-p")
@@ -3541,9 +3565,8 @@ class TmuxInteractiveTransport(CLITransport):
         # Only the active widget is inspected (the capture starts at its tab
         # line); words in scrollback or on an earlier page authorize nothing.
         lines = [_own_text(line) for line in screen.splitlines()]
-        first_row = next(
-            (i for i, line in enumerate(lines) if _MENU_ROW_RE.match(line)), len(lines)
-        )
+        rows = _menu_row_lines(lines)
+        first_row = rows[0][0] if rows else len(lines)
         above = " ".join(" ".join(lines[:first_row]).split())
         if " ".join(plan["text"].split()) not in above:
             return False
@@ -3661,21 +3684,26 @@ class TmuxInteractiveTransport(CLITransport):
         """Menu row ``digit``'s text, with the lines Claude wrapped it onto joined.
 
         A long typed answer wraps: its later lines start in the column where the
-        row's text starts (after "❯ 5. " or "❯ 5. [✔] "). The last such row on
-        screen is the live menu's. Use it only for a row without a description:
+        row's text starts (after "❯ 5. " or "❯ 5. [✔] "). The row is the live
+        menu's, the last one on screen. Use it only for a row without a description:
         an option's description is indented to that column too.
         """
         lines = screen.splitlines()
-        marker = "❯" if focused else "[❯>]?"
-        row = re.compile(rf"^\s*{marker}\s*{digit}[.)]\s+(?:\[[ ✔xX]\]\s+)?")
-        found = [(i, m.end()) for i, line in enumerate(lines) if (m := row.match(line))]
-        if not found:
+        # The row itself, not a line of another row's text that reads "3. …".
+        index = next((i for i, row, _ in _menu_row_lines(lines) if row == digit), None)
+        if index is None:
             return None
-        index, start = found[-1]
+        marker = "❯" if focused else "[❯>]?"
+        head = re.match(rf"^\s*{marker}\s*{digit}[.)]\s+(?:\[[ ✔xX]\]\s+)?", lines[index])
+        if head is None:
+            return None
+        start = head.end()
         parts = [lines[index][start:].strip()]
         for line in lines[index + 1 :]:
             indent = len(line) - len(line.lstrip(" "))
-            if not line.strip() or indent != start or _MENU_ROW_RE.match(line):
+            # Every row starts left of ``start``, so a line there that reads like
+            # one ("2. Cut supports…") is this row's own wrapped text.
+            if not line.strip() or indent != start:
                 break
             parts.append(line.strip())
         return " ".join(parts)
@@ -3803,17 +3831,7 @@ class TmuxInteractiveTransport(CLITransport):
             result = await self._run_tmux("capture-pane", "-t", target, "-p")
         except Exception:  # pragma: no cover - capture is best-effort
             return []
-        out: list[tuple[int, str]] = []
-        for line in _without_side_panel(result.stdout).splitlines():
-            match = _MENU_ROW_RE.match(line)
-            if match:
-                digit = int(match.group(1))
-                # If two menus are still visible, the last menu owns input.
-                # Never combine an old first row with a newer menu's later rows.
-                if out and digit <= out[-1][0]:
-                    out.clear()
-                out.append((digit, match.group(2).strip()))
-        return out
+        return self._menu_rows(_without_side_panel(result.stdout))
 
     @staticmethod
     def _match_menu_digit(chosen: str, rows: list[tuple[int, str]]) -> int | None:

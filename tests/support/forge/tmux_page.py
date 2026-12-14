@@ -11,12 +11,12 @@ from __future__ import annotations
 import asyncio
 import time
 
-# Single source of truth: import the product's own menu-row regex so the page
-# object parses menus EXACTLY the way the shipped transport does and can never
-# drift (its _capture_menu_rows is bound to a transport's own tmux plumbing, so
-# we can't call it against an arbitrary socket). Digit matching reuses the real
-# _match_menu_digit, see match_digit().
-from skuld.transports.tmux_interactive import _MENU_ROW_RE, TmuxInteractiveTransport
+# Single source of truth: the page object parses menus with the product's own
+# row parser (_menu_rows), so it reads them EXACTLY the way the shipped transport
+# does and can never drift (its _capture_menu_rows is bound to a transport's own
+# tmux plumbing, so we can't call it against an arbitrary socket). Digit
+# matching reuses the real _match_menu_digit, see match_digit().
+from skuld.transports.tmux_interactive import TmuxInteractiveTransport
 
 _DEFAULT_POLL_INTERVAL_S = 0.05
 
@@ -60,20 +60,9 @@ class TmuxPage:
         raise AssertionError(f"text {substr!r} not found within {timeout}s. Last screen:\n{last}")
 
     async def menu_rows(self) -> list[tuple[int, str]]:
-        """Numbered option rows on screen, parsed with the transport's OWN regex."""
+        """The live menu's numbered rows, parsed with the transport's OWN parser."""
         _, stdout, _ = await self._tmux("capture-pane", "-t", self._target, "-p", "-S", "-50")
-        out: list[tuple[int, str]] = []
-        seen: set[int] = set()
-        for line in stdout.splitlines():
-            match = _MENU_ROW_RE.match(line)
-            if not match:
-                continue
-            digit = int(match.group(1))
-            if digit in seen:
-                continue
-            seen.add(digit)
-            out.append((digit, match.group(2).strip()))
-        return sorted(out)
+        return TmuxInteractiveTransport._menu_rows(stdout)
 
     @staticmethod
     def match_digit(chosen: str, rows: list[tuple[int, str]]) -> int | None:
