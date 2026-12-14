@@ -4886,15 +4886,13 @@ class TmuxInteractiveTransport(CLITransport):
         text is still visibly sitting in the input region, and we never press Enter when
         an interactive selection menu is open (it would answer the menu).
         """
-        needle = self._normalize_prompt(text)
-        if not needle:
+        if not self._normalize_prompt(text):
             return
-        needle = needle[-60:]
         for delay in self._SUBMIT_RETRY_DELAYS_S:
             await asyncio.sleep(delay)
             if self._pending_tty_prompts:
                 return
-            state = await self._composer_state(needle, target)
+            state = await self._composer_state(text, target)
             if state != "holds":
                 return
             logger.warning(
@@ -4902,17 +4900,23 @@ class TmuxInteractiveTransport(CLITransport):
                 delay,
             )
             await self._send_key("Enter", pane_id=target)
-        if await self._composer_state(needle, target) == "holds":
+        if await self._composer_state(text, target) == "holds":
             logger.error(
                 "tmux deliver: message may not have submitted — composer still shows it "
                 "after %d Enter retries",
                 len(self._SUBMIT_RETRY_DELAYS_S),
             )
 
-    async def _composer_state(self, needle: str, target: str) -> str:
-        """One bottom-of-pane observation: 'holds' when our text tail is still visible in
-        the input region and no selection menu is open; 'menu' when a menu row is visible
-        (never press Enter into it); 'clear' otherwise (submitted / can't tell).
+    async def _composer_state(self, text: str, target: str) -> str:
+        """One bottom-of-pane observation: 'holds' when the tail of ``text`` (the message
+        we pasted) is still visible in the input region and no selection menu is open;
+        'menu' when a menu row is visible (never press Enter into it); 'clear' otherwise
+        (submitted / can't tell).
+
+        A message can itself look like a menu ("1. Sand the faces" sits in the composer
+        as "❯ 1. Sand the faces"). A numbered row is our own text only when it is part
+        of the message and does not render below the message's tail; a menu opened
+        after the message renders below it, and any other numbered row is a menu.
 
         Claude Code v2.1.x echoes the just-submitted turn back into the transcript with
         the same "❯ " prefix the live composer uses (see `_is_prompt_row`), so our own
@@ -4932,24 +4936,30 @@ class TmuxInteractiveTransport(CLITransport):
         if snapshot.returncode != 0:
             return "clear"
         rows = self._normalize_terminal_rows(snapshot.stdout)
-        if any(_MENU_ROW_RE.match(row) for row in rows):
-            return "menu"
-        non_blank = [row for row in (self._normalize_prompt(r) for r in rows) if row]
-        if not non_blank:
-            return "clear"
-        joined = " ".join(non_blank)
-        pos = joined.rfind(needle)  # most recent (bottom-most) occurrence wins
+        numbered = [i for i, row in enumerate(rows) if _MENU_ROW_RE.match(row)]
+        message = self._normalize_prompt(text)
+        needle = message[-60:]
+        non_blank = [
+            (i, n) for i, n in ((i, self._normalize_prompt(r)) for i, r in enumerate(rows)) if n
+        ]
+        joined = " ".join(n for _, n in non_blank)
+        pos = joined.rfind(needle) if needle else -1  # most recent (bottom-most) wins
         if pos == -1:
-            return "clear"
+            return "menu" if numbered else "clear"
         end_offset = pos + len(needle)
         cumulative = 0
         end_row = len(non_blank) - 1
-        for idx, row in enumerate(non_blank):
+        for idx, (_, row) in enumerate(non_blank):
             cumulative += len(row)
             if cumulative + idx >= end_offset:
                 end_row = idx
                 break
-        trailing = non_blank[end_row + 1 :]
+        tail_line = non_blank[end_row][0]
+        for i in numbered:
+            own = self._normalize_prompt(rows[i]).lstrip("❯>").strip()
+            if i > tail_line or own not in message:
+                return "menu"
+        trailing = [row for _, row in non_blank[end_row + 1 :]]
         if any(not self._is_terminal_chrome_row(row) for row in trailing):
             return "clear"
         return "holds"

@@ -413,6 +413,83 @@ async def test_composer_state_still_holds_under_the_v2_1_idle_footer(tmp_path: P
     await transport.stop()
 
 
+NUMBERED_MESSAGE = "1. Sand the faces before any glue.\n2. Prime them."
+NUMBERED_COMPOSER = [
+    "────────────────────────────────────────",
+    "❯ 1. Sand the faces before any glue.",
+    "  2. Prime them.",
+    "────────────────────────────────────────",
+    "⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents",
+]
+
+
+async def _composer_state_of(tmp_path: Path, screen: list[str], text: str) -> str:
+    transport = FakeTmuxInteractiveTransport(str(tmp_path))
+    await transport.start()
+    transport.capture_stdout = "\n".join(screen)
+    try:
+        return await transport._composer_state(text, transport._target_pane())  # noqa: SLF001
+    finally:
+        await transport.stop()
+
+
+@pytest.mark.asyncio
+async def test_composer_state_holds_a_numbered_message_that_looks_like_a_menu(
+    tmp_path: Path,
+) -> None:
+    """A message that starts "1. " sits in the composer as "❯ 1. …". It is our own
+    text, not a menu: reading it as one stopped the Enter retries, so a steer pasted
+    into a busy TUI stayed typed and was never sent."""
+    assert await _composer_state_of(tmp_path, NUMBERED_COMPOSER, NUMBERED_MESSAGE) == "holds"
+
+
+@pytest.mark.asyncio
+async def test_composer_state_sees_a_menu_opened_below_a_numbered_message(
+    tmp_path: Path,
+) -> None:
+    """Rows below the message's tail are never its own text, however they read."""
+    screen = [
+        "❯ 1. Sand the faces before any glue.",
+        "  2. Prime them.",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. No",
+    ]
+    assert await _composer_state_of(tmp_path, screen, NUMBERED_MESSAGE) == "menu"
+
+
+@pytest.mark.asyncio
+async def test_composer_state_sees_a_numbered_row_that_is_not_the_message(
+    tmp_path: Path,
+) -> None:
+    """A numbered row above the composer that the message does not contain is a menu."""
+    screen = [" ❯ 1. Allow", "   2. Deny", *NUMBERED_COMPOSER]
+    assert await _composer_state_of(tmp_path, screen, NUMBERED_MESSAGE) == "menu"
+
+
+@pytest.mark.asyncio
+async def test_paste_represses_enter_for_a_numbered_message_still_in_the_composer(
+    tmp_path: Path,
+) -> None:
+    transport = FakeTmuxInteractiveTransport(str(tmp_path))
+    await _collect_events(transport)
+    await transport.start()
+
+    def enter_count() -> int:
+        return sum(
+            1
+            for args, _ in transport.commands
+            if args and args[0] == "send-keys" and args[-1] == "Enter"
+        )
+
+    transport.capture_after_paste = "\n".join(NUMBERED_COMPOSER)
+    await transport.send_message(NUMBERED_MESSAGE)
+    expected = 1 + len(TmuxInteractiveTransport._SUBMIT_RETRY_DELAYS_S)
+    await _wait_until(lambda: enter_count() == expected, timeout=5.0)
+    await transport.stop()
+
+
 @pytest.mark.asyncio
 async def test_paste_confirm_stops_when_message_is_echoed_in_v2_1_history(
     tmp_path: Path,
