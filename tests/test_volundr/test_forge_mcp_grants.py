@@ -92,6 +92,8 @@ class TestOperatorRoute:
         assert stored.workload_config["forge_mcp"] == {
             "grants": ["lifecycle", "message"],
             "launch_id": first.launch_id,  # the running launch keeps its credential
+            "launch_grants": [],  # and the grants it was issued
+            "launch_credential": True,
         }
 
     async def test_next_start_mints_the_new_grants(self) -> None:

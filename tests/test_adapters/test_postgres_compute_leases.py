@@ -151,3 +151,38 @@ async def test_binding_requires_ownership_and_rechecks_idle_and_admission(setup)
             await repo.bind(bound)
     await repo.quarantine(idle.model_copy(update={"state": LeaseState.QUARANTINED}))
     assert "compute_leases.state = 'released'" in pool.execute.call_args.args[0]
+
+
+async def test_operations_hold_a_lock_pool_connection_not_a_forge_one():
+    """A start holds its operation while the guest calls back into Forge (LEX-3383).
+
+    With one connection in each pool, the callback's session read still gets a
+    connection from the Forge pool while the operation holds the lock pool's.
+    """
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    class OneConnectionPool:
+        def __init__(self):
+            self.slot = asyncio.Semaphore(1)
+            self.conn = AsyncMock()
+            self.conn.fetchval.return_value = True
+
+        @asynccontextmanager
+        async def _acquire(self):
+            async with self.slot:
+                yield self.conn
+
+        def acquire(self):
+            return self._acquire()
+
+    forge_pool, lock_pool = OneConnectionPool(), OneConnectionPool()
+    repo = PostgresComputeLeaseRepository(forge_pool, operation_pool=lock_pool)
+
+    async def callback_reads_the_session():
+        async with forge_pool.acquire():
+            return "read"
+
+    async with repo.operation(uuid4()):
+        assert await asyncio.wait_for(callback_reads_the_session(), timeout=1) == "read"
+    assert lock_pool.conn.fetchval.await_count == 1

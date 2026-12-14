@@ -992,7 +992,23 @@ def create_app(
                         runtime.configure_credentials(credential_store)
                 compute_provider = build_provider(compute)
                 compute_resources.push_async_callback(compute_provider.close)
-                compute_repository = PostgresComputeLeaseRepository(pool)
+                # Operation locks get their own pool: a guest start holds one while
+                # its broker calls back into Forge, whose session reads use `pool`.
+                # Sized to the configured allocation limit; past it, operations
+                # queue here, never on `pool`.
+                operation_pool = await compute_resources.enter_async_context(
+                    database_pool(
+                        settings.database.model_copy(
+                            update={
+                                "min_pool_size": 1,
+                                "max_pool_size": compute.max_machines,
+                            }
+                        )
+                    )
+                )
+                compute_repository = PostgresComputeLeaseRepository(
+                    pool, operation_pool=operation_pool
+                )
                 if compute.execution_catalog is not None:
                     if runtime is None:
                         active_leases = await compute_repository.list(

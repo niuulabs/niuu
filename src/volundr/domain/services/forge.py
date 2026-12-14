@@ -312,6 +312,21 @@ class ForgeService:
     ):
         return await self._session_service.set_forge_mcp_grants(session_id, grants, principal)
 
+    async def issue_forge_session_credential(
+        self,
+        session_id: UUID,
+        *,
+        principal: Principal | None = None,
+        launch_id: str,
+        broker_accepts_token: bool,
+    ):
+        return await self._session_service.issue_forge_session_credential(
+            session_id,
+            principal,
+            launch_id=launch_id,
+            broker_accepts_token=broker_accepts_token,
+        )
+
     async def delete_session(
         self,
         session_id: UUID,

@@ -95,7 +95,10 @@ from skuld.tool_result_preview import (
 from volundr.adapters.inbound.auth import extract_principal, require_role
 from volundr.adapters.inbound.conversation_voice import VOICE_DETAIL, voice_page
 from volundr.adapters.inbound.durable_transcripts import DurableTranscripts
-from volundr.adapters.inbound.forge_session_auth import require_bound_session
+from volundr.adapters.inbound.forge_session_auth import (
+    presents_scoped_credential,
+    require_bound_session,
+)
 from volundr.adapters.inbound.rest_projects import (
     create_projects_router,
     create_session_projects_router,
@@ -194,6 +197,8 @@ from volundr.domain.services.forge_session_launch import (
     FORGE_MCP_KEY,
     ForgeMcpGrantChangeRefusedError,
     ForgeMcpGrantEscalationError,
+    ForgeSessionCredentialRefusedError,
+    ForgeSessionCredentialUnavailableError,
 )
 from volundr.domain.services.notifications import QuestionStoreUnavailableError
 from volundr.domain.services.permission_auto_approval import (
@@ -677,6 +682,37 @@ class ForgeMcpGrantsResponse(BaseModel):
         default="next_start",
         description="Grants change only when a start mints a new session credential.",
     )
+
+
+class ForgeSessionCredentialRequest(BaseModel):
+    """Request body for ``POST /sessions/{id}/forge-session-credential``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    launch_id: str = Field(
+        min_length=1,
+        max_length=64,
+        description=(
+            "The launch the requesting broker was started for. Anything but the "
+            "session's current launch is refused (409) before a credential is minted."
+        ),
+    )
+    broker_accepts_token: bool = Field(
+        description=(
+            "Whether the broker that will run this launch reads forge_mcp.token. "
+            "false: Forge logs that the session runs without its own credential and "
+            "issues none."
+        ),
+    )
+
+
+class ForgeSessionCredentialResponse(BaseModel):
+    """A session's credential for its current launch. ``token`` is a secret."""
+
+    token: str = Field(description="The scoped forge_session bearer token.")
+    grants: list[ForgeMcpGrant] = Field(description="The grants the token carries.")
+    launch_id: str = Field(description="The launch the token is bound to.")
+    expires_at: int = Field(description="Backstop expiry (Unix seconds).")
 
 
 class SessionCreate(BaseModel):
@@ -3508,6 +3544,71 @@ def create_router(
                 session_id, data.grants, principal=principal
             ),
         )
+
+    @router.post(
+        "/sessions/{session_id}/forge-session-credential",
+        response_model=ForgeSessionCredentialResponse,
+        responses={
+            204: {"description": "No credential of its own: the broker runs on the node's."},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+        },
+        tags=["Sessions"],
+        include_in_schema=False,
+    )
+    async def issue_session_forge_credential(
+        request: Request,
+        data: ForgeSessionCredentialRequest,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> Response:
+        """The session's scoped credential for its current launch (VM session brokers).
+
+        A VM guest's launch wrapper calls this over the node's Forge callback link
+        and hands the token to Skuld in its process environment only, so the token
+        never passes through the runtime's audited commands or persisted bootstrap.
+        Operator credentials only: a session or other scoped credential gets 403,
+        in every identity mode (checked on the presented bearer itself, since an
+        allow-all identity adapter discards its claims). A request for any launch
+        but the session's current one gets 409 and no credential.
+        """
+        if presents_scoped_credential(request.scope):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="A scoped credential cannot fetch a session credential",
+            )
+        principal = await _optional_principal(request)
+        try:
+            issued = await forge.issue_forge_session_credential(
+                session_id,
+                principal=principal,
+                launch_id=data.launch_id,
+                broker_accepts_token=data.broker_accepts_token,
+            )
+        except ForgeSessionCredentialRefusedError as e:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to session {session_id}",
+            )
+        except SessionNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+        except ForgeSessionCredentialUnavailableError as e:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+        headers = {"Cache-Control": "no-store"}
+        if issued is None:
+            return Response(status_code=status.HTTP_204_NO_CONTENT, headers=headers)
+        body = ForgeSessionCredentialResponse(
+            token=issued.token,
+            grants=sorted(issued.grants),
+            launch_id=issued.launch_id,
+            expires_at=issued.expires_at,
+        )
+        return JSONResponse(content=body.model_dump(mode="json"), headers=headers)
 
     @router.delete(
         "/sessions/{session_id}",

@@ -27,8 +27,16 @@ def _lock_key(kind: str, key: str) -> int:
 
 
 class PostgresComputeLeaseRepository(ComputeLeaseRepository):
-    def __init__(self, pool: asyncpg.Pool):
+    def __init__(self, pool: asyncpg.Pool, operation_pool: asyncpg.Pool | None = None):
+        """``operation_pool`` holds the per-allocation operation locks.
+
+        An operation keeps its connection while the guest runtime starts, and a
+        guest's start can call back into Forge (a VM broker fetching its session
+        credential), which reads the session through ``pool``. Separate pools keep
+        those callbacks from waiting for the very starts that wait for them.
+        """
         self._pool = pool
+        self._operation_pool = operation_pool or pool
         self._operation: ContextVar[tuple | None] = ContextVar("compute_operation", default=None)
 
     async def reserve(self, lease: ComputeLease, limit: int) -> ComputeLease:
@@ -138,7 +146,7 @@ class PostgresComputeLeaseRepository(ComputeLeaseRepository):
             raise RuntimeError("Compute operations cannot be nested")
         # ponytail: one connection per in-flight operation; the DB pool bounds concurrency.
         # No transaction is held over network calls; connection death releases the lock.
-        async with self._pool.acquire() as conn:
+        async with self._operation_pool.acquire() as conn:
             key = _lock_key("lease", str(lease_id))
             locked = await conn.fetchval("SELECT pg_try_advisory_lock($1)", key)
             if not locked:

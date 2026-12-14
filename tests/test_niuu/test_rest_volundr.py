@@ -2384,3 +2384,140 @@ def test_forge_health_is_forwarded_with_presented_file_usage() -> None:
     assert response.status_code == 200
     assert response.json()["presented_files"] == health["presented_files"]
     assert response.json()["instance_id"] == "alpha"
+
+
+def _credential_client(answer: StarletteResponse) -> tuple[TestClient, list[dict[str, Any]]]:
+    embedded = FastAPI()
+    seen: list[dict[str, Any]] = []
+
+    @embedded.get("/api/v1/forge/sessions/local-s1")
+    async def get_local_session() -> dict[str, Any]:
+        return {"id": "local-s1", "name": "Local", "status": "running"}
+
+    @embedded.post("/api/v1/forge/sessions/local-s1/forge-session-credential")
+    async def issue(request: Request) -> StarletteResponse:
+        seen.append(await request.json())
+        return answer
+
+    client = _client(
+        [
+            _instance(
+                "local",
+                base_url="embedded://local-forge",
+                is_default=True,
+                config={"transport": "embedded"},
+            )
+        ],
+        embedded_forge_app=embedded,
+    )
+    return client, seen
+
+
+def test_session_credential_is_served_by_the_local_forge_uncached() -> None:
+    from starlette.responses import JSONResponse
+
+    client, seen = _credential_client(
+        JSONResponse(
+            {"token": "synthetic", "grants": ["message"], "launch_id": "l", "expires_at": 1}
+        )
+    )
+    response = client.post(
+        "/api/v1/forge/sessions/local-s1/forge-session-credential",
+        headers=_headers(),
+        json={"launch_id": "l", "broker_accepts_token": True},
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["grants"] == ["message"]
+    assert seen == [{"launch_id": "l", "broker_accepts_token": True}]
+
+
+def test_session_credential_204_and_refusals_pass_through() -> None:
+    client, _ = _credential_client(StarletteResponse(status_code=204))
+    none = client.post(
+        "/api/v1/forge/sessions/local-s1/forge-session-credential",
+        headers=_headers(),
+        json={"launch_id": "l", "broker_accepts_token": False},
+    )
+    assert none.status_code == 204 and none.content == b""
+    assert none.headers["cache-control"] == "no-store"
+    client, _ = _credential_client(
+        StarletteResponse(content=b'{"detail":"stopped"}', status_code=409)
+    )
+    refused = client.post(
+        "/api/v1/forge/sessions/local-s1/forge-session-credential",
+        headers=_headers(),
+        json={"launch_id": "l", "broker_accepts_token": True},
+    )
+    assert refused.status_code == 409
+
+
+@respx.mock(assert_all_mocked=True)
+def test_session_credential_lookup_never_leaves_the_node() -> None:
+    """No Guild owner probe: the caller's bearer never reaches another node."""
+    embedded = FastAPI()
+    client = _client(
+        [
+            _instance(
+                "local",
+                base_url="embedded://local-forge",
+                is_default=True,
+                config={"transport": "embedded"},
+            ),
+            _instance("beta", base_url="http://beta"),
+        ],
+        embedded_forge_app=embedded,
+    )
+    path = "/api/v1/forge/sessions/s2/forge-session-credential"
+    posted = client.post(
+        path, headers=_headers(), json={"launch_id": "l", "broker_accepts_token": True}
+    )
+    fetched = client.get(path, headers=_headers())
+    assert posted.status_code == 404
+    assert fetched.status_code in {404, 405}
+    assert not respx.calls
+
+
+@respx.mock(assert_all_mocked=True)
+def test_session_credential_needs_a_local_forge() -> None:
+    client = _client([_instance("beta", base_url="http://beta", is_default=True)])
+    response = client.post(
+        "/api/v1/forge/sessions/s2/forge-session-credential",
+        headers=_headers(),
+        json={"launch_id": "l", "broker_accepts_token": True},
+    )
+    assert response.status_code == 503
+    assert not respx.calls
+
+
+@pytest.mark.parametrize("carrier", ["header", "token", "access_token"])
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"token_use": "valkyrie_build", "scopes": ["forge:session:create"]},
+        {"type": "pat", "scope": "forge:session:create"},
+    ],
+)
+def test_session_credential_refuses_scoped_credentials_in_every_carrier(carrier, claims) -> None:
+    """Forwarding drops the query string, so the gateway checks every carrier itself."""
+    import jwt
+    from starlette.responses import JSONResponse
+
+    client, seen = _credential_client(
+        JSONResponse({"token": "synthetic", "grants": [], "launch_id": "l", "expires_at": 1})
+    )
+    token = jwt.encode({"sub": "u", **claims}, "synthetic-signing-key-0123456789abcdef", "HS256")
+    headers = _headers()
+    params = None
+    if carrier == "header":
+        headers = {**headers, "Authorization": f"Bearer {token}"}
+    else:
+        params = {carrier: token}
+    response = client.post(
+        "/api/v1/forge/sessions/local-s1/forge-session-credential",
+        headers=headers,
+        params=params,
+        json={"launch_id": "l", "broker_accepts_token": True},
+    )
+    assert response.status_code == 403
+    assert seen == []

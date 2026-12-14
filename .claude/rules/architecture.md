@@ -117,11 +117,27 @@ principal for "this one session".
   exist, be on the same launch, and not be stopped or archived, so restarting a
   session revokes the previous launch's token.
 
-Known gap (deliberate, for now): only the local process pod manager delivers
-the credential to the broker (`delivers_forge_session_token`). The Kubernetes,
-Flux and OpenShell pod managers do not, so sessions they launch have no Forge
-MCP credential. The Volundr chart therefore leaves `session_tokens` off unless
-workload identity signs with a configured key. When adding a NEW Forge route a
+Delivery (`delivers_forge_session_token`): the local process pod manager puts
+the credential in the broker's process env. `VmPodManager` delivers when every
+guest runtime it composes declares it (`VmRuntime.delivers_forge_session_token`):
+such a runtime never carries the token in a bootstrap (persisted, replayed) or a
+guest command (possibly audited, as HGX exec is). Each start passes the runtime
+only the non-secret launch id (`VmRuntime.for_forge_launch`, never persisted);
+the guest's launch wrapper (`volundr.adapters.outbound.forge_session_pull`)
+fetches that launch's credential from `POST /sessions/{id}/forge-session-credential`
+over the guest's Forge link and hands it to Skuld in its process env only. That
+route refuses any launch but the current one, issues the grants recorded for the
+launch at start (`forge_mcp.launch_grants`), refuses a stopped or archived
+session, and admits operator credentials only: any scoped bearer, in any carrier
+(header, `?token=`, `?access_token=`), gets 403, checked on the bearer itself so
+allow-all identity mode cannot admit one. A token goes only to a guest Skuld that
+declares `FORGE_SESSION_CREDENTIAL_ISOLATION` (no agent process it spawns sees
+the broker's credentials); any other runs on its own credential, with a warning.
+
+Known gap (deliberate, for now): the Kubernetes, Flux and OpenShell pod
+managers do not deliver, so sessions they launch have no Forge MCP credential.
+The Volundr chart therefore leaves `session_tokens` off unless workload
+identity signs with a configured key. When adding a NEW Forge route a
 session broker may call, add it to the allow-list and give it a
 `require_scope(...)` naming a `forge:*` scope.
 

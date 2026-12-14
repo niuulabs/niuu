@@ -99,6 +99,37 @@ class VmRuntime(ABC):
         """Stop execution and durably preserve session data before machine disposal."""
 
     @property
+    def delivers_forge_session_token(self) -> bool:
+        """Whether this runtime's guest broker receives its Forge session credential.
+
+        A runtime that declares it has its guest fetch the credential at each
+        broker launch (``POST /sessions/{id}/forge-session-credential``, see
+        :mod:`volundr.adapters.outbound.forge_session_pull`) and keeps it in the
+        broker's process environment only. ``SessionSpec.forge_session`` itself
+        must never enter a bootstrap: bootstraps are persisted and replayed, and
+        guest commands may be audited.
+        """
+        return False
+
+    def for_forge_launch(
+        self, lease: ComputeLease, bootstrap: MachineBootstrap, launch_id: str | None
+    ) -> MachineBootstrap:
+        """This start's bootstrap: the persisted one plus the launch it is for.
+
+        ``launch_id`` is the session's current launch (non-secret) when Forge
+        issues it a credential, else ``None``. The result is passed to
+        :meth:`start` only and never persisted, so a replayed bootstrap cannot
+        fetch for a launch it was not started for, and a restart into a new
+        launch reaches a broker that is still running. A runtime that delivers
+        must override this; the default only accepts ``None``.
+        """
+        if launch_id is None:
+            return bootstrap
+        raise NotImplementedError(
+            f"{type(self).__name__} declares no Forge session credential delivery"
+        )
+
+    @property
     def supports_reuse(self) -> bool:
         return False
 

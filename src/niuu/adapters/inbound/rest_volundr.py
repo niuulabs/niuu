@@ -38,6 +38,7 @@ from niuu.adapters.inbound.attachment_proxy import (
     stream_remote_attachment,
 )
 from niuu.adapters.inbound.auth import extract_principal, presented_session_claims
+from niuu.adapters.inbound.auth_context import presents_scoped_credential
 from niuu.adapters.inbound.forge_notification_feed import (
     FEEDLESS_INSTANCES_HEADER,
     CursorError,
@@ -4244,6 +4245,50 @@ def create_volundr_router(
         Operators only: the owning Forge refuses scoped credentials and audits changes.
         """
         return await _forward_forge_mcp(request, principal, session_id, "PUT", body)
+
+    @router.post("/sessions/{session_id}/forge-session-credential", include_in_schema=False)
+    async def issue_session_forge_credential(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        body: dict[str, Any] = Body(...),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """A VM session broker's own Forge credential, from this node's Forge only.
+
+        The guest's launch wrapper calls its own Forge through its callback link.
+        The token is a secret, so it is served only by this node's embedded Forge:
+        the request never leaves the node (no Guild owner lookup, which would send
+        the caller's bearer to other nodes), and a session this Forge does not own
+        gets its 404.
+        """
+        if presents_scoped_credential(request.scope):
+            # Checked here, in every identity mode: forwarding drops the query
+            # string, so the Forge behind would see an anonymous operator.
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "A scoped credential cannot fetch a session credential",
+            )
+        instance = await _local_session_instance(
+            service, principal, request, honour_selection=False
+        )
+        response = await _request_remote(
+            instance,
+            request,
+            method="POST",
+            path=f"/sessions/{session_id}/forge-session-credential",
+            json_body=body,
+            embedded_app=embedded_forge_app,
+        )
+        _ensure_remote_success(response)
+        headers = {"Cache-Control": "no-store"}
+        if response.status_code == status.HTTP_204_NO_CONTENT:
+            return Response(status_code=status.HTTP_204_NO_CONTENT, headers=headers)
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type="application/json",
+            headers=headers,
+        )
 
     async def _forward_native_controls(
         request: Request, principal: Principal, session_id: str, method: str, suffix: str = ""

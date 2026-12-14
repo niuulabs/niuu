@@ -69,10 +69,14 @@ from volundr.domain.ports import (
 from volundr.domain.presented_files import PresentedFileStore
 from volundr.domain.projects import SessionCoordination
 from volundr.domain.services.forge_session_launch import (
+    REVOKED_STATUSES,
     ForgeMcpGrantChangeRefusedError,
     ForgeMcpGrantEscalationError,
     ForgeMcpGrants,
+    ForgeSessionCredentialRefusedError,
+    ForgeSessionCredentialUnavailableError,
     grants_in,
+    launch_grants_of,
     launch_id_of,
     launch_spec_grants,
     stored_grant_values,
@@ -1761,10 +1765,23 @@ class SessionService:
             beyond = added - grants_from_scopes(principal.scopes)
             if beyond:
                 raise ForgeMcpGrantEscalationError(session.id, beyond)
+        grants = stored | requested | from_spec
+        role = session.coordination.role if session.coordination is not None else None
         return with_forge_mcp(
             workload_config,
-            grants=stored | requested | from_spec,
+            grants=grants,
             launch_id=new_launch_id(),
+            # What this launch is issued, fixed until the next start.
+            launch_grants=grants | self._forge_mcp_default_grants | self._role_grants(role),
+            launch_credential=self._issues_forge_session(session),
+        )
+
+    def _issues_forge_session(self, session: Session) -> bool:
+        """Whether a launch of ``session`` gets a credential (what start mints)."""
+        return (
+            self._forge_session_tokens is not None
+            and getattr(self._pod_manager, "delivers_forge_session_token", False)
+            and bool(session.owner_id)
         )
 
     async def worked_seconds_24h(self, session_ids: list[UUID]) -> dict[UUID, int] | None:
@@ -1866,6 +1883,93 @@ class SessionService:
         await self._check_access(session, principal, action)
         return session
 
+    async def issue_forge_session_credential(
+        self,
+        session_id: UUID,
+        principal: Principal | None,
+        *,
+        launch_id: str,
+        broker_accepts_token: bool,
+    ) -> IssuedForgeSessionToken | None:
+        """The current launch's credential, for a broker that fetches its own.
+
+        A VM runtime cannot put the credential in what it sends a guest (that goes
+        through audited or persisted channels), so the guest's launch wrapper
+        fetches it from Forge over its callback link and keeps it only in the
+        broker's process environment. The caller is the node's operator
+        credential, or an anonymous caller on a Forge that admits anonymous
+        operator access; any scoped credential is refused, so no session can mint
+        a token for another. ``launch_id`` is the launch the requesting broker was
+        started for: anything but the session's current launch is refused before
+        minting, so a delayed or replayed launch gets nothing. The token carries
+        the grants issued to that launch (never grants changed since, which apply
+        at the next start) and is bound to it exactly as the one minted at start,
+        so a restart or stop revokes it.
+
+        Returns ``None`` when the broker gets no credential of its own: session
+        tokens are turned off on this Forge, the broker does not declare credential
+        isolation (an older Skuld; logged as a warning), or the session has no owner.
+        Raises :class:`ForgeSessionCredentialUnavailableError` when Forge refuses
+        this request (stopped session, launch not current, pod manager that does
+        not deliver).
+        """
+        if principal is not None and (principal.token_use or principal.scopes):
+            raise ForgeSessionCredentialRefusedError(session_id, principal.token_use or "scoped")
+        session = await self._repository.get(session_id)
+        if session is None:
+            raise SessionNotFoundError(session_id)
+        await self._check_access(session, principal, "update")
+        if not getattr(self._pod_manager, "delivers_forge_session_token", False):
+            raise ForgeSessionCredentialUnavailableError(
+                session_id, "this Forge's pod manager does not deliver session credentials"
+            )
+        if session.status in REVOKED_STATUSES:
+            raise ForgeSessionCredentialUnavailableError(
+                session_id, f"the session is {session.status.value}"
+            )
+        current = launch_id_of(session.workload_config)
+        if current is None:
+            raise ForgeSessionCredentialUnavailableError(session_id, "it has no current launch")
+        if launch_id != current:
+            # A delayed or replayed launch of an earlier start: it gets nothing.
+            raise ForgeSessionCredentialUnavailableError(
+                session_id,
+                f"the request is for launch {launch_id}, which is not the session's "
+                f"current launch {current}",
+            )
+        if self._forge_session_tokens is None:
+            # The operator turned session tokens off: the broker runs on its own
+            # credential, as every session on this Forge does.
+            logger.info(
+                "Session %s gets no Forge credential of its own: "
+                "forge_mcp.session_tokens.enabled is false",
+                session_id,
+            )
+            return None
+        if launch_grants_of(session.workload_config) is None:
+            raise ForgeSessionCredentialUnavailableError(
+                session_id,
+                "its current launch was started by an earlier Forge, which recorded no "
+                "launch grants; stop and start the session to give it a credential",
+            )
+        if not broker_accepts_token:
+            logger.warning(
+                "Session %s: its broker cannot keep a session credential from its agents, "
+                "so it runs on its own credential and its Forge MCP grants do not apply; "
+                "upgrade Skuld on the node to apply grants",
+                session_id,
+            )
+            return None
+        issued = self._mint_forge_session(session)
+        if issued is not None:
+            logger.info(
+                "Issued session %s its Forge credential for launch %s (grants: %s)",
+                session_id,
+                issued.launch_id,
+                ",".join(grant.value for grant in issued.grants) or "none",
+            )
+        return issued
+
     def _launch_spec_for(self, name: str | None):
         """The launch spec a start applies (as the launch-spec contributor resolves it)."""
         if self._launch_spec_provider is None:
@@ -1891,7 +1995,9 @@ class SessionService:
                 session.id,
             )
             return None
-        grants = self.forge_mcp_grants(session).effective
+        grants = launch_grants_of(session.workload_config)
+        if grants is None:
+            raise RuntimeError(f"Session {session.id} started without its Forge MCP launch grants")
         return self._forge_session_tokens.mint(
             session_id=session.id,
             session_name=session.name,

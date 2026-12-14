@@ -29,7 +29,6 @@ facade forwards to an embedded Forge.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from urllib.parse import parse_qsl
 from uuid import UUID
 
 from fastapi import HTTPException, Request, status
@@ -37,6 +36,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
+from niuu.adapters.inbound.auth_context import presented_credentials, presents_scoped_credential
 from niuu.domain.services.forge_session_policy import (
     ROUTE_POLICIES,
     Binding,
@@ -48,8 +48,8 @@ from niuu.domain.services.forge_session_policy import (
 from niuu.domain.services.forge_session_token import ForgeSessionClaims, ForgeSessionTokenError
 from niuu.domain.services.token_scope import OPENSHELL_SESSION_TOKEN_USE
 from niuu.forge_mcp.credentials import is_forge_session_token
-from volundr.domain.models import Session, SessionStatus
-from volundr.domain.services.forge_session_launch import launch_id_of
+from volundr.domain.models import Session
+from volundr.domain.services.forge_session_launch import REVOKED_STATUSES, launch_id_of
 
 __all__ = [
     "ROUTE_POLICIES",
@@ -59,20 +59,17 @@ __all__ = [
     "authorize",
     "forge_session_claims",
     "match_policy",
+    "presents_scoped_credential",
     "require_bound_session",
     "session_token_in",
 ]
 
 STATE_KEY = "forge_session"
-_TOKEN_QUERY_PARAM = "token"
-_BEARER_PREFIX = "bearer "
 #: WebSocket close codes mirroring HTTP 401 / 403 (the 4xxx range is application-defined).
 _WS_UNAUTHORIZED = 4401
 _WS_FORBIDDEN = 4403
 #: A WebSocket close reason must fit a 125-byte control frame.
 _WS_REASON_CHARS = 120
-#: A session credential is revoked once its session reaches one of these states.
-_REVOKED_STATUSES = frozenset({SessionStatus.STOPPED, SessionStatus.ARCHIVED})
 
 
 class ForgeSessionDeniedError(Exception):
@@ -85,25 +82,15 @@ class ForgeSessionDeniedError(Exception):
 
 
 def _presented_tokens(scope: Scope) -> list[str]:
-    tokens: list[str] = []
-    for name, value in scope.get("headers") or ():
-        if name.lower() == b"authorization":
-            text = value.decode("latin-1").strip()
-            if text.lower().startswith(_BEARER_PREFIX):
-                tokens.append(text[len(_BEARER_PREFIX) :].strip())
-    query = scope.get("query_string") or b""
-    for key, value in parse_qsl(query.decode("latin-1"), keep_blank_values=False):
-        if key == _TOKEN_QUERY_PARAM:
-            tokens.append(value)
-    return tokens
+    return presented_credentials(scope)
 
 
 def session_token_in(scope: Scope) -> str:
     """The ``forge_session`` token a request presents, or ``""``.
 
-    Envoy accepts a bearer in the Authorization header and in ``?token=``, so
-    both are inspected; a session token in either one makes this a session-token
-    request, whatever else the other carries.
+    Envoy accepts a bearer in the Authorization header and in ``?token=`` /
+    ``?access_token=``, so all are inspected; a session token in any of them makes
+    this a session-token request, whatever else the others carry.
     """
     for token in _presented_tokens(scope):
         if is_forge_session_token(token):
@@ -176,7 +163,7 @@ def _check_not_revoked(claims: ForgeSessionClaims, bound: Session | None) -> Non
             status.HTTP_401_UNAUTHORIZED,
             "Forge session token revoked: the session has been restarted since it was issued",
         )
-    if bound.status in _REVOKED_STATUSES:
+    if bound.status in REVOKED_STATUSES:
         raise ForgeSessionDeniedError(
             status.HTTP_401_UNAUTHORIZED,
             f"Forge session token revoked: the session is {bound.status.value}",

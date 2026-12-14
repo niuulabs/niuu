@@ -32,6 +32,7 @@ from volundr.domain.models import Session, SessionSpec, SessionStatus
 from volundr.domain.ports import PodManager, PodStartResult, SessionCapacity
 from volundr.domain.services.compute_leases import ComputeLeaseService
 from volundr.domain.services.execution_catalog import ExecutionPlanResolver
+from volundr.domain.services.forge_session_launch import credential_launch_of
 from volundr.domain.vm_runtime import (
     ProfileAwareVmRuntime,
     VmRuntime,
@@ -46,6 +47,19 @@ class VmPodManager(PodManager):
     @property
     def runtime_backend(self) -> str:
         return "vm"
+
+    @property
+    def delivers_forge_session_token(self) -> bool:
+        """Only when every composed guest runtime delivers the credential itself.
+
+        The token is never part of a bootstrap: the guest fetches it at launch
+        (see :attr:`VmRuntime.delivers_forge_session_token`).
+        """
+        runtimes = (
+            *((self._runtime,) if self._runtime is not None else ()),
+            *self._execution_runtimes.values(),
+        )
+        return bool(runtimes) and all(runtime.delivers_forge_session_token for runtime in runtimes)
 
     def __init__(
         self,
@@ -445,9 +459,13 @@ class VmPodManager(PodManager):
                     bootstrap = await service.bootstrap_for(lease)
             # Survives the timeout's cancellation of the wait, so the failure says why.
             wait: dict = {"count": 0, "reason": None}
+            # Non-secret: the launch this start is for, never persisted with the bootstrap.
+            launch_id = spec.forge_session.launch_id if spec.forge_session is not None else None
             try:
                 async with asyncio.timeout(self._provisioning_timeout):
-                    lease = await self._wait_and_start(service, session, lease, bootstrap, wait)
+                    lease = await self._wait_and_start(
+                        service, session, lease, bootstrap, wait, launch_id
+                    )
             except TimeoutError:
                 if wait["reason"] is None:
                     raise
@@ -491,6 +509,7 @@ class VmPodManager(PodManager):
         lease: ComputeLease,
         bootstrap: MachineBootstrap,
         wait: dict,
+        launch_id: str | None = None,
     ) -> ComputeLease:
         while True:
             try:
@@ -514,7 +533,7 @@ class VmPodManager(PodManager):
                 and lease.machine.addresses
             ):
                 try:
-                    await self._start_runtime(lease.id, bootstrap)
+                    await self._start_runtime(lease.id, bootstrap, launch_id)
                     self._wait_reasons.pop(session.id, None)
                     return lease
                 except ComputeLeaseBusyError:
@@ -540,13 +559,22 @@ class VmPodManager(PodManager):
         return f"VM runtime did not become ready within {self._provisioning_timeout:g}s: {reason}"
 
     async def _retry_failed_runtime(self, lease_id: UUID):
-        """Re-open only a failed guest-runtime start on the same running machine."""
+        """Re-open the guest-runtime start for this start of the session.
+
+        A failed start on the same running machine is retried. A runtime that a
+        previous start completed is marked not started: this start is a new launch,
+        so until its own runtime start completes, an interrupted start is recovered
+        (``status``) instead of reporting the previous launch's broker as running.
+        """
         service, repository, _ = self._configured()
         async with repository.operation(lease_id):
             lease = await repository.get(lease_id)
             if lease is None:
                 raise RuntimeError("VM claim disappeared before runtime retry")
             if lease.state != LeaseState.FAILED:
+                if lease.runtime_started:
+                    lease = lease.model_copy(update={"runtime_started": False})
+                    await repository.save(lease)
                 return lease
             if (
                 lease.error != "Runtime startup failed; inspect guest and stop session"
@@ -657,7 +685,9 @@ class VmPodManager(PodManager):
             raise ValueError("Selected compute profile is not configured by the provider")
         return requested
 
-    async def _start_runtime(self, lease_id: UUID, bootstrap: MachineBootstrap) -> None:
+    async def _start_runtime(
+        self, lease_id: UUID, bootstrap: MachineBootstrap, launch_id: str | None = None
+    ) -> None:
         service, repository, _ = self._configured()
         async with repository.operation(lease_id):
             lease = await repository.get(lease_id)
@@ -675,7 +705,9 @@ class VmPodManager(PodManager):
                     await runtime.prepare(lease, bootstrap)
                     lease = lease.model_copy(update={"runtime_data_started": True})
                     await repository.save(lease)
-                    await runtime.start(lease, bootstrap)
+                    await runtime.start(
+                        lease, runtime.for_forge_launch(lease, bootstrap, launch_id)
+                    )
                     await repository.save(lease.model_copy(update={"runtime_started": True}))
             except VmRuntimeUnavailableError:
                 raise
@@ -719,9 +751,22 @@ class VmPodManager(PodManager):
         await repository.save(lease)
         return lease
 
-    async def _recover_runtime(self, lease_id: UUID, bootstrap: MachineBootstrap) -> None:
+    def _recovery_launch(self, session: Session) -> str | None:
+        """The launch a recovered start is for: the session's current one.
+
+        Only when the start recorded that this launch gets a credential
+        (``forge_mcp.launch_credential``): with session tokens off, no owner, or a
+        launch started by an earlier Forge, recovery passes none and calls nothing.
+        """
+        if not self.delivers_forge_session_token:
+            return None
+        return credential_launch_of(session.workload_config)
+
+    async def _recover_runtime(
+        self, lease_id: UUID, bootstrap: MachineBootstrap, launch_id: str | None = None
+    ) -> None:
         try:
-            await self._start_runtime(lease_id, bootstrap)
+            await self._start_runtime(lease_id, bootstrap, launch_id)
         except (VmRuntimeUnavailableError, ComputeLeaseBusyError):
             # Booting/busy claims are retried by the next reconciliation.
             return
@@ -776,7 +821,7 @@ class VmPodManager(PodManager):
             # idempotent and never restores over an initialized allocation.
             if lease.id not in self._recoveries:
                 self._recoveries[lease.id] = asyncio.create_task(
-                    self._recover_runtime(lease.id, bootstrap)
+                    self._recover_runtime(lease.id, bootstrap, self._recovery_launch(session))
                 )
             return SessionStatus.PROVISIONING
         if not await runtime.ready(lease, bootstrap):

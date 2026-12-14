@@ -46,6 +46,19 @@ class ProfiledVmRuntime(VmRuntime):
             profile = self._default_profile
         return self._for_profile(profile)
 
+    @property
+    def delivers_forge_session_token(self) -> bool:
+        """Only when every profile's runtime delivers (Forge mints per pod manager)."""
+        return all(
+            runtime.delivers_forge_session_token
+            for runtime in (self._default, *self._profiles.values())
+        )
+
+    def for_forge_launch(
+        self, lease: ComputeLease, bootstrap: MachineBootstrap, launch_id: str | None
+    ) -> MachineBootstrap:
+        return self._for_profile(lease.profile).for_forge_launch(lease, bootstrap, launch_id)
+
     def configure_credentials(self, credential_store: CredentialStorePort) -> None:
         for runtime in (self._default, *self._profiles.values()):
             if isinstance(runtime, CredentialAwareVmRuntime):

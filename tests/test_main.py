@@ -402,9 +402,14 @@ class TestLifespan:
         repository.policies["test-pool"] = ComputePoolPolicy(profile="removed", max_machines=1)
         runtime = AsyncMock(spec=VmRuntime)
 
+        pools: list = []
+
         @asynccontextmanager
-        async def _mock_db_pool(_config):
-            yield mock_pool
+        async def _mock_db_pool(config):
+            # The Forge pool first, then the compute operation-lock pool.
+            pool = mock_pool if not pools else AsyncMock()
+            pools.append((config, pool))
+            yield pool
 
         settings = Settings(
             pod_manager={
@@ -442,7 +447,7 @@ class TestLifespan:
             patch(
                 "volundr.adapters.outbound.postgres_compute_leases.PostgresComputeLeaseRepository",
                 return_value=repository,
-            ),
+            ) as repository_class,
             patch("volundr.main.import_class", return_value=lambda **_kwargs: runtime),
         ):
             app = create_app(settings)
@@ -452,6 +457,12 @@ class TestLifespan:
 
         assert provider.closed
         runtime.close.assert_awaited_once()
+        # Operation locks hold their own pool (LEX-3383), sized to the allocation limit,
+        # so a guest's callback into Forge never waits on a start holding `pool`.
+        (operation_config, operation_pool) = pools[1]
+        assert operation_pool is not mock_pool
+        assert operation_config.max_pool_size == 1
+        repository_class.assert_called_once_with(mock_pool, operation_pool=operation_pool)
 
     def test_lifespan_initializes_audit_subscriber(self):
         """Lifespan must run startup/shutdown without error when sleipnir is disabled.

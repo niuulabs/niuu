@@ -51,6 +51,10 @@ from skuld.transports.mcp_config import (
     build_sdk_mcp_servers,
     require_connected_mcp_servers,
 )
+from skuld.transports.session_env import (
+    masking_inherited_credentials,
+    sdk_version_probe_skipped_with_credentials,
+)
 from skuld.transports.session_tools import SessionTools, compose_prompt
 from skuld.transports.tool_shims import ensure_codex_tool_shims
 
@@ -747,7 +751,8 @@ class SDKTransport(CLITransport):
             "effort": _claude_effort_for_model(self._model),
             # A fresh Forge session must NEVER --continue the cwd's project history.
             "continue_conversation": False,
-            "env": env,
+            # The SDK merges os.environ under this: blank the broker's credentials.
+            "env": masking_inherited_credentials(env),
         }
         if tools and tools.claude_plugin_dirs:
             option_kwargs["plugins"] = [
@@ -786,7 +791,8 @@ class SDKTransport(CLITransport):
             option_kwargs["session_id"] = str(uuid.uuid4())
         options = ClaudeAgentOptions(**option_kwargs)
         client = ClaudeSDKClient(options)
-        self._client = await client.__aenter__()
+        with sdk_version_probe_skipped_with_credentials():
+            self._client = await client.__aenter__()
         if self._read_only_mcp_only:
             try:
                 await self._wait_for_required_mcp_servers()

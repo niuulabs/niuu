@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -211,3 +212,78 @@ def test_every_engine_module_builds_env_through_the_scrubber() -> None:
         and ("dict(os.environ)" in path.read_text() or "**os.environ" in path.read_text())
     ]
     assert offenders == []
+
+
+async def test_the_sdk_cli_never_inherits_a_broker_credential(
+    broker_env: None, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Claude Agent SDK spawns with ``{**os.environ, **options.env}`` (LEX-3383).
+
+    A VM broker holds its session's Forge credential in its own environment, so the
+    SDK transport must blank every broker credential it would otherwise inherit.
+    """
+    import os
+
+    from claude_agent_sdk._errors import CLIConnectionError
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    from skuld.transports.sdk import SDKTransport
+
+    spawns: list[dict] = []
+
+    async def capture_spawn(command, **kwargs):
+        # The version probe (`claude -v`) passes no env: it would inherit os.environ.
+        spawns.append({"command": list(command), "env": kwargs.get("env")})
+        raise RuntimeError("synthetic spawn intercepted")
+
+    class Client:
+        def __init__(self, options):
+            self.options = options
+
+        async def __aenter__(self):
+            self.options.cli_path = "/test-only/claude"
+            await SubprocessCLITransport(prompt="", options=self.options).connect()
+
+    monkeypatch.delenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", raising=False)
+    with (
+        patch("skuld.transports.sdk.ClaudeSDKClient", Client),
+        patch(
+            "claude_agent_sdk._internal.transport.subprocess_cli.anyio.open_process",
+            side_effect=capture_spawn,
+        ),
+        pytest.raises(CLIConnectionError, match="synthetic spawn intercepted"),
+    ):
+        await SDKTransport(workspace_dir=str(tmp_path))._connect_client()
+    # Every process the SDK spawns: the version probe, then the CLI.
+    for spawn in spawns:
+        inherited = spawn["env"] if spawn["env"] is not None else dict(os.environ)
+        assert all(value not in inherited.values() for value in BROKER_SECRETS.values()), spawn[
+            "command"
+        ]
+    assert [s["command"][-1] for s in spawns if s["command"][-1] == "-v"] == []
+    env = spawns[-1]["env"]
+    leaked = sorted(name for name, value in BROKER_SECRETS.items() if env.get(name) == value)
+    assert not leaked, f"broker credentials reached the SDK CLI: {leaked}"
+    assert all(value not in env.values() for value in BROKER_SECRETS.values())
+    assert env["SKULD__SESSION__ID"] == "s-1" and os.environ["SKULD__FORGE_MCP__TOKEN"]
+
+
+def test_masking_keeps_what_the_spawner_sets(broker_env: None) -> None:
+    from skuld.transports.session_env import masking_inherited_credentials
+
+    masked = masking_inherited_credentials({"PATH": "/bin", "SKULD__DSH__API_KEY": "chosen"})
+    assert masked["PATH"] == "/bin" and masked["SKULD__DSH__API_KEY"] == "chosen"
+    assert masked["SKULD__FORGE_MCP__TOKEN"] == "" and masked["DATABASE__PASSWORD"] == ""
+    assert "OPENAI_API_KEY" not in masked
+
+
+def test_the_sdk_version_probe_switch_is_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
+    from skuld.transports.session_env import sdk_version_probe_skipped_with_credentials
+
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin"})
+    with sdk_version_probe_skipped_with_credentials() as skipped:
+        assert skipped is False and "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK" not in os.environ
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin", **BROKER_SECRETS})
+    with sdk_version_probe_skipped_with_credentials() as skipped:
+        assert skipped is True and os.environ["CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"] == "1"
+    assert "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK" not in os.environ

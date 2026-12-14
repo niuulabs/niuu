@@ -86,6 +86,64 @@ cannot be created there); set `forgeMcp.session_tokens.enabled` to override.
 ### Where the credential is delivered
 
 - **Local process mode (mini mode):** the broker's process environment.
+- **VM sessions (`VmPodManager`), such as Horde runner slots (`niuu_hgx`):** when the
+  guest runtime declares `delivers_forge_session_token`. Its bootstrap is persisted
+  and its guest commands can be audited in clear (HGX's exec log), so the token goes
+  in neither. Each start hands the runtime only the launch it is for (a non-secret
+  launch id, never persisted); the launch script runs a short program with Skuld's
+  interpreter (`python -P`, in the session directory outside the checkout) that asks
+  `POST /api/v1/forge/sessions/{id}/forge-session-credential` for that launch over the
+  guest's Forge callback link, sets `SKULD__FORGE_MCP__TOKEN` /
+  `SKULD__FORGE_MCP__GRANTS` in its own environment and becomes `python -P -m skuld` in
+  the workspace. Neither process imports from the checkout: `-P`, plus dropping empty
+  and relative `PYTHONPATH` entries. Nothing of that isolation is exported, so agents
+  run an ordinary Python (`python -m <local package>` works in the workspace). Skuld's
+  settings (the bearer) are read in the session directory, never from a checkout
+  `config.yaml`. A 200 that is not a valid credential for the launch is a refusal.
+  Proxy variables are ignored and redirects refused, so neither the request's bearer
+  nor the token can reach another host. The program writes a one-line, non-secret
+  result next to the session (`forge-credential.state`: `ok <launch> <grants>`,
+  `none`, `refused <reason>`, `unreachable <reason>`), and the runtime reads it before
+  it reports the start: a refusal fails the start at once at stage
+  `runner-forge-credential` with Forge's reason; Forge unreachable (or 5xx) is retried
+  within the provisioning deadline, with the reason in Forge's "VM runtime not ready"
+  warning. A start into a new launch while the broker still runs (the liveness reaper
+  marked it stopped) relaunches the broker so it fetches the new launch's credential;
+  a start interrupted before its runtime started is recovered, not reported running.
+  The broker's pid file records its start time, so a reused pid of another process
+  is never signalled. Lease operations hold connections of their own pool (sized to
+  `compute.max_machines`), so a broker's callback never waits on a start holding one.
+  - The credential carries the grants issued to its launch (`forge_mcp.launch_grants`
+    on the session row, recorded at start). A grant change made while the session runs
+    applies at its next start, also for a broker that fetches again.
+  - The route answers `no-store` and admits operator credentials only, in every
+    identity mode: a session, build or scoped PAT bearer gets 403, checked on the
+    bearer itself (allow-all identity discards bearer claims). A request for any
+    launch but the session's current one, a stopped or archived session, a session
+    never started, or a Forge whose pod manager does not deliver gets 409. With
+    `session_tokens` off it answers 204: the broker runs on its own credential.
+  - The Guild gateway serves the route from this node's embedded Forge only; the
+    request (and its bearer) never leaves the node.
+  - **Who can fetch.** The guest sends a bearer only when its Skuld has one
+    (`external_api_token`). Horde runners have none: secret-named settings never reach
+    the node. So a runner's fetch is anonymous, and works only on a Forge that admits
+    anonymous operator access (`auth.allow_anonymous_dev`, as the Work Forge does).
+    There, anyone who can reach the Forge port can fetch a running session's
+    credential, which is no more than they can already do as the anonymous operator
+    (create, message and stop any session). On a Forge that enforces auth, such a
+    runner's start fails at once with `HTTP 401` at stage `runner-forge-credential`.
+  - Only a guest Skuld that declares credential isolation
+    (`skuld.transports.session_env.FORGE_SESSION_CREDENTIAL_ISOLATION`: every agent
+    process, the Claude Agent SDK's CLI and its version probe included, starts without
+    the broker's credentials) is given a token. Any other, including one that has
+    `forge_mcp.token` but not this, is detected before the fetch: Forge logs one
+    warning ("…its Forge MCP grants do not apply; upgrade Skuld on the node to apply
+    grants"), answers 204, and the session runs on the broker's own credential.
+  - Recovery replays the start's decision (`forge_mcp.launch_credential`): with
+    session tokens off, for an ownerless session or for a launch an earlier Forge
+    started, it passes no launch id and calls nothing.
+  - Rollback: a bootstrap persisted by this version carries no credential fact, so an
+    older Forge replays it as an ordinary launch.
 - **Kubernetes, Flux and OpenShell pod managers:** not delivered yet. Forge does not
   mint for a pod manager that cannot hand the token over privately, because a plain
   env value in a Deployment manifest would be readable by anyone who can read
@@ -466,3 +524,11 @@ credential is then the only authority a session's MCP holds.
   the running launch holds.
 - **`403 A forge_session credential cannot change Forge MCP grants`.** By design: ask
   an operator to set them.
+- **A Horde (VM) session fails at stage `runner-forge-credential`.** The error carries
+  Forge's answer (`HTTP 409 …` names why it issued none; `HTTP 401` means the Forge
+  enforces auth and the runner has no bearer). The same line is in the session's
+  `forge-credential.state` and `skuld.log` on the runner.
+- **A Horde (VM) session offers no grants.** Look for `forge-session:` in the session's
+  `skuld.log` on the runner and for `upgrade Skuld on the node` in the Forge log: an old
+  Skuld venv on the runner takes no credential; rebuild it. Grants changed while it
+  ran apply at its next start.
