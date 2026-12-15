@@ -17,6 +17,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -46,8 +47,8 @@ from volundr.adapters.outbound.forge_session_pull import (
     parse_state,
 )
 from volundr.adapters.outbound.profiled_vm_runtime import ProfiledVmRuntime
-from volundr.adapters.outbound.vm_pod_manager import VmPodManager
-from volundr.domain.compute import LeaseState, MachineBootstrap
+from volundr.adapters.outbound.vm_pod_manager import VmPodManager, launch_mark
+from volundr.domain.compute import ComputeLeaseBusyError, LeaseState, MachineBootstrap
 from volundr.domain.models import Principal, SessionStatus
 from volundr.domain.services.compute_leases import ComputeLeaseService
 from volundr.domain.services.forge_session_launch import (
@@ -68,6 +69,9 @@ class Runtime(VmRuntime):
         self.started: list[MachineBootstrap] = []
         self.entered = 0
         self.hold: asyncio.Event | None = None
+        #: A real runtime talks to the guest in prepare: it yields, so an expired
+        #: provisioning deadline (asyncio.timeout(0)) fires there.
+        self.prepare_delay = 0.0
 
     @property
     def delivers_forge_session_token(self) -> bool:
@@ -87,7 +91,8 @@ class Runtime(VmRuntime):
         return None
 
     async def prepare(self, lease, bootstrap):
-        return None
+        if self.prepare_delay:
+            await asyncio.sleep(self.prepare_delay)
 
     def for_forge_launch(self, lease, bootstrap, launch_id):
         self.launches.append(launch_id)
@@ -112,13 +117,27 @@ class Runtime(VmRuntime):
         return None
 
 
-def vm_manager(runtime: VmRuntime | None) -> VmPodManager:
+class BusyRepository(Repository):
+    """Like Postgres: a second operation on a held allocation is refused, not queued."""
+
+    @asynccontextmanager
+    async def operation(self, lease_id):
+        if self.locked is not None:
+            raise ComputeLeaseBusyError("Allocation operation is already in progress")
+        self.locked = lease_id
+        try:
+            yield
+        finally:
+            self.locked = None
+
+
+def vm_manager(runtime: VmRuntime | None, repository: Repository | None = None) -> VmPodManager:
     manager = VmPodManager(
         profile="small", pool_id="pool", max_machines=1, poll_interval_seconds=0.001
     )
     if runtime is None:
         return manager
-    repository = Repository()
+    repository = repository or Repository()
     service = ComputeLeaseService(
         repository,
         ReadyProvider(),
@@ -155,6 +174,23 @@ class TestDeliveryCapability:
         assert ProfiledVmRuntime(default=yes, profiles={"gpu": yes}).delivers_forge_session_token
         assert not ProfiledVmRuntime(default=yes, profiles={"gpu": no}).delivers_forge_session_token
         assert not ProfiledVmRuntime(default=no).delivers_forge_session_token
+
+
+async def age_lease(manager, session, **update):
+    """Make the session's lease one that has run for a day (BUSY, deadline long past)."""
+    _, repository, _ = manager._configured()
+    lease = await repository.active_for_session("pool", session.id)
+    async with repository.operation(lease.id):
+        await repository.save(
+            lease.model_copy(
+                update={
+                    "state": LeaseState.BUSY,
+                    "provision_deadline": datetime.now(UTC) - timedelta(days=1),
+                    **update,
+                }
+            )
+        )
+    return repository, lease.id
 
 
 class TestVmStartMints:
@@ -288,15 +324,18 @@ class TestVmStartMints:
         assert await manager.status(stored) is SessionStatus.RUNNING
 
     async def test_a_restart_interrupted_before_the_lease_reopens_is_recovered(self) -> None:
-        """Forge stops right after start_session() persisted the new launch (review r1).
+        """Forge stops right after start_session() persisted the new launch (review r1, r2).
 
-        The lease is still marked started, for the previous launch: status() must
-        recover it for the current launch, never report the old broker RUNNING.
+        The lease has run for a day (deadline long past) and is still marked started,
+        for the previous launch: status() recovers it for the current launch with a
+        fresh deadline, never reports the old broker RUNNING, never FAILs it.
         """
         runtime = Runtime(delivers=True)
+        runtime.prepare_delay = 0.01
         forge, session = await self._start(runtime)
         manager = forge.pod_manager
         first_launch = runtime.launches[-1]
+        repository, lease_id = await age_lease(manager, session)
         await forge.set_status(session.id, SessionStatus.STOPPED)
         await forge.session_service.start_session(session.id)
         restart = forge.session_service._provisioning_tasks[session.id]
@@ -309,8 +348,178 @@ class TestVmStartMints:
 
         assert await manager.status(stored) is SessionStatus.PROVISIONING
         await next(iter(manager._recoveries.values()))
+        lease = await repository.get(lease_id)
+        assert lease.state is not LeaseState.FAILED, lease.error
         assert runtime.launches[-1] == new_launch
         assert await manager.status(stored) is SessionStatus.RUNNING
+
+    async def test_a_reopened_lease_is_recovered_for_the_stored_launch_not_a_snapshot(
+        self,
+    ) -> None:
+        """The restart reopened the lease, then died; a poller holds the old snapshot (r2 1b)."""
+        runtime = Runtime(delivers=True)
+        forge, session = await self._start(runtime)
+        manager = forge.pod_manager
+        before_restart = await forge.sessions.get(session.id)
+        runtime.hold = asyncio.Event()
+        await forge.set_status(session.id, SessionStatus.STOPPED)
+        await forge.session_service.start_session(session.id)
+        restart = forge.session_service._provisioning_tasks[session.id]
+        for _ in range(500):
+            if runtime.entered == 2:  # reopened, its runtime start under way
+                break
+            await asyncio.sleep(0.001)
+        assert runtime.entered == 2
+        restart.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await restart
+        runtime.hold = None
+        new_launch = await current_launch(forge, session)
+
+        assert await manager.status(before_restart) is SessionStatus.PROVISIONING
+        await next(iter(manager._recoveries.values()))
+        assert runtime.launches[-1] == new_launch  # never the superseded launch
+        assert launch_id_of(before_restart.workload_config) not in runtime.launches[1:]
+        assert await manager.status(before_restart) is SessionStatus.RUNNING
+
+    async def test_a_recycled_allocation_is_never_recovered_with_another_sessions_launch(
+        self,
+    ) -> None:
+        """A's lease was stopped and recycled to B between lookup and reconcile (r2 1a)."""
+        runtime = Runtime(delivers=True)
+        forge, session = await self._start(runtime)
+        manager = forge.pod_manager
+        service, repository, _ = manager._configured()
+        lease = await repository.active_for_session("pool", session.id)
+        other = await forge.session("B")
+        recycled = lease.model_copy(update={"session_id": other.id, "runtime_started": False})
+        async with repository.operation(lease.id):
+            await repository.save(recycled)
+        starts = len(runtime.started)
+
+        async def lookup(_pool_id, _session_id):
+            return lease  # A's lookup ran just before the allocation was recycled
+
+        repository.active_for_session = lookup  # reconcile() then reads it as B's
+        stale_a = await forge.sessions.get(session.id)
+        stale_a = stale_a.model_copy(update={"status": SessionStatus.RUNNING})
+        assert await manager.status(stale_a) is SessionStatus.STOPPED
+        assert manager._recoveries == {}
+        # And under the lock: a recovery queued for A finds B's allocation and leaves it.
+        await manager._recover_runtime(lease.id, session.id)
+        assert len(runtime.started) == starts
+
+    async def test_a_lease_started_before_launch_markers_stays_running(self) -> None:
+        """Upgrade of a live Forge: a started lease with no marker is the current launch (1d)."""
+        runtime = Runtime(delivers=True)
+        runtime.prepare_delay = 0.01
+        forge, session = await self._start(runtime)
+        manager = forge.pod_manager
+        repository, lease_id = await age_lease(manager, session)
+        repository.launch_marks.pop(lease_id)  # as a lease an earlier Forge started
+        starts = len(runtime.started)
+        stored = await forge.sessions.get(session.id)
+
+        assert await manager.status(stored) is SessionStatus.RUNNING
+        await asyncio.gather(*manager._recoveries.values())
+        assert len(runtime.started) == starts
+        lease = await repository.get(lease_id)
+        assert lease.state is LeaseState.BUSY and lease.error is None
+        assert repository.launch_marks[lease_id] == launch_mark(
+            session.id, launch_id_of(stored.workload_config)
+        )
+        assert await manager.status(stored) is SessionStatus.RUNNING
+        assert manager._recoveries == {} and len(runtime.started) == starts
+
+    async def test_the_ledger_and_snapshot_never_hold_the_launch_id(self) -> None:
+        """Only a fingerprint is kept, and a recycled allocation carries none (r2 item 3)."""
+        from volundr.domain.compute import ComputePoolPolicy
+        from volundr.domain.services.compute_pool import ComputePoolService
+
+        runtime = Runtime(delivers=True)
+        forge, session = await self._start(runtime)
+        manager = forge.pod_manager
+        service, repository, _ = manager._configured()
+        launch = await current_launch(forge, session)
+        lease = await repository.active_for_session("pool", session.id)
+        pool = ComputePoolService(
+            repository,
+            service,
+            ReadyProvider(),
+            runtime,
+            pool_id="pool",
+            defaults=ComputePoolPolicy(profile="small", max_machines=1),
+            bootstrap=MachineBootstrap(),
+        )
+
+        snapshot = json.dumps(await pool.snapshot(), default=str)
+        assert launch not in snapshot
+        assert launch not in lease.model_dump_json()
+        assert repository.launch_marks[lease.id] == launch_mark(session.id, launch)
+        assert launch not in repository.launch_marks[lease.id]
+
+        async with repository.operation(lease.id):
+            await service.return_idle(await repository.get(lease.id))
+        assert repository.launch_marks.get(lease.id) is None
+
+    async def test_a_status_poll_during_a_restart_never_fails_the_restart(self) -> None:
+        """A poll while start_session() awaits its broadcaster (r2 1e).
+
+        The poll's recovery holds the allocation while the ordinary start reaches it:
+        the start waits for the allocation instead of failing the session.
+        """
+        runtime = Runtime(delivers=True)
+        release_broadcast = asyncio.Event()
+        broadcasting = asyncio.Event()
+
+        class SlowBroadcaster:
+            async def publish_session_created(self, session):
+                return None
+
+            async def publish_session_updated(self, session):
+                if session.status is SessionStatus.STARTING and runtime.started:
+                    broadcasting.set()
+                    await release_broadcast.wait()
+
+            def __getattr__(self, name):
+                async def ignore(*_args, **_kwargs):
+                    return None
+
+                return ignore
+
+        forge = build_forge_app(
+            pod_manager=vm_manager(runtime, BusyRepository()), broadcaster=SlowBroadcaster()
+        )
+        session = await forge.session()
+        await forge.session_service.start_session(session.id)
+        await forge.session_service._provisioning_tasks[session.id]
+        manager = forge.pod_manager
+        _, repository, _ = manager._configured()
+        await forge.set_status(session.id, SessionStatus.STOPPED)
+
+        start = asyncio.create_task(forge.session_service.start_session(session.id))
+        await broadcasting.wait()
+        runtime.hold = asyncio.Event()
+        polled = await manager.status(await forge.sessions.get(session.id))
+        assert polled is SessionStatus.PROVISIONING
+        recovery = next(iter(manager._recoveries.values()))
+        for _ in range(500):  # the recovery holds the allocation, starting the runtime
+            if repository.locked is not None and runtime.entered == 2:
+                break
+            await asyncio.sleep(0.001)
+        release_broadcast.set()
+        await start
+        provisioning = forge.session_service._provisioning_tasks[session.id]
+        await asyncio.sleep(0.05)  # the ordinary start meets the held allocation
+        runtime.hold.set()
+        await recovery
+        await provisioning
+
+        final = await forge.sessions.get(session.id)
+        assert final.status is not SessionStatus.FAILED, final.error
+        lease = await repository.active_for_session("pool", session.id)
+        assert lease is not None and lease.state is not LeaseState.RELEASED
+        assert await manager.status(final) is SessionStatus.RUNNING
 
     async def test_a_status_check_holding_a_pre_restart_snapshot_recovers_nothing(
         self,
@@ -987,6 +1196,38 @@ class TestLaunchProgram:
         assert outcome["settings_port"] == 5555
         assert outcome["niuu_config_env"] == str(chosen)
 
+    def test_a_home_relative_niuu_config_keeps_its_settings(self, tmp_path, stub) -> None:
+        """~/x.yaml is expanded as Skuld's own YAML source does (review r2)."""
+        forge = stub((200, self.ISSUED, None))
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / "chosen.yaml").write_text("port: 5555\nforge_mcp:\n  enabled: false\n")
+        *_, completed, outcome, _ = run_program(
+            tmp_path,
+            forge,
+            config=REAL_CONFIG,
+            env={"HOME": str(home), "NIUU_CONFIG": "~/chosen.yaml"},
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert outcome["settings_port"] == 5555
+        assert outcome["settings_forge_mcp_enabled"] is False
+        assert outcome["niuu_config_env"] == str(home / "chosen.yaml")
+
+    def test_a_relative_niuu_config_reaches_agents_absolute(self, tmp_path, stub) -> None:
+        """Agents run in the checkout: a relative path would resolve there (review r2)."""
+        forge = stub((200, self.ISSUED, None))
+        (tmp_path / "session").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "session/niuu.yaml").write_text("port: 6666\n")
+        workspace = tmp_path / "session/workspace"
+        workspace.mkdir(parents=True)
+        (workspace / "niuu.yaml").write_text("port: 1234\n")
+        *_, completed, outcome, _ = run_program(
+            tmp_path, forge, config=REAL_CONFIG, env={"NIUU_CONFIG": "niuu.yaml"}
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert outcome["settings_port"] == 6666  # resolved in the launcher's directory
+        assert outcome["niuu_config_env"] == str(tmp_path / "session/niuu.yaml")
+
     def test_a_skuld_without_the_isolation_capability_gets_no_token(self, tmp_path, stub) -> None:
         """forge_mcp.token alone is not enough: older Skulds leak it to SDK agents."""
         forge = stub((200, self.ISSUED, None))
@@ -1042,6 +1283,16 @@ class TestLaunchProgram:
         assert (kind, launch) == ("refused", LAUNCH_ID)
         assert detail == "Forge answered 200 with grants this Skuld does not support: root"
         assert "synthetic-issued-value" not in completed.stderr + line
+
+    def test_every_unsupported_grant_is_reported_unabridged(self, tmp_path, stub) -> None:
+        """No silent cut-off of the diagnostic (review r2)."""
+        names = sorted(f"grant-{index:02d}-" + "x" * 30 for index in range(8))
+        forge = stub((200, {**self.ISSUED, "grants": ["message", *names]}, None))
+        *_, completed, _, line = run_program(tmp_path, forge, config=NEW_CONFIG)
+        assert completed.returncode == 1
+        _, _, detail = parse_state(line)
+        assert detail.endswith(", ".join(names)) and len(", ".join(names)) > 200
+        assert ", ".join(names) in completed.stderr
 
     def test_no_grants(self, tmp_path, stub) -> None:
         forge = stub((200, {**self.ISSUED, "grants": []}, None))

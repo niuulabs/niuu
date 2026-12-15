@@ -122,7 +122,9 @@ the credential in the broker's process env. `VmPodManager` delivers when every
 guest runtime it composes declares it (`VmRuntime.delivers_forge_session_token`):
 such a runtime never carries the token in a bootstrap (persisted, replayed) or a
 guest command (possibly audited, as HGX exec is). Each start passes the runtime
-only the non-secret launch id (`VmRuntime.for_forge_launch`, never persisted);
+only the non-secret launch id (`VmRuntime.for_forge_launch`, never persisted;
+the allocation keeps only a fingerprint of it, `compute_leases.runtime_launch_mark`,
+so a recovery restarts a runtime only for its session's current launch);
 the guest's launch wrapper (`volundr.adapters.outbound.forge_session_pull`)
 fetches that launch's credential from `POST /sessions/{id}/forge-session-credential`
 over the guest's Forge link and hands it to Skuld in its process env only. That

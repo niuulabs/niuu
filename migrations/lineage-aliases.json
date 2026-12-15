@@ -114,5 +114,11 @@
       "filename": "000073_push_gateway.up.sql",
       "sha256": "2de323206ec4e0f0e17c8c46805a74563cb44897d5342355264c0bae3ab6b6bb"
     }
+  ],
+  "000103_compute_lease_launch_mark.up.sql": [
+    {
+      "filename": "000087_compute_lease_launch_mark.up.sql",
+      "sha256": "36a6b8c2c1e9f88de8dd0869258d2b63f8acaa9e5290b10be58ec22f33baa545"
+    }
   ]
 }

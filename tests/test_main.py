@@ -1,6 +1,7 @@
 """Tests for the main application factory."""
 
 import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -463,6 +464,71 @@ class TestLifespan:
         assert operation_pool is not mock_pool
         assert operation_config.max_pool_size == 1
         repository_class.assert_called_once_with(mock_pool, operation_pool=operation_pool)
+
+    def test_the_composed_vm_pod_manager_reads_the_stored_sessions(self) -> None:
+        """volundr.main wires the session repository VM recovery decides from (review r2)."""
+        from fastapi.testclient import TestClient
+
+        from tests.compute_fakes import LeaseRepository, Provider
+        from volundr.adapters.outbound.postgres import PostgresSessionRepository
+        from volundr.adapters.outbound.vm_pod_manager import VmPodManager
+        from volundr.domain.vm_runtime import VmRuntime
+
+        mock_pool = AsyncMock()
+        mock_pool.get_max_size = MagicMock(return_value=10)
+        runtime = AsyncMock(spec=VmRuntime)
+        wired: list = []
+        original = VmPodManager.set_session_repository
+
+        def record(manager, repository):
+            wired.append((manager, repository))
+            original(manager, repository)
+
+        @asynccontextmanager
+        async def _mock_db_pool(config):
+            yield mock_pool
+
+        settings = Settings(
+            pod_manager={
+                "adapter": "volundr.adapters.outbound.vm_pod_manager.VmPodManager",
+                "runtime_backend": "vm",
+                "kwargs": {"profile": "small", "pool_id": "test-pool", "max_machines": 1},
+            },
+            compute={
+                "pool_id": "test-pool",
+                "max_machines": 1,
+                "provider": {"adapter": "tests.Provider"},
+                "runtime": {"adapter": "tests.Runtime"},
+            },
+        )
+        with (
+            patch("volundr.main._bootstrap_startup_schema", new=AsyncMock()),
+            patch("volundr.main.database_pool", _mock_db_pool),
+            patch(
+                "volundr.adapters.outbound.bifrost_catalog_http.HttpBifrostCatalogAdapter.list_models",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch(
+                "volundr.domain.services.tenant.TenantService.ensure_default_tenant",
+                new=AsyncMock(),
+            ),
+            patch("volundr.compute.main.build_provider", return_value=Provider()),
+            patch(
+                "volundr.adapters.outbound.postgres_compute_leases.PostgresComputeLeaseRepository",
+                return_value=LeaseRepository(),
+            ),
+            patch("volundr.main.import_class", return_value=lambda **_kwargs: runtime),
+            patch.object(VmPodManager, "set_session_repository", record),
+        ):
+            app = create_app(settings)
+            with contextlib.suppress(Exception), TestClient(app):
+                pass
+
+        assert len(wired) == 1
+        manager, repository = wired[0]
+        assert isinstance(manager, VmPodManager)
+        assert isinstance(repository, PostgresSessionRepository)
+        assert manager._sessions is repository
 
     def test_lifespan_initializes_audit_subscriber(self):
         """Lifespan must run startup/shutdown without error when sleipnir is disabled.

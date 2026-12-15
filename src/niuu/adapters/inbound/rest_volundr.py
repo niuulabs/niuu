@@ -1759,8 +1759,9 @@ def create_volundr_router(
             status.HTTP_403_FORBIDDEN,
             f"Project {project_id} is not homed on this node, and a session credential reads "
             "only its own node, so it cannot bring the project here. Create the session "
-            "standalone and file it with PUT /sessions/{id}/project, or create it through "
-            "the Guild with your own identity.",
+            "standalone and ask an operator to file it with PUT /sessions/{id}/project (a "
+            "session credential cannot), or have an operator create it through the Guild "
+            "with their own identity.",
         )
 
     async def _ensure_project_on_instance(

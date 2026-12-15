@@ -186,3 +186,106 @@ async def test_operations_hold_a_lock_pool_connection_not_a_forge_one():
     async with repo.operation(uuid4()):
         assert await asyncio.wait_for(callback_reads_the_session(), timeout=1) == "read"
     assert lock_pool.conn.fetchval.await_count == 1
+
+
+# The ComputeLease an older controller (the release before LEX-3383's marker) reads
+# every lease with: these fields and no other (extra="forbid"), so a rollback to it
+# against the same database must parse whatever this version writes.
+BASE_LEASE_FIELDS = (
+    "bootstrap_owner bootstrap_ref created_at error execution_plan failures "
+    "host_preparation_result host_preparation_started id idle_since machine owner_id "
+    "pool_id profile profile_revision provider_binding provider_fingerprint "
+    "provision_deadline request_fingerprint retry_after runtime_data_started "
+    "runtime_started session_bootstrap_ref session_id state stop_requested tenant_id"
+).split()
+
+
+def _base_lease_model():
+    from pydantic import ConfigDict, create_model
+
+    fields = {
+        name: (ComputeLease.model_fields[name].annotation, ComputeLease.model_fields[name])
+        for name in BASE_LEASE_FIELDS
+    }
+    return create_model("BaseComputeLease", __config__=ConfigDict(extra="forbid"), **fields)
+
+
+async def _saved_payloads(repo, conn, *leases_and_marks):
+    """The JSON payload save() writes for each lease (after its marker, if any)."""
+    payloads = []
+    for item, mark in leases_and_marks:
+        conn.fetchval.side_effect = [True]
+        conn.execute.reset_mock()
+        conn.execute.return_value = "UPDATE 1"
+        async with repo.operation(item.id):
+            await repo.save(item)
+            if mark is not None:
+                await repo.set_runtime_launch_mark(item.id, mark)
+        update = next(
+            call.args for call in conn.execute.call_args_list if "SET state" in call.args[0]
+        )
+        payloads.append(update[3])
+        if mark is not None:
+            marked = next(
+                call.args
+                for call in conn.execute.call_args_list
+                if "SET runtime_launch_mark" in call.args[0]
+            )
+            assert marked[1:] == (item.id, mark)  # its own column, never the payload
+    return payloads
+
+
+async def test_an_older_controller_reads_every_lease_this_version_writes(setup):
+    """Rollback swaps the release over the same database with no downgrade (review r2)."""
+    from volundr.adapters.outbound.vm_pod_manager import launch_mark
+    from volundr.domain.compute import LeaseState
+
+    repo, _, conn = setup
+    marked, unmarked = lease(), lease()
+    released = lease().model_copy(update={"state": LeaseState.RELEASED, "session_id": None})
+    payloads = await _saved_payloads(
+        repo,
+        conn,
+        (marked, launch_mark(marked.session_id, "l" * 32)),
+        (unmarked, None),
+        (released, None),
+    )
+    base = _base_lease_model()
+    for payload in payloads:
+        assert base.model_validate_json(payload).id is not None
+    assert set(ComputeLease.model_fields) == set(BASE_LEASE_FIELDS)
+
+
+async def test_the_ledger_keeps_a_launch_fingerprint_never_the_launch_id(setup):
+    from volundr.adapters.outbound.vm_pod_manager import launch_mark
+
+    repo, _, conn = setup
+    item = lease()
+    launch = "0123456789abcdef0123456789abcdef"
+    mark = launch_mark(item.session_id, launch)
+    assert launch not in mark and mark.startswith(f"{item.session_id}:")
+    payload = (await _saved_payloads(repo, conn, (item, mark)))[0]
+    assert launch not in payload and "launch" not in payload
+
+
+async def test_a_new_session_on_the_allocation_clears_its_marker(setup):
+    """save() drops the marker whenever the session changes (return_idle, bind, quarantine)."""
+    repo, _, conn = setup
+    item = lease()
+    await _saved_payloads(repo, conn, (item, None))
+    sql = next(call.args[0] for call in conn.execute.call_args_list if "SET state" in call.args[0])
+    assert (
+        "runtime_launch_mark = CASE WHEN session_id IS NOT DISTINCT FROM $4\n"
+        "                       THEN runtime_launch_mark END"
+    ) in sql
+    conn.execute.reset_mock()
+    await repo.quarantine(item)
+    assert "runtime_launch_mark = NULL" in repo._pool.execute.call_args.args[0]
+
+
+async def test_the_marker_needs_the_allocation_operation(setup):
+    repo, pool, _ = setup
+    with pytest.raises(RuntimeError, match="ownership"):
+        await repo.set_runtime_launch_mark(uuid4(), "m")
+    pool.fetchval.return_value = "s:abc"
+    assert await repo.runtime_launch_mark(uuid4()) == "s:abc"

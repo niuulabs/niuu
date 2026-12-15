@@ -165,6 +165,8 @@ def build_forge_app(
     """The Forge app slice. ``tokens=None`` builds one; pass ``False`` for none."""
     sessions = InMemorySessionRepository()
     pod_manager = pod_manager if pod_manager is not None else DeliveringPodManager()
+    if hasattr(pod_manager, "set_session_repository"):
+        pod_manager.set_session_repository(sessions)  # as volundr.main composes it
     minted = token_service() if tokens is None else tokens or None
     session_service = SessionService(
         sessions,

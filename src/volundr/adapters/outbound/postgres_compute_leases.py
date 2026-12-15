@@ -119,7 +119,9 @@ class PostgresComputeLeaseRepository(ComputeLeaseRepository):
             raise RuntimeError("Compute updates require ownership of the allocation operation")
         result = await operation[1].execute(
             """UPDATE compute_leases
-               SET state = $2, data = $3::jsonb, session_id = $4, updated_at = NOW()
+               SET state = $2, data = $3::jsonb, session_id = $4, updated_at = NOW(),
+                   runtime_launch_mark = CASE WHEN session_id IS NOT DISTINCT FROM $4
+                       THEN runtime_launch_mark END
                WHERE id = $1""",
             lease.id,
             lease.state.value,
@@ -139,6 +141,23 @@ class PostgresComputeLeaseRepository(ComputeLeaseRepository):
             session_id,
         )
         return ComputeLease.model_validate_json(data) if data else None
+
+    async def runtime_launch_mark(self, lease_id: UUID) -> str | None:
+        operation = self._operation.get()
+        conn = operation[1] if operation else self._pool
+        return await conn.fetchval(
+            "SELECT runtime_launch_mark FROM compute_leases WHERE id = $1", lease_id
+        )
+
+    async def set_runtime_launch_mark(self, lease_id: UUID, mark: str | None) -> None:
+        operation = self._operation.get()
+        if operation is None or operation[0] != lease_id:
+            raise RuntimeError("Compute updates require ownership of the allocation operation")
+        result = await operation[1].execute(
+            "UPDATE compute_leases SET runtime_launch_mark = $2 WHERE id = $1", lease_id, mark
+        )
+        if result != "UPDATE 1":
+            raise LookupError("Compute lease disappeared during an operation")
 
     @asynccontextmanager
     async def operation(self, lease_id: UUID):
@@ -206,7 +225,8 @@ class PostgresComputeLeaseRepository(ComputeLeaseRepository):
         await self._pool.execute(
             "INSERT INTO compute_leases (id, pool_id, session_id, state, data) "
             "VALUES ($1, $2, NULL, $3, $4::jsonb) ON CONFLICT (id) DO UPDATE "
-            "SET state = EXCLUDED.state, session_id = NULL, data = EXCLUDED.data "
+            "SET state = EXCLUDED.state, session_id = NULL, data = EXCLUDED.data, "
+            "runtime_launch_mark = NULL "
             "WHERE compute_leases.state = 'released' AND compute_leases.pool_id = EXCLUDED.pool_id",
             lease.id,
             lease.pool_id,

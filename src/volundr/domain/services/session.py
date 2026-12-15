@@ -217,9 +217,6 @@ class SessionService:
         self._reported_orphan_slots: set[str] = set()
         self._presented_file_store = presented_file_store
         self._pod_manager = pod_manager
-        if callable(getattr(type(pod_manager), "set_session_reader", None)):
-            # VM status checks confirm a session's current launch against its row.
-            pod_manager.set_session_reader(repository.get)
         self._git_registry = git_registry
         self._user_integration = user_integration
         self._validate_repos = validate_repos

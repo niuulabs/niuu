@@ -10,6 +10,7 @@ class LeaseRepository:
         self.leases = {}
         self.locked = None
         self.policies = {}
+        self.launch_marks = {}
 
     async def reserve(self, lease, limit):
         active = [item for item in self.leases.values() if item.state != LeaseState.RELEASED]
@@ -48,7 +49,17 @@ class LeaseRepository:
 
     async def save(self, lease):
         assert self.locked == lease.id
+        previous = self.leases.get(lease.id)
+        if previous is None or previous.session_id != lease.session_id:
+            self.launch_marks.pop(lease.id, None)  # as Postgres: a new session, no marker
         self.leases[lease.id] = lease
+
+    async def runtime_launch_mark(self, lease_id):
+        return self.launch_marks.get(lease_id)
+
+    async def set_runtime_launch_mark(self, lease_id, mark):
+        assert self.locked == lease_id
+        self.launch_marks[lease_id] = mark
 
     @asynccontextmanager
     async def operation(self, lease_id):

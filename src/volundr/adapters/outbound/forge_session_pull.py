@@ -90,7 +90,8 @@ os.environ.pop("PYTHONSAFEPATH", None)
 # in the workspace after the exec. Pinned before skuld.config is imported.
 PREVIOUS_CONFIG = os.environ.get("NIUU_CONFIG")
 if PREVIOUS_CONFIG:
-    TRUSTED_CONFIG = os.path.abspath(PREVIOUS_CONFIG)
+    # As Skuld's YAML source reads it: ~ expanded, then made absolute here.
+    TRUSTED_CONFIG = os.path.abspath(os.path.expanduser(PREVIOUS_CONFIG))
 else:
     _defaults = (os.path.abspath("config.yaml"), "/etc/skuld/config.yaml")
     TRUSTED_CONFIG = next((p for p in _defaults if os.path.isfile(p)), _defaults[0])
@@ -193,7 +194,8 @@ elif status == 200:
     unknown = sorted(set(grants) - SUPPORTED)
     if unknown:
         unsupported = "Forge answered 200 with grants this Skuld does not support: %s"
-        stop({refused}, unsupported % ", ".join(unknown)[:200])
+        # Every name, unabridged: Forge sends a handful, and each one matters.
+        stop({refused}, unsupported % ", ".join(unknown))
     os.environ[TOKEN_ENV] = token
     os.environ[GRANTS_ENV] = ",".join(grants)
     state({ok}, ",".join(grants) or "none")
@@ -205,8 +207,10 @@ else:
     stop({refused}, "unexpected answer from Forge: HTTP %d" % status)
 os.chdir(WORKSPACE)
 # Skuld fixes its config files when skuld.config is imported: import it with the
-# trusted file pinned, give NIUU_CONFIG back its value (so Skuld's agents inherit
-# nothing of this), then run Skuld as python -m skuld would.
+# trusted file pinned, then give NIUU_CONFIG back its value (unset when the operator
+# set none, so Skuld's agents inherit nothing of this; else the operator's file as
+# resolved here, never a path relative to the checkout), and run Skuld as
+# python -m skuld would.
 BOOT = (
     "import os, runpy\\n"
     "import skuld.config\\n"
@@ -216,7 +220,7 @@ BOOT = (
     "else:\\n"
     "    os.environ['NIUU_CONFIG'] = previous\\n"
     "runpy.run_module('skuld', run_name='__main__', alter_sys=True)\\n"
-) % repr(PREVIOUS_CONFIG)
+) % repr(TRUSTED_CONFIG if PREVIOUS_CONFIG else None)
 # -P: Skuld never imports from the checkout it runs in either.
 os.execv(sys.executable, [sys.executable, "-P", "-c", BOOT])
 """

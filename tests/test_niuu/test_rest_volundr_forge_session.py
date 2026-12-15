@@ -310,6 +310,8 @@ class TestJoiningAProject:
         assert response.status_code == 403
         assert "not homed on this node" in response.json()["detail"]
         assert "PUT /sessions/{id}/project" in response.json()["detail"]
+        # The session credential cannot PUT /project itself: an operator must (review r2).
+        assert "ask an operator to file it" in response.json()["detail"]
 
     async def test_a_replica_of_a_project_homed_elsewhere_is_refused_not_kept_stale(
         self,

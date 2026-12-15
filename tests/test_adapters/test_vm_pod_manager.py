@@ -40,6 +40,16 @@ class Repository(LeaseRepository):
         )
 
 
+class StoredSessions:
+    """The session rows a VmPodManager reads at recovery (volundr.main wires the real one)."""
+
+    def __init__(self, *sessions):
+        self.rows = {session.id: session for session in sessions}
+
+    async def get(self, session_id):
+        return self.rows.get(session_id)
+
+
 class ReadyProvider(Provider):
     async def create(self, request):
         machine = await super().create(request)
@@ -81,6 +91,7 @@ def setup():
         service, repository, runtime, MachineBootstrap(), pool_id="pool", max_machines=1
     )
     session = Session(id=uuid4(), name="VM session", owner_id="owner", tenant_id="tenant")
+    manager.set_session_repository(StoredSessions(session))
     return manager, service, repository, provider, runtime, store, session
 
 
@@ -346,6 +357,7 @@ async def test_reconcile_resumes_cancelled_start_without_new_allocation(setup):
     recovered.configure_compute(
         service, repository, runtime, MachineBootstrap(), pool_id="pool", max_machines=1
     )
+    recovered.set_session_repository(StoredSessions(session))
     assert await recovered.status(session) == SessionStatus.PROVISIONING
     await recovered._recoveries[lease.id]
     assert await recovered.status(session) == SessionStatus.RUNNING
@@ -615,13 +627,14 @@ async def test_status_of_a_ready_session_never_fails_on_a_concurrent_lease_opera
 
 
 def _manager(setup, **kwargs):
-    _, service, repository, _, runtime, _, _ = setup
+    _, service, repository, _, runtime, _, session = setup
     manager = VmPodManager(
         profile="small", pool_id="pool", max_machines=1, poll_interval_seconds=0.001, **kwargs
     )
     manager.configure_compute(
         service, repository, runtime, MachineBootstrap(), pool_id="pool", max_machines=1
     )
+    manager.set_session_repository(StoredSessions(session))
     return manager
 
 
