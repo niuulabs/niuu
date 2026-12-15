@@ -204,6 +204,7 @@ def build_forge_app(
         project_service = ProjectService(
             MemoryProjects(), AsyncMock(spec=ProjectWorkspace), session_service, instance_id="thor"
         )
+    app.state.project_service = project_service
     app.include_router(
         create_router(
             session_service,

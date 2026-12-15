@@ -2200,6 +2200,33 @@ def test_session_forge_mcp_grants_are_forwarded_to_the_owner() -> None:
     assert get.called
 
 
+@pytest.mark.parametrize("carrier", ["header", "token", "access_token"])
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+@respx.mock(assert_all_mocked=True)
+def test_session_forge_mcp_refuses_scoped_credentials_in_every_carrier(carrier, method) -> None:
+    """Forwarding drops the query string, so the Guild checks every carrier itself."""
+    import jwt
+
+    client = _client([_instance("beta", base_url="http://beta")])
+    claims = {"token_use": "forge_session", "scopes": ["forge:notify"], "workload_session_id": "s2"}
+    token = jwt.encode({"sub": "u", **claims}, "synthetic-signing-key-0123456789abcdef", "HS256")
+    headers = _headers()
+    params = None
+    if carrier == "header":
+        headers = {**headers, "Authorization": f"Bearer {token}"}
+    else:
+        params = {carrier: token}
+    response = client.request(
+        method,
+        "/api/v1/forge/sessions/s2/forge-mcp",
+        headers=headers,
+        params=params,
+        json={"grants": ["message"]} if method == "PUT" else None,
+    )
+    assert response.status_code == 403
+    assert not respx.calls
+
+
 @respx.mock
 def test_session_forge_mcp_refusal_from_the_owner_is_returned() -> None:
     client = _client([_instance("beta", base_url="http://beta")])

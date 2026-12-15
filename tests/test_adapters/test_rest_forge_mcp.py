@@ -45,7 +45,9 @@ async def _started(forge, *grants: str):
     if grants:
         stored = await forge.sessions.get(session.id)
         config = {"forge_mcp": {"grants": list(grants)}}
-        await forge.sessions.update(stored.model_copy(update={"workload_config": config}))
+        await forge.sessions.update(
+            stored.model_copy(update={"workload_config": config}), opens_launch=True
+        )
     credential = await forge.start(session)
     return session, bearer(credential.token)
 

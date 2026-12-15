@@ -4208,6 +4208,13 @@ def create_volundr_router(
     async def _forward_forge_mcp(
         request: Request, principal: Principal, session_id: str, method: str, body=None
     ) -> dict[str, Any]:
+        if presents_scoped_credential(request.scope):
+            # Checked here, in every identity mode: forwarding drops the query
+            # string, so the Forge behind would see an anonymous operator.
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "A scoped credential cannot read or change Forge MCP grants",
+            )
         instance, _ = await _find_session_owner(
             service, principal, request, session_id, embedded_app=embedded_forge_app
         )

@@ -17,7 +17,11 @@ by the guest's Skuld interpreter. It
 4. puts the token and its grants into its own environment only
    (``SKULD__FORGE_MCP__TOKEN`` / ``SKULD__FORGE_MCP__GRANTS``, as a local
    session's broker gets them; any other spelling of those names is removed),
-5. changes into the workspace and replaces itself with ``python -P -m skuld``.
+5. changes into the workspace and replaces itself with Skuld (``python -P``, run
+   as ``-m skuld`` is), whose config files are pinned to the ones the launcher
+   read: the operator's ``NIUU_CONFIG``, else the first existing of the launcher's
+   own ``config.yaml`` and ``/etc/skuld/config.yaml``, never the checkout's.
+   ``NIUU_CONFIG`` then gets its original value back, so agents inherit nothing.
 
 The token never touches argv, a file, the runtime's commands or a log line.
 Every broker launch fetches again, so a recovered broker gets a valid token, and
@@ -80,6 +84,17 @@ if _pythonpath:
 else:
     os.environ.pop("PYTHONPATH", None)
 os.environ.pop("PYTHONSAFEPATH", None)
+# The one config file both this launcher and Skuld read, resolved here, outside
+# the checkout: the operator's NIUU_CONFIG, else the first of Skuld's default
+# files that exists. Skuld's own default (./config.yaml) would otherwise resolve
+# in the workspace after the exec. Pinned before skuld.config is imported.
+PREVIOUS_CONFIG = os.environ.get("NIUU_CONFIG")
+if PREVIOUS_CONFIG:
+    TRUSTED_CONFIG = os.path.abspath(PREVIOUS_CONFIG)
+else:
+    _defaults = (os.path.abspath("config.yaml"), "/etc/skuld/config.yaml")
+    TRUSTED_CONFIG = next((p for p in _defaults if os.path.isfile(p)), _defaults[0])
+os.environ["NIUU_CONFIG"] = TRUSTED_CONFIG
 import json, time, urllib.error, urllib.request
 URL = {url}
 LAUNCH = {launch}
@@ -115,6 +130,13 @@ else:
     accepts = "token" in getattr(ForgeMcpConfig, "model_fields", {{}}) and (
         getattr(session_env, CAPABILITY[0], 0) >= CAPABILITY[1]
     )
+if accepts:
+    # The grants this Skuld's settings accept: any other name is a refusal.
+    try:
+        from niuu.forge_mcp.models import ForgeMcpGrant
+    except ImportError as exc:
+        stop({failed}, "cannot read this Skuld's Forge MCP grants: %s" % type(exc).__name__)
+    SUPPORTED = {{grant.value for grant in ForgeMcpGrant}}
 try:
     # Read in this launcher's directory, outside the checkout: a config.yaml there
     # must never supply the bearer sent to Forge.
@@ -168,6 +190,10 @@ elif status == 200:
         valid = False
     if not valid:
         stop({refused}, "Forge answered 200 without a valid credential for this launch")
+    unknown = sorted(set(grants) - SUPPORTED)
+    if unknown:
+        unsupported = "Forge answered 200 with grants this Skuld does not support: %s"
+        stop({refused}, unsupported % ", ".join(unknown)[:200])
     os.environ[TOKEN_ENV] = token
     os.environ[GRANTS_ENV] = ",".join(grants)
     state({ok}, ",".join(grants) or "none")
@@ -178,8 +204,21 @@ elif status == 204:
 else:
     stop({refused}, "unexpected answer from Forge: HTTP %d" % status)
 os.chdir(WORKSPACE)
+# Skuld fixes its config files when skuld.config is imported: import it with the
+# trusted file pinned, give NIUU_CONFIG back its value (so Skuld's agents inherit
+# nothing of this), then run Skuld as python -m skuld would.
+BOOT = (
+    "import os, runpy\\n"
+    "import skuld.config\\n"
+    "previous = %s\\n"
+    "if previous is None:\\n"
+    "    os.environ.pop('NIUU_CONFIG', None)\\n"
+    "else:\\n"
+    "    os.environ['NIUU_CONFIG'] = previous\\n"
+    "runpy.run_module('skuld', run_name='__main__', alter_sys=True)\\n"
+) % repr(PREVIOUS_CONFIG)
 # -P: Skuld never imports from the checkout it runs in either.
-os.execv(sys.executable, [sys.executable, "-P", "-m", "skuld"])
+os.execv(sys.executable, [sys.executable, "-P", "-c", BOOT])
 """
 
 

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -36,6 +37,7 @@ from tests.support.forge_session import (
     DeliveringPodManager,
     bearer,
     build_forge_app,
+    token_service,
 )
 from tests.test_adapters.test_vm_pod_manager import ReadyProvider, Repository
 from volundr.adapters.outbound.forge_session_pull import (
@@ -45,7 +47,7 @@ from volundr.adapters.outbound.forge_session_pull import (
 )
 from volundr.adapters.outbound.profiled_vm_runtime import ProfiledVmRuntime
 from volundr.adapters.outbound.vm_pod_manager import VmPodManager
-from volundr.domain.compute import MachineBootstrap
+from volundr.domain.compute import LeaseState, MachineBootstrap
 from volundr.domain.models import Principal, SessionStatus
 from volundr.domain.services.compute_leases import ComputeLeaseService
 from volundr.domain.services.forge_session_launch import (
@@ -162,7 +164,8 @@ class TestVmStartMints:
         if grants is not None:
             stored = await forge.sessions.get(session.id)
             await forge.sessions.update(
-                stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": grants}}})
+                stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": grants}}}),
+                opens_launch=True,
             )
         await forge.session_service.start_session(session.id)
         task = forge.session_service._provisioning_tasks.get(session.id)
@@ -284,6 +287,80 @@ class TestVmStartMints:
         assert runtime.launches[-1] == new_launch
         assert await manager.status(stored) is SessionStatus.RUNNING
 
+    async def test_a_restart_interrupted_before_the_lease_reopens_is_recovered(self) -> None:
+        """Forge stops right after start_session() persisted the new launch (review r1).
+
+        The lease is still marked started, for the previous launch: status() must
+        recover it for the current launch, never report the old broker RUNNING.
+        """
+        runtime = Runtime(delivers=True)
+        forge, session = await self._start(runtime)
+        manager = forge.pod_manager
+        first_launch = runtime.launches[-1]
+        await forge.set_status(session.id, SessionStatus.STOPPED)
+        await forge.session_service.start_session(session.id)
+        restart = forge.session_service._provisioning_tasks[session.id]
+        restart.cancel()  # before it reaches the pod manager
+        with contextlib.suppress(asyncio.CancelledError):
+            await restart
+        stored = await forge.sessions.get(session.id)
+        new_launch = launch_id_of(stored.workload_config)
+        assert new_launch != first_launch and runtime.launches == [first_launch]
+
+        assert await manager.status(stored) is SessionStatus.PROVISIONING
+        await next(iter(manager._recoveries.values()))
+        assert runtime.launches[-1] == new_launch
+        assert await manager.status(stored) is SessionStatus.RUNNING
+
+    async def test_a_status_check_holding_a_pre_restart_snapshot_recovers_nothing(
+        self,
+    ) -> None:
+        """A snapshot from before a restart must not pull the runtime back (review r2, live)."""
+        runtime = Runtime(delivers=True)
+        forge, session = await self._start(runtime)
+        manager = forge.pod_manager
+        before_restart = await forge.sessions.get(session.id)
+        await forge.set_status(session.id, SessionStatus.STOPPED)
+        await forge.session_service.start_session(session.id)
+        await forge.session_service._provisioning_tasks[session.id]
+        launches = list(runtime.launches)
+        current = await current_launch(forge, session)
+        assert launches[-1] == current != launch_id_of(before_restart.workload_config)
+
+        assert await manager.status(before_restart) is SessionStatus.RUNNING
+        assert manager._recoveries == {}
+        assert runtime.launches == launches
+
+    async def test_reopening_a_long_running_lease_gets_a_fresh_deadline(self) -> None:
+        """A BUSY lease's provisioning deadline has long passed (review r1)."""
+        runtime = Runtime(delivers=True)
+        forge, session = await self._start(runtime)
+        manager = forge.pod_manager
+        _, repository, _ = manager._configured()
+        lease = await repository.active_for_session("pool", session.id)
+        # A session that has run for a day: BUSY, its provisioning deadline long gone.
+        async with repository.operation(lease.id):
+            await repository.save(
+                lease.model_copy(
+                    update={
+                        "state": LeaseState.BUSY,
+                        "provision_deadline": datetime.now(UTC) - timedelta(days=1),
+                    }
+                )
+            )
+        await forge.set_status(session.id, SessionStatus.STOPPED)
+
+        await forge.session_service.start_session(session.id)
+        await forge.session_service._provisioning_tasks[session.id]
+
+        stored = await forge.sessions.get(session.id)
+        assert stored.status is not SessionStatus.FAILED and stored.error is None, stored.error
+        assert runtime.launches[-1] == launch_id_of(stored.workload_config)
+        assert len(runtime.started) == 2
+        assert await manager.status(stored) is SessionStatus.RUNNING
+        reopened = await repository.get(lease.id)
+        assert reopened.provision_deadline > datetime.now(UTC)
+
     def test_a_runtime_that_does_not_deliver_takes_no_launch(self) -> None:
         runtime = AsyncMock(spec=VmRuntime)
         bootstrap = MachineBootstrap()
@@ -330,7 +407,8 @@ class TestIssueService:
         if grants is not None:
             stored = await forge.sessions.get(session.id)
             await forge.sessions.update(
-                stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": grants}}})
+                stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": grants}}}),
+                opens_launch=True,
             )
         await forge.start(session)
         return forge, session
@@ -376,7 +454,9 @@ class TestIssueService:
         config["forge_mcp"] = {
             key: value for key, value in config["forge_mcp"].items() if key != "launch_grants"
         }
-        await forge.sessions.update(stored.model_copy(update={"workload_config": config}))
+        await forge.sessions.update(
+            stored.model_copy(update={"workload_config": config}), opens_launch=True
+        )
         with pytest.raises(
             ForgeSessionCredentialUnavailableError, match="stop and start the session"
         ):
@@ -428,6 +508,33 @@ class TestIssueService:
         with caplog.at_level(logging.INFO):
             assert await issue(forge, session) is None
         assert "session_tokens.enabled is false" in caplog.text
+
+    async def test_a_launch_started_without_a_credential_never_gets_one(self, caplog) -> None:
+        """Tokens re-enabled after the start: that launch still gets none (review r1)."""
+        forge = build_forge_app(tokens=False)
+        session = await forge.session()
+        await forge.session_service.start_session(session.id)
+        task = forge.session_service._provisioning_tasks.get(session.id)
+        if task is not None:
+            await task
+        stored = await forge.sessions.get(session.id)
+        assert stored.workload_config["forge_mcp"]["launch_credential"] is False
+        # A later Forge process has session tokens on.
+        tokens = token_service()
+        minted = []
+        original_mint = tokens.mint
+        tokens.mint = lambda **kwargs: minted.append(kwargs) or original_mint(**kwargs)
+        forge.session_service._forge_session_tokens = tokens
+
+        with caplog.at_level(logging.INFO):
+            assert await issue(forge, session) is None
+        assert minted == []
+        assert "started without a Forge credential of its own" in caplog.text
+        # The next start applies the current setting.
+        await forge.set_status(session.id, SessionStatus.STOPPED)
+        await forge.session_service.start_session(session.id)
+        await forge.session_service._provisioning_tasks[session.id]
+        assert (await issue(forge, session)) is not None and len(minted) == 2
 
     async def test_a_manager_that_does_not_deliver(self) -> None:
         forge = build_forge_app(pod_manager=vm_manager(Runtime(delivers=False)))
@@ -565,6 +672,12 @@ FAKE_MAIN = textwrap.dedent(
     """
     import json, os, subprocess, sys
     token = os.environ.get("SKULD__FORGE_MCP__TOKEN")
+    try:
+        from skuld.config import SkuldSettings
+        settings = SkuldSettings()
+        port, mcp_enabled = settings.port, settings.forge_mcp.enabled
+    except (ImportError, AttributeError):
+        port = mcp_enabled = None
     # An agent Skuld spawns: an ordinary Python in the workspace, local packages work.
     agent = subprocess.run(
         [sys.executable, "-m", "localpkg"], cwd=os.getcwd(), capture_output=True, text=True
@@ -585,6 +698,9 @@ FAKE_MAIN = textwrap.dedent(
             "pythonsafepath_env": os.environ.get("PYTHONSAFEPATH"),
             "pythonpath": os.environ.get("PYTHONPATH"),
             "agent_local_import": agent.stdout.strip() == "local-ok",
+            "settings_port": port,
+            "settings_forge_mcp_enabled": mcp_enabled,
+            "niuu_config_env": os.environ.get("NIUU_CONFIG"),
         },
         open(os.environ["RESULT_FILE"], "w"),
     )
@@ -775,6 +891,9 @@ class TestLaunchProgram:
             "pythonsafepath_env": None,
             "pythonpath": os.pathsep.join([str(tmp_path / "site"), str(REPO_SRC)]),
             "agent_local_import": True,
+            "settings_port": None,
+            "settings_forge_mcp_enabled": None,
+            "niuu_config_env": None,
         }
         assert forge.requests == [
             {
@@ -835,6 +954,39 @@ class TestLaunchProgram:
         assert forge.requests[0]["auth"] is None
         assert outcome["in_workspace"] is True
 
+    def test_skuld_after_exec_reads_the_launchers_config_not_the_checkouts(
+        self, tmp_path, stub
+    ) -> None:
+        """The exec'd Skuld must not rediscover ./config.yaml in the workspace (review r1)."""
+        forge = stub((200, self.ISSUED, None))
+        workspace = tmp_path / "session/workspace"
+        workspace.mkdir(parents=True)
+        (workspace / "config.yaml").write_text("port: 1234\nforge_mcp:\n  enabled: false\n")
+        (tmp_path / "session/config.yaml").write_text("port: 4321\n")
+        *_, completed, outcome, _ = run_program(tmp_path, forge, config=REAL_CONFIG)
+        assert completed.returncode == 0, completed.stderr
+        assert outcome["in_workspace"] is True
+        assert outcome["settings_port"] == 4321  # the trusted file, read after exec
+        assert outcome["settings_forge_mcp_enabled"] is True
+        # Agents inherit NIUU_CONFIG as it was before the launch: unset here.
+        assert outcome["niuu_config_env"] is None
+
+    def test_an_operators_niuu_config_is_kept_for_skuld_and_its_agents(
+        self, tmp_path, stub
+    ) -> None:
+        forge = stub((200, self.ISSUED, None))
+        chosen = tmp_path / "operator.yaml"
+        chosen.write_text("port: 5555\n")
+        workspace = tmp_path / "session/workspace"
+        workspace.mkdir(parents=True)
+        (workspace / "config.yaml").write_text("port: 1234\n")
+        *_, completed, outcome, _ = run_program(
+            tmp_path, forge, config=REAL_CONFIG, env={"NIUU_CONFIG": str(chosen)}
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert outcome["settings_port"] == 5555
+        assert outcome["niuu_config_env"] == str(chosen)
+
     def test_a_skuld_without_the_isolation_capability_gets_no_token(self, tmp_path, stub) -> None:
         """forge_mcp.token alone is not enough: older Skulds leak it to SDK agents."""
         forge = stub((200, self.ISSUED, None))
@@ -879,6 +1031,16 @@ class TestLaunchProgram:
         assert completed.returncode == 1 and outcome is None
         kind, launch, detail = parse_state(line)
         assert (kind, launch) == ("refused", LAUNCH_ID) and "without a valid credential" in detail
+        assert "synthetic-issued-value" not in completed.stderr + line
+
+    def test_a_grant_this_skuld_does_not_support_is_a_refusal(self, tmp_path, stub) -> None:
+        """Never ``ok`` for a grant Skuld's settings would reject (review r1)."""
+        forge = stub((200, {**self.ISSUED, "grants": ["message", "root"]}, None))
+        *_, completed, outcome, line = run_program(tmp_path, forge, config=NEW_CONFIG)
+        assert completed.returncode == 1 and outcome is None
+        kind, launch, detail = parse_state(line)
+        assert (kind, launch) == ("refused", LAUNCH_ID)
+        assert detail == "Forge answered 200 with grants this Skuld does not support: root"
         assert "synthetic-issued-value" not in completed.stderr + line
 
     def test_no_grants(self, tmp_path, stub) -> None:

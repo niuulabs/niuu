@@ -79,7 +79,8 @@ class TestMintAtStart:
         session = await forge.session()
         stored = await forge.sessions.get(session.id)
         await forge.sessions.update(
-            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["message"]}}})
+            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["message"]}}}),
+            opens_launch=True,
         )
         first = await forge.start(session)
         await forge.set_status(session.id, SessionStatus.STOPPED)
@@ -95,7 +96,8 @@ class TestMintAtStart:
         session = await forge.session()
         stored = await forge.sessions.get(session.id)
         await forge.sessions.update(
-            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["lifecycle"]}}})
+            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["lifecycle"]}}}),
+            opens_launch=True,
         )
         credential = await forge.start(
             session, workload_config={"forge_mcp": {"grants": ["message"]}}
@@ -217,7 +219,8 @@ class TestEscalation:
         peer = await forge.session("peer")
         stored = await forge.sessions.get(peer.id)
         await forge.sessions.update(
-            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["message"]}}})
+            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["message"]}}}),
+            opens_launch=True,
         )
         caller = _session_principal(FORGE_SESSION_LIFECYCLE_SCOPE)
         await forge.session_service.start_session(peer.id, principal=caller)

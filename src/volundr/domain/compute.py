@@ -151,6 +151,10 @@ class ComputeLease(BaseModel):
     failures: int = 0
     runtime_data_started: bool = False
     runtime_started: bool = False
+    #: The Forge session launch the started runtime was started for (non-secret;
+    #: ``None`` when it was given none). A started runtime for any other launch
+    #: than the session's current one is recovered, never reported running.
+    runtime_launch_id: str | None = None
     stop_requested: bool = False
     state: LeaseState = LeaseState.PROVISIONING
     machine: Machine | None = None

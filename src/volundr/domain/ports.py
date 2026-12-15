@@ -149,8 +149,13 @@ class SessionRepository(ABC):
         """Retrieve sessions, filtered by status/tenant/owner."""
 
     @abstractmethod
-    async def update(self, session: Session) -> Session:
-        """Update an existing session."""
+    async def update(self, session: Session, *, opens_launch: bool = False) -> Session:
+        """Update an existing session.
+
+        ``workload_config.forge_mcp`` (grants and launch, managed independently) is
+        written only when ``opens_launch`` is true, by a start recording its new
+        launch. Every other update keeps the stored block, whatever the snapshot holds.
+        """
 
     @abstractmethod
     async def update_coordination(

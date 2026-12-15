@@ -191,6 +191,45 @@ class TestOperatorRoute:
         assert "forge_mcp" not in stored.workload_config
 
 
+class TestLifecycleWritesKeepGrants:
+    """Ordinary lifecycle writes never revert an operator's change (review r1)."""
+
+    async def test_a_change_made_while_a_stop_runs_survives_the_stop(self) -> None:
+        import asyncio
+
+        audit = InMemoryAudit()
+        forge = _forge(audit)
+        session = await forge.session()
+        credential = await forge.start(session)
+        release = asyncio.Event()
+        stopping = asyncio.Event()
+        manager = forge.pod_manager
+        original_stop = manager.stop
+
+        async def slow_stop(target):
+            stopping.set()
+            await release.wait()
+            return await original_stop(target)
+
+        manager.stop = slow_stop
+        stop = asyncio.create_task(forge.session_service.stop_session(session.id))
+        await stopping.wait()  # the stop holds its stale "stopping" snapshot
+        changed = forge.client.put(
+            f"{PREFIX}/sessions/{session.id}/forge-mcp", json={"grants": ["message"]}
+        )
+        assert changed.status_code == 200
+        release.set()
+        final = await stop
+
+        assert final.status is SessionStatus.STOPPED
+        block = (await forge.sessions.get(session.id)).workload_config["forge_mcp"]
+        assert block["grants"] == ["message"]
+        assert block["launch_id"] == credential.launch_id
+        assert len(audit.events) == 1
+        # The next start applies the change.
+        assert FORGE_SESSION_MESSAGE_SCOPE in (await forge.start(session)).scopes
+
+
 class TestEscalationRefusal:
     async def test_session_credential_cannot_widen_its_own_grants(self) -> None:
         audit = InMemoryAudit()
@@ -230,6 +269,67 @@ class TestEscalationRefusal:
         stored = await forge.sessions.get(peer.id)
         assert "forge_mcp" not in stored.workload_config
         assert len(audit.events) == 1  # the operator's own change only
+
+    @pytest.mark.parametrize("carrier", ["token", "access_token"])
+    async def test_session_credential_in_the_query_cannot_change_its_own_grants(
+        self, carrier: str
+    ) -> None:
+        """Allow-all identity ignores query bearers; the route checks every carrier itself."""
+        audit = InMemoryAudit()
+        forge = _forge(audit)
+        session = await forge.session()
+        credential = await forge.start(session)
+        path = f"{PREFIX}/sessions/{session.id}/forge-mcp"
+
+        changed = forge.client.put(
+            path, json={"grants": ["message", "lifecycle"]}, params={carrier: credential.token}
+        )
+        read = forge.client.get(path, params={carrier: credential.token})
+
+        assert changed.status_code == 403 and read.status_code == 403
+        stored = await forge.sessions.get(session.id)
+        assert stored.workload_config["forge_mcp"]["grants"] == []
+        assert audit.events == []
+
+    @pytest.mark.parametrize("carrier", ["header", "token", "access_token"])
+    @pytest.mark.parametrize(
+        "claims",
+        [
+            {"token_use": "valkyrie_build", "scopes": ["forge:session:create"]},
+            {"type": "pat", "scope": "forge:session:create"},
+        ],
+    )
+    async def test_scoped_bearers_are_refused_in_allow_all_mode(self, carrier, claims) -> None:
+        """Allow-all identity discards these claims; the route reads the bearers itself."""
+        import jwt
+
+        audit = InMemoryAudit()
+        forge = _forge(audit)
+        session = await forge.session()
+        token = jwt.encode({"sub": OWNER, **claims}, "synthetic-signing-key-0123456789", "HS256")
+        headers, params = (bearer(token), None) if carrier == "header" else ({}, {carrier: token})
+        path = f"{PREFIX}/sessions/{session.id}/forge-mcp"
+
+        changed = forge.client.put(
+            path, json={"grants": ["message"]}, headers=headers, params=params
+        )
+        read = forge.client.get(path, headers=headers, params=params)
+
+        assert changed.status_code == 403 and read.status_code == 403
+        assert "scoped credential" in changed.json()["detail"]
+        assert "forge_mcp" not in (await forge.sessions.get(session.id)).workload_config
+        assert audit.events == []
+        # The anonymous local operator (allow-all) still manages grants.
+        assert forge.client.put(path, json={"grants": ["message"]}).status_code == 200
+
+    async def test_service_refuses_a_principal_with_scopes_but_no_token_use(self) -> None:
+        forge = _forge()
+        session = await forge.session()
+        principal = _session_principal(FORGE_SESSION_LIFECYCLE_SCOPE, token_use="")
+        with pytest.raises(ForgeMcpGrantChangeRefusedError, match="scoped"):
+            await forge.session_service.set_forge_mcp_grants(session.id, ["message"], principal)
+        with pytest.raises(ForgeMcpGrantChangeRefusedError):
+            await forge.session_service.get_forge_mcp_grants(session.id, principal)
 
     @pytest.mark.parametrize("token_use", ["forge_session", "valkyrie_build"])
     async def test_service_refuses_any_scoped_credential(self, token_use: str) -> None:

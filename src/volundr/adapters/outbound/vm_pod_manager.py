@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -108,6 +108,9 @@ class VmPodManager(PodManager):
         self._owns_runtime = True
         self._locks: dict[UUID, asyncio.Lock] = {}
         self._recoveries: dict[UUID, asyncio.Task] = {}
+        # Reads a session's current row; set by the session service. A status()
+        # caller may hold a snapshot from before a restart recorded its new launch.
+        self._read_session: Callable[[UUID], Awaitable[Session | None]] | None = None
 
     def configure_compute(
         self,
@@ -573,7 +576,15 @@ class VmPodManager(PodManager):
                 raise RuntimeError("VM claim disappeared before runtime retry")
             if lease.state != LeaseState.FAILED:
                 if lease.runtime_started:
-                    lease = lease.model_copy(update={"runtime_started": False})
+                    # A new launch on a completed runtime: its own start gets a fresh
+                    # deadline (a long-running lease's has long passed).
+                    lease = lease.model_copy(
+                        update={
+                            "runtime_started": False,
+                            "provision_deadline": datetime.now(UTC)
+                            + timedelta(seconds=await self._runtime_start_timeout()),
+                        }
+                    )
                     await repository.save(lease)
                 return lease
             if (
@@ -584,11 +595,7 @@ class VmPodManager(PodManager):
                 or not await service.compatible(lease)
             ):
                 return lease
-            timeout = (
-                (await self._pool_service.policy()).provisioning_timeout_seconds
-                if self._pool_service
-                else self._provisioning_timeout
-            )
+            timeout = await self._runtime_start_timeout()
             lease = lease.model_copy(
                 update={
                     "state": LeaseState.READY,
@@ -602,6 +609,12 @@ class VmPodManager(PodManager):
             )
             await repository.save(lease)
             return lease
+
+    async def _runtime_start_timeout(self) -> float:
+        """The configured provisioning timeout a reopened runtime start gets."""
+        if self._pool_service:
+            return (await self._pool_service.policy()).provisioning_timeout_seconds
+        return self._provisioning_timeout
 
     async def _claim_warm(self, session: Session, spec: SessionSpec):
         if self._pool_service is None:
@@ -708,7 +721,11 @@ class VmPodManager(PodManager):
                     await runtime.start(
                         lease, runtime.for_forge_launch(lease, bootstrap, launch_id)
                     )
-                    await repository.save(lease.model_copy(update={"runtime_started": True}))
+                    await repository.save(
+                        lease.model_copy(
+                            update={"runtime_started": True, "runtime_launch_id": launch_id}
+                        )
+                    )
             except VmRuntimeUnavailableError:
                 raise
             except Exception as error:
@@ -750,6 +767,24 @@ class VmPodManager(PodManager):
         lease = lease.model_copy(update={"host_preparation_result": result.model_dump(mode="json")})
         await repository.save(lease)
         return lease
+
+    def set_session_reader(self, reader: Callable[[UUID], Awaitable[Session | None]]) -> None:
+        """Read the stored session when a status check must know its current launch."""
+        self._read_session = reader
+
+    async def _current_launch(self, session: Session, lease: ComputeLease) -> str | None:
+        """The launch the runtime must run: the session's current one, read fresh.
+
+        ``session`` may be a snapshot from before a restart recorded its new launch;
+        recovering toward that launch would replace the new broker with one whose
+        credential Forge refuses. So a launch other than the runtime's is confirmed
+        against the stored session before anything is recovered.
+        """
+        launch = self._recovery_launch(session)
+        if launch == lease.runtime_launch_id or self._read_session is None:
+            return launch
+        stored = await self._read_session(session.id)
+        return launch if stored is None else self._recovery_launch(stored)
 
     def _recovery_launch(self, session: Session) -> str | None:
         """The launch a recovered start is for: the session's current one.
@@ -815,13 +850,17 @@ class VmPodManager(PodManager):
             return SessionStatus.PROVISIONING
         bootstrap = await service.bootstrap_for(lease)
         runtime = await self._runtime_for_lease(lease)
-        if not lease.runtime_started:
-            # A controller can die after allocation or any guest startup step.
-            # Replay the persisted bootstrap under the same claim lock; start is
-            # idempotent and never restores over an initialized allocation.
+        launch = await self._current_launch(session, lease)
+        if not lease.runtime_started or lease.runtime_launch_id != launch:
+            # A controller can die after allocation or any guest startup step,
+            # including after a restart recorded its new launch but before that
+            # launch's runtime start (the runtime still runs the previous launch,
+            # whose credential the restart revoked). Replay the persisted bootstrap
+            # for the current launch under the same claim lock; start is idempotent
+            # and never restores over an initialized allocation.
             if lease.id not in self._recoveries:
                 self._recoveries[lease.id] = asyncio.create_task(
-                    self._recover_runtime(lease.id, bootstrap, self._recovery_launch(session))
+                    self._recover_runtime(lease.id, bootstrap, launch)
                 )
             return SessionStatus.PROVISIONING
         if not await runtime.ready(lease, bootstrap):

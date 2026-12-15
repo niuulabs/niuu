@@ -146,8 +146,13 @@ class PostgresSessionRepository(SessionRepository):
         rows = await self._pool.fetch(query, *params)
         return [self._row_to_session(row) for row in rows]
 
-    async def update(self, session: Session) -> Session:
-        """Update an existing session."""
+    async def update(self, session: Session, *, opens_launch: bool = False) -> Session:
+        """Update an existing session.
+
+        ``workload_config.forge_mcp`` is written only when ``opens_launch`` (a start
+        recording its new launch); any other update keeps the stored block, so a
+        stale snapshot never reverts an operator's grant change or a newer launch.
+        """
         source_json = json.dumps(session.source.model_dump())
         row = await self._pool.fetchrow(
             """
@@ -169,8 +174,14 @@ class PostgresSessionRepository(SessionRepository):
                 activity_state_since = CASE
                     WHEN activity_state_since IS NULL OR $27 >= activity_state_since
                     THEN $27 ELSE activity_state_since END,
-                workload_config = CASE WHEN coordination_revision = $30
-                    THEN $28::jsonb ELSE ($28::jsonb - 'project_context') END,
+                workload_config = (CASE WHEN coordination_revision = $30
+                    THEN $28::jsonb ELSE ($28::jsonb - 'project_context') END - 'forge_mcp')
+                    || CASE
+                        WHEN $31 AND $28::jsonb ? 'forge_mcp'
+                        THEN jsonb_build_object('forge_mcp', $28::jsonb -> 'forge_mcp')
+                        WHEN NOT $31 AND workload_config ? 'forge_mcp'
+                        THEN jsonb_build_object('forge_mcp', workload_config -> 'forge_mcp')
+                        ELSE '{}'::jsonb END,
                 turn_started_at = CASE
                     WHEN activity_state_since IS NULL OR $27 >= activity_state_since
                     THEN $29 ELSE turn_started_at END
@@ -212,6 +223,7 @@ class PostgresSessionRepository(SessionRepository):
             json.dumps(session.workload_config or {}),
             session.turn_started_at,
             session.coordination_revision,
+            opens_launch,
         )
         if row is None:
             raise LookupError(f"Session no longer exists: {session.id}")

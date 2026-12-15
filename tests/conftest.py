@@ -196,11 +196,16 @@ class InMemorySessionRepository(SessionRepository):
             sessions = [s for s in sessions if s.owner_id == owner_id]
         return sessions
 
-    async def update(self, session: Session) -> Session:
+    async def update(self, session: Session, *, opens_launch: bool = False) -> Session:
         current = self._sessions[session.id]
         config = dict(session.workload_config)
         if session.coordination_revision != current.coordination_revision:
             config.pop("project_context", None)
+        if not opens_launch:
+            # As Postgres: only a start opening a launch writes the forge_mcp block.
+            config.pop("forge_mcp", None)
+            if "forge_mcp" in (current.workload_config or {}):
+                config["forge_mcp"] = current.workload_config["forge_mcp"]
         updated = session.model_copy(
             update={
                 "coordination": current.coordination,

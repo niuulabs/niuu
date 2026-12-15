@@ -75,6 +75,7 @@ from volundr.domain.services.forge_session_launch import (
     ForgeMcpGrants,
     ForgeSessionCredentialRefusedError,
     ForgeSessionCredentialUnavailableError,
+    credential_launch_of,
     grants_in,
     launch_grants_of,
     launch_id_of,
@@ -216,6 +217,9 @@ class SessionService:
         self._reported_orphan_slots: set[str] = set()
         self._presented_file_store = presented_file_store
         self._pod_manager = pod_manager
+        if callable(getattr(type(pod_manager), "set_session_reader", None)):
+            # VM status checks confirm a session's current launch against its row.
+            pod_manager.set_session_reader(repository.get)
         self._git_registry = git_registry
         self._user_integration = user_integration
         self._validate_repos = validate_repos
@@ -1432,7 +1436,8 @@ class SessionService:
                 "workload_config": workload_config or {},
             }
         )
-        stored = await self._repository.update(starting)
+        # The one write that records a new launch (and this start's grants).
+        stored = await self._repository.update(starting, opens_launch=True)
 
         if self._broadcaster is not None:
             await self._broadcaster.publish_session_updated(stored)
@@ -1875,8 +1880,8 @@ class SessionService:
     async def _operator_forge_mcp_session(
         self, session_id: UUID, principal: Principal | None, action: str
     ) -> Session:
-        if principal is not None and principal.token_use:
-            raise ForgeMcpGrantChangeRefusedError(session_id, principal.token_use)
+        if principal is not None and (principal.token_use or principal.scopes):
+            raise ForgeMcpGrantChangeRefusedError(session_id, principal.token_use or "scoped")
         session = await self._repository.get(session_id)
         if session is None:
             raise SessionNotFoundError(session_id)
@@ -1952,6 +1957,17 @@ class SessionService:
                 "its current launch was started by an earlier Forge, which recorded no "
                 "launch grants; stop and start the session to give it a credential",
             )
+        if credential_launch_of(session.workload_config) != current:
+            # The start decided this launch gets no credential of its own (tokens
+            # were off, or no owner). A configuration change since applies only at
+            # the next start, as it does for recovery: nothing is minted.
+            logger.info(
+                "Session %s: launch %s was started without a Forge credential of its "
+                "own; a new start applies the current setting",
+                session_id,
+                current,
+            )
+            return None
         if not broker_accepts_token:
             logger.warning(
                 "Session %s: its broker cannot keep a session credential from its agents, "

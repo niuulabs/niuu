@@ -3485,6 +3485,13 @@ def create_router(
         )
 
     async def _forge_mcp_grants_call(request: Request, session_id: UUID, call):
+        if presents_scoped_credential(request.scope):
+            # Checked on the presented bearers, in every carrier: an allow-all
+            # identity adapter discards their claims, so the principal cannot tell.
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="A scoped credential cannot read or change Forge MCP grants",
+            )
         principal = await _optional_principal(request)
         try:
             _, view = await call(principal)
