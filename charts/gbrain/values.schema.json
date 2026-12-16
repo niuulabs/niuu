@@ -2,6 +2,20 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "oauthTokenRateLimit": {
+      "type": "object",
+      "required": ["max", "windowMs"],
+      "properties": {
+        "max": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "windowMs": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
     "embedding": {
       "type": "object",
       "properties": {

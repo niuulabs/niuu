@@ -17,6 +17,7 @@ from mimir.adapters.gbrain_layers import (
     source_id_of,
 )
 from mimir.memory.models import MemoryBackendError, MemoryValidationError
+from niuu.cap_telemetry import cap_hit_counts, reset_cap_hits
 from tests.test_mimir.unit.memory_fakes import ADMIN_TOKEN, BASE, MCP, FakeGBrain
 
 
@@ -108,6 +109,23 @@ class TestGbrainAnswers:
             with pytest.raises(MemoryBackendError, match="without a list"):
                 await layers.layers()
             await layers.close()
+
+    async def test_a_rate_limited_token_raises_naming_the_setting_and_is_counted(self) -> None:
+        fake = FakeGBrain()
+        with respx.mock() as router:
+            router.post(f"{BASE}/token").mock(
+                return_value=httpx.Response(429, json={"error": "too_many_requests"})
+            )
+            fake.mount(router)
+            layers = _layers()
+            reset_cap_hits()
+            # Creating a layer needs the provisioner's token: the first one asked for.
+            with pytest.raises(MemoryBackendError, match=r"oauthTokenRateLimit\.max") as raised:
+                await layers.create("project-a")
+            await layers.close()
+        assert "do not revoke it" in str(raised.value)
+        assert "by hand" not in str(raised.value)
+        assert cap_hit_counts() == {"oauthTokenRateLimit.max": 1}
 
     async def test_a_refused_token_names_the_client_and_the_remedy(self) -> None:
         fake = FakeGBrain()

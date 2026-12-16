@@ -154,7 +154,9 @@ def test_create_app_exposes_health_aliases(tmp_path: Path) -> None:
     assert root.status_code == 200
     assert mounted.status_code == 200
     assert api.status_code == 200
-    assert root.json() == {"status": "healthy", "name": "shared", "role": "shared"}
+    body = root.json()
+    assert body.pop("caps")["cap_hits_total"] >= 0
+    assert body == {"status": "healthy", "name": "shared", "role": "shared"}
     assert mounted.json() == root.json()
     assert api.json() == root.json()
 

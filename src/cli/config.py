@@ -844,6 +844,22 @@ class LocalGBrainConfig(BaseModel):
             "naming this setting."
         ),
     )
+    token_rate_limit_max: int = Field(
+        default=100_000,
+        ge=1,
+        description=(
+            "Requests gbrain admits to /token and /revoke from one address in each "
+            "token_rate_limit_window_seconds; past it gbrain answers 429, which the memory "
+            "gateway raises and counts, naming this setting. gbrain cannot switch the limit "
+            "off and its own default (50) is below one token per memory layer. This gbrain "
+            "listens on loopback."
+        ),
+    )
+    token_rate_limit_window_seconds: int = Field(
+        default=900,
+        ge=1,
+        description="The window token_rate_limit_max counts over.",
+    )
     command_timeout_seconds: float = Field(
         default=300.0,
         gt=0,

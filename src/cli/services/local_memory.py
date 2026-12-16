@@ -58,6 +58,7 @@ MEMORY_ENV_KEYS = ("MIMIR__BACKEND", "MIMIR__MEMORY", "MEMORY__GATEWAY_URL")
 _INHERITED_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL")
 #: How `gbrain auth create` prints the token it created (on its own line).
 _TOKEN_LINE = re.compile(r"(?m)^\s+(gbrain_[A-Za-z0-9_-]+)\s*$")
+_MS_PER_SECOND = 1000
 #: Bytes of entropy in each generated secret (64 hex characters).
 _SECRET_BYTES = 32
 #: Bytes of gbrain's log quoted in a start failure.
@@ -287,7 +288,13 @@ class LocalMemoryBrain(Service):
                 str(self._gbrain.port),
                 stdout=log,
                 stderr=log,
-                env=self._environment(GBRAIN_ADMIN_BOOTSTRAP_TOKEN=admin_token),
+                env=self._environment(
+                    GBRAIN_ADMIN_BOOTSTRAP_TOKEN=admin_token,
+                    GBRAIN_OAUTH_TOKEN_RATE_LIMIT_MAX=str(self._gbrain.token_rate_limit_max),
+                    GBRAIN_OAUTH_TOKEN_RATE_LIMIT_WINDOW_MS=str(
+                        self._gbrain.token_rate_limit_window_seconds * _MS_PER_SECOND
+                    ),
+                ),
                 cwd=str(self.home),
                 # Its own process group: the terminal's Ctrl+C reaches the platform,
                 # which then stops gbrain itself, in order.
