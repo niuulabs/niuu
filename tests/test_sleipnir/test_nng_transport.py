@@ -715,6 +715,16 @@ async def _publish_until_heard(pub: NngPublisher, heard: asyncio.Event) -> None:
             await asyncio.sleep(0.01)
 
 
+def _in_flight_window(pub: NngPublisher) -> asyncio.Semaphore:
+    """Room for as many unhandled events as the PUB socket buffers for a pipe.
+
+    nng PUB/SUB drops, silently, what a busy pipe or subscriber cannot hold, so a
+    test that needs every event must not publish further ahead than that: acquire
+    before each publish, release in the handler.
+    """
+    return asyncio.Semaphore(pub._socket.send_buffer_size)
+
+
 async def test_ipc_latency_under_threshold(ipc_address):
     """Median IPC round-trip should be well under 10 ms (not µs since we're in
     a containerised CI environment, but still fast enough to be useful)."""
@@ -730,20 +740,24 @@ async def test_ipc_latency_under_threshold(ipc_address):
             connected.set()
             return
         latencies.append(time.monotonic() - timestamps[evt.event_id])
+        window.release()
         if len(latencies) >= n:
             events_received.set()
 
     async with NngPublisher(ipc_address) as pub:
+        window = _in_flight_window(pub)
         async with NngSubscriber(ipc_address) as sub:
             await sub.subscribe(["ravn.*"], handler)
             await _publish_until_heard(pub, connected)
 
-            for i in range(n):
-                eid = f"lat-{i}"
-                timestamps[eid] = time.monotonic()
-                await pub.publish(make_event(event_id=eid))
+            async with asyncio.timeout(10.0):
+                for i in range(n):
+                    await window.acquire()
+                    eid = f"lat-{i}"
+                    timestamps[eid] = time.monotonic()
+                    await pub.publish(make_event(event_id=eid))
 
-            await asyncio.wait_for(events_received.wait(), timeout=10.0)
+                await events_received.wait()
 
     median_ms = sorted(latencies)[n // 2] * 1000
     # Allow up to 50 ms median on CI (IPC is typically <1 ms on metal).
@@ -843,6 +857,10 @@ async def test_nng_end_to_end_latency_10k_events(ipc_address):
     CI containers run on shared VMs and are considerably slower.  The
     assertions here use generous thresholds so the test does not flap;
     the printed percentiles are what matter for tracking regressions.
+
+    Events are published only as fast as they are handled (see
+    :func:`_in_flight_window`): nng delivers at most once, and an unpaced burst
+    lost events on a loaded runner.
     """
     n = 10_000
     latencies: list[float] = []
@@ -855,21 +873,25 @@ async def test_nng_end_to_end_latency_10k_events(ipc_address):
             connected.set()
             return
         latencies.append(time.perf_counter() - t_publish[evt.event_id])
+        window.release()
         if len(latencies) >= n:
             all_done.set()
 
     async with NngPublisher(ipc_address) as pub:
+        window = _in_flight_window(pub)
         async with NngSubscriber(ipc_address) as sub:
             await sub.subscribe(["ravn.*"], handler)
             await _publish_until_heard(pub, connected)
 
-            for i in range(n):
-                eid = f"lat-{i}"
-                t_publish[eid] = time.perf_counter()
-                await pub.publish(make_event(event_id=eid))
-
             try:
-                await asyncio.wait_for(all_done.wait(), timeout=120.0)
+                async with asyncio.timeout(120.0):
+                    for i in range(n):
+                        await window.acquire()
+                        eid = f"lat-{i}"
+                        t_publish[eid] = time.perf_counter()
+                        await pub.publish(make_event(event_id=eid))
+
+                    await all_done.wait()
             except TimeoutError:
                 pytest.fail(f"Only {len(latencies)}/{n} events were delivered")
 
