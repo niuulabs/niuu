@@ -780,6 +780,8 @@ class FakeMemoryDeployment(KnowledgeDeploymentPort):
         self.error = ""
         self.gate: asyncio.Event | None = None
         self.closed = False
+        self.outdated: list[str] = []
+        self.upgrade_calls = 0
         FakeMemoryDeployment.instances[instance] = self
 
     async def list_deployments(self, *, tenant_id: str = "") -> dict[str, Any]:
@@ -810,6 +812,13 @@ class FakeMemoryDeployment(KnowledgeDeploymentPort):
         if self.error:
             raise MemoryProvisioningError(self.error)
         return self.records.get(tenant_id)
+
+    async def upgrade_memory_systems(self) -> list[str]:
+        self.upgrade_calls += 1
+        if self.error:
+            raise MemoryProvisioningError(self.error)
+        upgraded, self.outdated = self.outdated, []
+        return upgraded
 
     async def memory_systems(self) -> list[MemorySystemRecord]:
         if self.error:

@@ -1,6 +1,7 @@
 {{- /*
 What the memory gateway needs to provision a gbrain per org (config.memory.provisioning):
-create and read the org's HelmRelease, create and read its signing-key Secret and read the
+create and read the org's HelmRelease and patch it when the gateway's configured gbrain
+changes, create and read its signing-key Secret and read the
 owner-token Secret the gbrain chart makes, and read its Service. Only in the namespace the
 brains live in, which should hold nothing else: Secret names are made per org, so the
 rule cannot name them.
@@ -17,7 +18,7 @@ metadata:
 rules:
   - apiGroups: [helm.toolkit.fluxcd.io]
     resources: [helmreleases]
-    verbs: [get, list, create]
+    verbs: [get, list, create, patch]
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, create]

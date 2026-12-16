@@ -5,7 +5,7 @@ Two things are deployed through this port:
 - **knowledge instances** (``deploy``/``list_deployments``/…), the named mounts a
   tenant creates from the knowledge registry; and
 - **memory systems** (``provision_memory_system``/``memory_system``/
-  ``memory_systems``), one gbrain per org for the memory gateway
+  ``memory_systems``/``upgrade_memory_systems``), one gbrain per org for the memory gateway
   (``docs/design/memory/README.md``, Tenancy). The gateway provisions one on an org's
   first use when ``memory.provisioning`` is configured. A target that can do this sets
   ``provisions_memory_systems``; the gateway refuses at startup to use one that does
@@ -151,6 +151,17 @@ class KnowledgeDeploymentPort(ABC):
 
     async def memory_systems(self) -> list[MemorySystemRecord]:
         """Every memory system this target provisioned, in any phase."""
+        raise NotImplementedError("This target does not provision memory systems")
+
+    async def upgrade_memory_systems(self) -> list[str]:
+        """Bring what was provisioned up to what this target is configured to deploy.
+
+        Run once when the gateway starts, which is when that configuration can have
+        changed. Returns the names of the systems it changed.
+
+        Raises:
+            MemoryProvisioningError: the target cannot be asked or refused a change.
+        """
         raise NotImplementedError("This target does not provision memory systems")
 
     async def close(self) -> None:

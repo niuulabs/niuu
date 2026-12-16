@@ -239,7 +239,7 @@ def test_provisioning_renders_the_flux_target_its_rbac_and_the_token_mount(
     role = next(d for d in docs if d["kind"] == "Role" and "memory" in d["metadata"]["name"])
     assert role["metadata"]["namespace"] == "memory"
     assert {(tuple(r["resources"]), tuple(r["verbs"])) for r in role["rules"]} == {
-        (("helmreleases",), ("get", "list", "create")),
+        (("helmreleases",), ("get", "list", "create", "patch")),
         (("secrets",), ("get", "create")),
         (("services",), ("get",)),
     }

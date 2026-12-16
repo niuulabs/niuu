@@ -167,6 +167,9 @@ def create_app(config: MimirServiceConfig) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if memory_router is not None:
+            # Fatal when it cannot be done: the gateway must not run beside brains it
+            # was configured to upgrade and could not.
+            await memory_router.upgrade_provisioned_systems()
             memory_router.start()
         try:
             yield

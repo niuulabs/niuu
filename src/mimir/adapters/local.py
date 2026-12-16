@@ -561,6 +561,11 @@ class LocalKnowledgeDeploymentAdapter(KnowledgeDeploymentPort):
         os.close(lock)
         return self._memory_view(tenant_id, record, interrupted=True)
 
+    async def upgrade_memory_systems(self) -> list[str]:
+        """Nothing to change: a memory system here runs the installed ``gbrain_command``,
+        not a version pinned at provisioning."""
+        return []
+
     async def memory_systems(self) -> list[MemorySystemRecord]:
         records = []
         for path in sorted((self.root / _MEMORY_DIR).glob(f"*/{_MEMORY_RECORD}")):
