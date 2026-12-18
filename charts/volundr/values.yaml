@@ -680,8 +680,10 @@ presentedFiles:
   # volume: Forge refuses to start when the volume's free space cannot hold it. A copy
   # that would pass it is refused (HTTP 507) and counted; nothing is evicted.
   maxTotalBytes: null
-  # -- Largest single copy (keep equal to the Skuld chart's broker.maxPresentedFileBytes)
-  maxBytes: 52428800
+  # -- Largest single copy, or 0 for no limit (the default: the volume and maxTotalBytes
+  # bound what is kept). A copy over a cap set here is refused with HTTP 413. Keep it equal
+  # to the Skuld chart's broker.maxPresentedFileBytes.
+  maxBytes: 0
   # -- Absolute origin presented-file links name, e.g. https://forge.example.com. Empty
   # keeps the relative route (/api/v1/forge/sessions/<id>/files/presented/<file>),
   # which clients open on the origin they already talk to.

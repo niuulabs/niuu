@@ -336,8 +336,10 @@ broker:
   cliBinary: "claude"
   # -- Claude Remote Control permission-mode override. Empty follows skipPermissions.
   remoteControlPermissionMode: ""
-  # -- Maximum size, in bytes, accepted by the present-file endpoint.
-  maxPresentedFileBytes: 52428800
+  # -- Largest file, in bytes, the present-file endpoint accepts, or 0 for no limit (the
+  # default). A file over a cap set here fails present-file with HTTP 413. Keep it equal to
+  # the Volundr chart's presentedFiles.maxBytes.
+  maxPresentedFileBytes: 0
   # -- Skip tool permission prompts and use full access (Codex approvalPolicy=never with
   # danger-full-access; Claude runs with claudePermissionMode)
   skipPermissions: true

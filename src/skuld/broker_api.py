@@ -791,7 +791,8 @@ async def download_send_user_file(tool_use_id: str, file_uuid: str) -> FileRespo
         raise HTTPException(status_code=410, detail="file no longer available") from None
     if not resolved.is_file():
         raise HTTPException(status_code=410, detail="file no longer available")
-    if resolved.stat().st_size > broker._settings.max_presented_file_bytes:
+    cap = broker._settings.max_presented_file_bytes
+    if cap > 0 and resolved.stat().st_size > cap:
         raise HTTPException(status_code=413, detail="file exceeds max_presented_file_bytes")
 
     media_type = str(attachment.get("media_type") or "").strip()
@@ -1180,7 +1181,8 @@ async def present_host_file(
     if not safe_source.is_file():
         raise HTTPException(400, "not a regular file")
     size = safe_source.stat().st_size
-    if size > broker._settings.max_presented_file_bytes:
+    cap = broker._settings.max_presented_file_bytes
+    if cap > 0 and size > cap:
         raise HTTPException(413, "file exceeds max_presented_file_bytes")
 
     file_id = "pf_" + uuid.uuid4().hex
@@ -1203,7 +1205,8 @@ async def present_host_file(
         # The pending record first, then the copy under a temporary name made visible
         # by one rename: a restart resumes every complete copy, never a partial one.
         write_pending_record(dest, name=name, mime=mime, artifact_key=artifact_key)
-        shutil.copyfile(safe_source, partial)
+        # Off the event loop: a large file's copy must not stall every other request.
+        await asyncio.to_thread(shutil.copyfile, safe_source, partial)
         os.replace(partial, dest)
     except (OSError, UnsafePathError) as exc:
         logger.error("present-file: staging copy failed: %s", exc)

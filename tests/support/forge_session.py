@@ -162,6 +162,7 @@ def build_forge_app(
     mcp_config: ForgeMcpHttpConfig | None = None,
     presented_file_store: Any = None,
     presented_file_quota: Any = None,
+    presented_file_max_bytes: int = 1 << 20,
     projects: bool = False,
     project_members: Any = None,
     no_notifications: bool = False,
@@ -236,7 +237,7 @@ def build_forge_app(
                 presented_file_store,
                 session_service,
                 public_base_url="http://thor.tail737f2a.ts.net:8380",
-                max_bytes=1 << 20,
+                max_bytes=presented_file_max_bytes,
                 quota=presented_file_quota or PresentedFileQuota(1 << 40),
                 prefix=PREFIX,
             )

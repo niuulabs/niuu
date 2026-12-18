@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -37,6 +38,19 @@ SIDECARS = frozenset({DURABLE_MARKER, PENDING_MARKER, REFUSED_MARKER})
 # 4xx answers that a later attempt can succeed past; every other 4xx is final.
 _RETRYABLE_CLIENT_ERRORS = frozenset({408, 425, 429})
 NAME_HEADER = PRESENTED_FILE_NAME_HEADER
+#: Bytes read from a staged copy per step of an upload: the memory one upload holds at a
+#: time, whatever the file's size. Not a cap: every byte is sent.
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+async def _file_chunks(path: Path) -> AsyncIterator[bytes]:
+    """The staged copy's bytes, one chunk at a time, read off the event loop."""
+    handle = await asyncio.to_thread(path.open, "rb")
+    try:
+        while chunk := await asyncio.to_thread(handle.read, UPLOAD_CHUNK_BYTES):
+            yield chunk
+    finally:
+        await asyncio.to_thread(handle.close)
 
 
 class PresentedFileQuotaRefusedError(Exception):
@@ -184,11 +198,13 @@ async def upload_presented_file(
     if session_token:
         headers["Authorization"] = f"Bearer {session_token}"
     try:
-        data = await asyncio.to_thread(staged.read_bytes)
+        # Streamed from disk with its length declared up front, so Forge can refuse an
+        # over-cap copy before the first byte and a large file never sits in memory.
+        headers["content-length"] = str((await asyncio.to_thread(staged.stat)).st_size)
         client = await broker._get_http_client()
         response = await client.put(
             f"{FORGE_SESSIONS_PATH}/{broker.session_id}/files/presented/{file_id}",
-            content=data,
+            content=_file_chunks(staged),
             headers=headers,
             timeout=timeout or settings.upload_timeout_seconds,
         )
