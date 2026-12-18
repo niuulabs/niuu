@@ -7,6 +7,7 @@ import logging
 import socket
 import typing
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -195,6 +196,8 @@ def _create_forge_session_tokens(
 def create_session_voice_service(
     settings: Settings,
     credential_store: CredentialStorePort,
+    integrations: IntegrationRepository | None = None,
+    integration_vendors: Mapping[str, str] | None = None,
 ) -> SessionVoiceCredentialService | None:
     """The minter of session voice credentials, or ``None`` when voice is disabled.
 
@@ -230,7 +233,12 @@ def create_session_voice_service(
             credential_key=provider.credential_key,
         )
     logger.info("Session voice: minting credentials for %s", ", ".join(sorted(providers)))
-    return SessionVoiceCredentialService(credential_store, providers)
+    return SessionVoiceCredentialService(
+        credential_store,
+        providers,
+        integrations=integrations,
+        integration_vendors=integration_vendors,
+    )
 
 
 def _create_mesh_certificate_issuer(

@@ -1139,8 +1139,6 @@ def create_app(
 
             # Credential store (pluggable: memory, Vault, Infisical)
             credential_store = _create_credential_store(settings)
-            # Misconfigured voice is fatal here, not on a session's first call.
-            session_voice_service = create_session_voice_service(settings, credential_store)
             compute_provider = None
             compute_pool = None
             compute_pool_task = None
@@ -1476,6 +1474,19 @@ def create_app(
             )
             integration_registry = IntegrationRegistry(integration_definitions)
             integration_repo = create_integration_repository(settings, integration_pool, pool)
+            # Misconfigured voice is fatal here, not on a session's first call. A provider's
+            # key is the configured credential, else the owner's own connection for it.
+            session_voice_service = create_session_voice_service(
+                settings,
+                credential_store,
+                integration_repo,
+                {
+                    definition.slug: definition.model_vendor
+                    for definition in integration_registry.get_definitions_by_type(
+                        IntegrationType.AI_PROVIDER
+                    )
+                },
+            )
             # Residents get the owner's credentials their profile declares, injected the
             # same way as a session's (OpenBao), bound to the resident's own identity.
             for controller in {id(c): c for c in [pod_manager, *resident_controllers]}.values():
