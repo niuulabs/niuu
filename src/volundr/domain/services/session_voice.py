@@ -5,8 +5,12 @@ in the session pod. A session's broker asks Forge (with its ``forge_session``
 credential) for a short-lived provider credential; this service reads the owner's key
 for the provider the call asked for and has that provider's minter mint with it.
 
-A provider that is not configured, or whose key the owner has not stored, is an error
-that says how to fix it. No other provider is ever tried in its place.
+The key is the owner's user credential named in ``voice.providers.<p>.credential_name``.
+When that is not stored, the owner's own enabled ``ai_provider`` connection for the same
+provider (its integration's ``model_vendor``, e.g. the xAI connection that Grok sessions
+use) is read instead, from that connection's own credential. A provider that is not
+configured, or whose key is in neither place, is an error that names the places checked and
+says how to fix it. No other provider is ever tried in its place.
 """
 
 from __future__ import annotations
@@ -15,6 +19,8 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from niuu.domain.models import IntegrationConnection, IntegrationType, credential_owner
+from niuu.ports.integrations import IntegrationRepository
 from volundr.domain.ports import CredentialStorePort
 from volundr.ports.realtime_voice import RealtimeCredential, RealtimeCredentialMinterPort
 
@@ -50,9 +56,17 @@ class SessionVoiceCredentialService:
         self,
         credential_store: CredentialStorePort,
         providers: Mapping[str, VoiceProviderBinding],
+        *,
+        integrations: IntegrationRepository | None = None,
+        integration_vendors: Mapping[str, str] | None = None,
     ) -> None:
+        """``integrations`` and ``integration_vendors`` (integration slug -> model vendor,
+        for the ``ai_provider`` definitions) let the owner's connection stand in for the
+        configured credential; without them only the configured credential is read."""
         self._store = credential_store
         self._providers = dict(providers)
+        self._integrations = integrations
+        self._vendors = dict(integration_vendors or {})
 
     @property
     def provider_names(self) -> tuple[str, ...]:
@@ -92,19 +106,76 @@ class SessionVoiceCredentialService:
         return credential
 
     async def _api_key(self, owner_id: str, provider: str, binding: VoiceProviderBinding) -> str:
-        remedy = (
-            f"store a user credential named {binding.credential_name!r} with field "
-            f"{binding.credential_key!r} holding your {provider} API key"
-        )
+        """The owner's key: the configured credential first, then the owner's own enabled
+        ``ai_provider`` connection for this provider. Errors name every place checked."""
+        checked: list[str] = []
+        configured = f"the user credential {binding.credential_name!r}"
         data = await self._store.get_value(USER_OWNER_TYPE, owner_id, binding.credential_name)
         if data is None:
+            checked.append(f"{configured} (not stored)")
+        else:
+            key = (data.get(binding.credential_key) or "").strip()
+            if key:
+                return key
+            checked.append(f"{configured} (no {binding.credential_key!r} field, or it is empty)")
+        key = await self._connection_key(owner_id, provider, binding, checked)
+        if key:
+            return key
+        remedy = (
+            f"connect {provider} under Integrations (an ai_provider connection with an API "
+            f"key), or store a user credential named {binding.credential_name!r} with field "
+            f"{binding.credential_key!r} holding your {provider} API key"
+        )
+        if data is None and len(checked) == 1:
+            # Only the configured credential could be checked: keep the short form.
             raise VoiceProviderKeyMissingError(
                 f"No {provider} API key is stored for this session's owner: {remedy}"
             )
-        key = data.get(binding.credential_key)
-        if not key or not key.strip():
-            raise VoiceProviderKeyMissingError(
-                f"The stored credential {binding.credential_name!r} has no "
-                f"{binding.credential_key!r} field (or it is empty): {remedy}"
+        raise VoiceProviderKeyMissingError(
+            f"No {provider} API key was found for this session's owner. Checked: "
+            f"{'; '.join(checked)}. To fix: {remedy}"
+        )
+
+    async def _connection_key(
+        self, owner_id: str, provider: str, binding: VoiceProviderBinding, checked: list[str]
+    ) -> str | None:
+        """The key of the owner's enabled connection for ``provider``, noting each one tried.
+
+        Only the owner's personal connections count (a team's credential is never someone's
+        voice key). A connection whose credential holds no API key (a device sign-in) is
+        noted and skipped."""
+        if self._integrations is None:
+            return None
+        connections = await self._integrations.list_connections(
+            owner_id, IntegrationType.AI_PROVIDER
+        )
+        candidates: list[IntegrationConnection] = [
+            c
+            for c in connections
+            if c.enabled and not c.project_id and self._vendors.get(c.slug) == provider
+        ]
+        if not candidates:
+            checked.append(f"the owner's enabled {provider} AI provider connections (none)")
+            return None
+        for connection in sorted(candidates, key=lambda c: (c.created_at, c.id)):
+            label = (
+                f"the {connection.slug!r} connection's credential {connection.credential_name!r}"
             )
-        return key.strip()
+            if not connection.credential_name:
+                checked.append(f"{label} (the connection has no credential)")
+                continue
+            data = await self._store.get_value(
+                *credential_owner(connection), connection.credential_name
+            )
+            key = ((data or {}).get(binding.credential_key) or "").strip()
+            if key:
+                logger.info(
+                    "Voice key for owner %s: the %s connection %s, not the configured credential",
+                    owner_id,
+                    provider,
+                    connection.id,
+                )
+                return key
+            why = "not stored" if data is None else f"no {binding.credential_key!r} field"
+            checked.append(f"{label} ({why})")
+        return None

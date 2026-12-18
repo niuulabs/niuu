@@ -84,3 +84,26 @@ def test_a_minter_that_cannot_be_built_is_fatal() -> None:
     )
     with pytest.raises(ValueError, match="ttl_seconds must be positive"):
         create_session_voice_service(settings, object())  # type: ignore[arg-type]
+
+
+async def test_the_owners_connections_reach_the_service() -> None:
+    """main.py hands the integration repository and the slug -> vendor map to the builder."""
+    from tests.test_volundr_session_voice.test_service import (
+        FakeIntegrations,
+        FakeStore,
+        _connection,
+    )
+
+    settings = _settings(
+        providers={"xai": {"adapter": XAI, "credential_name": "xai"}},
+    )
+    store = FakeStore({("user", "owner-1", "my-voice"): {"api_key": "from-connection"}})
+    service = create_session_voice_service(
+        settings,
+        store,  # type: ignore[arg-type]
+        FakeIntegrations([_connection()]),  # type: ignore[arg-type]
+        {"xai": "xai"},
+    )
+    assert service is not None
+    binding = service._providers["xai"]
+    assert await service._api_key("owner-1", "xai", binding) == "from-connection"
