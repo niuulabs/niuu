@@ -139,7 +139,7 @@ unit (see skuld.memberValues). Every line is indented four spaces, to sit under 
     {{- if .Values.homeVolume.enabled }}
     persistent_home_path: {{ .Values.homeVolume.mountPath | quote }}
     {{- end }}
-    max_presented_file_bytes: {{ .Values.broker.maxPresentedFileBytes | default 52428800 }}
+    max_presented_file_bytes: {{ int64 (.Values.broker.maxPresentedFileBytes | default 0) }}
 
     {{- if .Values.volundr.apiUrl }}
     volundr_api_url: {{ .Values.volundr.apiUrl | quote }}

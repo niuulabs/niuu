@@ -1951,14 +1951,18 @@ class SkuldSettings(BaseSettings):
         ),
     )
     max_presented_file_bytes: int = Field(
-        default=52_428_800,
-        gt=0,
+        default=0,
+        ge=0,
         validation_alias=AliasChoices(
             "max_presented_file_bytes",
             "SKULD__MAX_PRESENTED_FILE_BYTES",
             "MAX_PRESENTED_FILE_BYTES",
         ),
-        description="Maximum size of a file staged by the present-file endpoint.",
+        description=(
+            "Largest file the present-file endpoint stages, or 0 for no limit (the default). "
+            "A file over a cap set here fails present-file with HTTP 413 naming this setting; "
+            "keep it matching Forge's presented_files.max_bytes."
+        ),
     )
     effort_control_timeout_s: float = Field(
         default=15.0,

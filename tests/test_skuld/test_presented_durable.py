@@ -28,10 +28,15 @@ URL = "http://thor.tail737f2a.ts.net:8380/api/v1/forge/sessions/s/files/presente
 
 def _broker(response=None, exc=None, *, api="http://forge", retry_attempts=2, token=""):
     client = MagicMock()
-    if exc is not None:
-        client.put = AsyncMock(side_effect=exc)
-    else:
-        client.put = AsyncMock(return_value=response)
+    client.chunks = []  # the body's pieces, as the upload sent them
+
+    async def put(url, *, content, headers, timeout):
+        if exc is not None:
+            raise exc
+        client.chunks = [chunk async for chunk in content]
+        return response
+
+    client.put = AsyncMock(side_effect=put)
     return SimpleNamespace(
         volundr_api_url=api,
         session_id="11111111-1111-1111-1111-111111111111",
@@ -72,7 +77,8 @@ async def test_upload_puts_bytes_and_writes_the_receipt(staged):
     assert call.args[0].endswith(
         "/sessions/11111111-1111-1111-1111-111111111111/files/presented/pf_x"
     )
-    assert call.kwargs["content"] == b"%PDF"
+    assert b"".join(broker.client.chunks) == b"%PDF"
+    assert call.kwargs["headers"]["content-length"] == "4"
     assert call.kwargs["headers"]["x-presented-file-name"] == "My%20report.pdf"
     assert durable_record(staged)["url"] == URL
     # Already durable: no second upload.
@@ -80,6 +86,16 @@ async def test_upload_puts_bytes_and_writes_the_receipt(staged):
     assert broker.client.put.await_count == 1
     # Without a session credential the broker's own client credential is used.
     assert "Authorization" not in call.kwargs["headers"]
+
+
+async def test_a_large_copy_is_streamed_in_chunks_not_read_whole(staged, monkeypatch):
+    """No size limit means the upload must not hold the file: it goes out chunk by chunk."""
+    monkeypatch.setattr("skuld.presented_durable.UPLOAD_CHUNK_BYTES", 4)
+    staged.write_bytes(b"0123456789")
+    broker = _broker(_ok())
+    await upload_presented_file(broker, "pf_x", staged, name="n", mime="m")
+    assert broker.client.chunks == [b"0123", b"4567", b"89"]
+    assert broker.client.put.await_args.kwargs["headers"]["content-length"] == "10"
 
 
 async def test_upload_authenticates_with_the_session_credential(staged):
@@ -287,7 +303,7 @@ async def test_restart_resumes_uploads_that_had_not_landed(tmp_path, monkeypatch
     fake.client.put.assert_awaited_once()
     call = fake.client.put.await_args
     assert call.args[0].endswith(f"/files/presented/{pending_id}")
-    assert call.kwargs["content"] == b"bytes-" + pending_id.encode()
+    assert b"".join(fake.client.chunks) == b"bytes-" + pending_id.encode()
     assert durable_record(root / pending_id / "content")["url"] == URL
     assert pending_uploads(root) == []
 

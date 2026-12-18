@@ -10,6 +10,7 @@ path (``rest.py``), which serves this copy first and the live broker second.
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
 from urllib.parse import unquote
 from uuid import UUID
 
@@ -44,6 +45,8 @@ def _sanitize_log(value: object) -> str:
 
 NAME_HEADER = PRESENTED_FILE_NAME_HEADER
 MAX_NAME_CHARS = 255
+#: A cap exists only when the operator set one on purpose; the refusal names it.
+_TOO_LARGE = "file exceeds presented_files.max_bytes: raise it, or set it to 0 for no limit"
 
 
 class PresentedFileStoredResponse(BaseModel):
@@ -93,24 +96,30 @@ def create_presented_files_router(
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Not authorized") from None
 
         declared = request.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > max_bytes:
-            raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "file exceeds max_bytes")
-        chunks: list[bytes] = []
-        received = 0
-        async for chunk in request.stream():
-            received += len(chunk)
-            if received > max_bytes:
-                raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "file exceeds max_bytes")
-            chunks.append(chunk)
-        data = b"".join(chunks)
+        if max_bytes and declared and declared.isdigit() and int(declared) > max_bytes:
+            raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, _TOO_LARGE)
+
+        async def body() -> AsyncIterator[bytes]:
+            received = 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if max_bytes and received > max_bytes:
+                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, _TOO_LARGE)
+                yield chunk
+
+        # Received onto the store's volume a chunk at a time, outside its write lock: a
+        # large file never sits in memory, and a slow upload never holds up the others.
+        spooled = await store.spool(body())
         name = " ".join(unquote(request.headers.get(NAME_HEADER, "")).split())[:MAX_NAME_CHARS]
         name = name.replace("/", "_").replace("\\", "_") or file_id
         mime = (request.headers.get("content-type") or "").split(";")[0].strip()
         mime = mime or "application/octet-stream"
         try:
             async with store.exclusive():
-                await quota.admit(store, session_id, file_id, len(data))
-                record = await store.put(session_id, file_id, name=name, mime=mime, data=data)
+                await quota.admit(store, session_id, file_id, spooled.size)
+                record = await store.put_spooled(
+                    session_id, file_id, name=name, mime=mime, spooled=spooled
+                )
         except PresentedFileQuotaError as exc:
             logger.error(
                 "presented file refused by quota: session=%s file=%s size=%d used=%d "
@@ -130,6 +139,8 @@ def create_presented_files_router(
             raise HTTPException(
                 status.HTTP_409_CONFLICT, "a different file is stored under this id"
             ) from None
+        finally:
+            await store.discard(spooled)
         # The session may have been deleted while the body streamed: its cleanup has
         # then already run, so drop what this request wrote rather than orphan it.
         if await session_service.get_session(session_id) is None:
@@ -139,7 +150,7 @@ def create_presented_files_router(
             "presented file stored: session=%s file=%s size=%d",
             _sanitize_log(session_id),
             _sanitize_log(file_id),
-            len(data),
+            record.size,
         )
         return PresentedFileStoredResponse(
             file_id=record.file_id,

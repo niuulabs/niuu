@@ -1660,8 +1660,13 @@ class PresentedFilesConfig(BaseModel):
     )
     max_bytes: int = Field(
         default=PRESENTED_FILE_DEFAULT_MAX_BYTES,
-        gt=0,
-        description="Largest durable copy accepted (matches Skuld's max_presented_file_bytes).",
+        ge=0,
+        description=(
+            "Largest durable copy accepted, or 0 for no limit (the default: the store's "
+            "free space and max_total_bytes bound what is kept). A copy over a cap set here "
+            "is refused with HTTP 413 naming this setting; keep it matching Skuld's "
+            "max_presented_file_bytes."
+        ),
     )
     read_chunk_bytes: int = Field(
         default=PRESENTED_FILE_DEFAULT_READ_CHUNK_BYTES,

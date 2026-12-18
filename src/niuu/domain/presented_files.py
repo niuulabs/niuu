@@ -13,8 +13,10 @@ PRESENT_FILE_TOOL_NAME = "present_file"
 #: A present-file id: ``pf_`` and 32 hex digits (the broker mints it).
 PRESENTED_FILE_ID_PATTERN = r"^pf_[0-9a-f]{32}$"
 
-#: Forge's default cap on one durable presented file (``presented_files.max_bytes``).
-PRESENTED_FILE_DEFAULT_MAX_BYTES = 50 * 1024 * 1024
+#: Forge's default cap on one durable presented file (``presented_files.max_bytes``): ``0``,
+#: no limit. The disk bounds a copy, and ``presented_files.max_total_bytes`` bounds the host;
+#: an operator who wants a per-file cap sets it on purpose, here and in Skuld.
+PRESENTED_FILE_DEFAULT_MAX_BYTES = 0
 
 #: Forge's default read size when it streams a durable copy (``presented_files.read_chunk_bytes``).
 PRESENTED_FILE_DEFAULT_READ_CHUNK_BYTES = 1024 * 1024

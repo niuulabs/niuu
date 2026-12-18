@@ -16,7 +16,6 @@ partial file.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -29,6 +28,7 @@ from volundr.domain.presented_files import (
     PresentedFile,
     PresentedFileConflictError,
     PresentedFileStoreUnavailableError,
+    SpooledCopy,
     is_presented_file_id,
 )
 
@@ -107,11 +107,11 @@ class PostgresPresentedFileStore(LocalPresentedFileStore):
             )
         return _record(row), self._stream(session_id, file_id)
 
-    async def put(
-        self, session_id: UUID, file_id: str, *, name: str, mime: str, data: bytes
+    async def put_spooled(
+        self, session_id: UUID, file_id: str, *, name: str, mime: str, spooled: SpooledCopy
     ) -> PresentedFile:
         """Store a copy once. Call inside :meth:`exclusive`, as the upload route does."""
-        digest = hashlib.sha256(data).hexdigest()
+        digest = spooled.sha256
         existing = await self._pool.fetchrow(
             f"SELECT {_COLUMNS} FROM forge_presented_files WHERE session_id = $1 AND file_id = $2",
             session_id,
@@ -121,7 +121,7 @@ class PostgresPresentedFileStore(LocalPresentedFileStore):
             if existing["sha256"] != digest:
                 raise PresentedFileConflictError(f"{file_id} is already stored with other bytes")
             return _record(existing)
-        await asyncio.to_thread(self._write_content, session_id, file_id, data)
+        await asyncio.to_thread(self._write_content, session_id, file_id, spooled)
         row = await self._pool.fetchrow(
             f"INSERT INTO forge_presented_files ({_COLUMNS}) "
             "VALUES ($1, $2, $3, $4, $5, $6, $7) "
@@ -130,7 +130,7 @@ class PostgresPresentedFileStore(LocalPresentedFileStore):
             file_id,
             name,
             mime,
-            len(data),
+            spooled.size,
             digest,
             datetime.now(UTC),
         )
@@ -144,10 +144,10 @@ class PostgresPresentedFileStore(LocalPresentedFileStore):
         await asyncio.to_thread(self._delete_session, session_id)
         return len(rows)
 
-    def _write_content(self, session_id: UUID, file_id: str, data: bytes) -> None:
+    def _write_content(self, session_id: UUID, file_id: str, spooled: SpooledCopy) -> None:
         target = self._dir(session_id, file_id)
         target.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._write_atomic(target / _CONTENT, data)
+        self._place_content(target, spooled)
 
 
 def _record(row: Any) -> PresentedFile:

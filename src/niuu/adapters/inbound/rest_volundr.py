@@ -7,7 +7,8 @@ import json
 import logging
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -65,6 +66,7 @@ from niuu.adapters.inbound.source_health import (
     source_failure,
     source_failures_header_value,
 )
+from niuu.adapters.inbound.streaming_asgi import StreamingASGITransport
 from niuu.adapters.inbound.ws_forge_replay import forward_replay
 from niuu.adapters.outbound.guild_transport import (
     GuildTransportError,
@@ -422,6 +424,12 @@ def _route_missing(response: httpx.Response) -> bool:
     return isinstance(payload, dict) and payload.get("detail") == "Not Found"
 
 
+#: A cap exists only when the operator set one on purpose; the refusal names it.
+_PRESENTED_TOO_LARGE = (
+    "file exceeds presented_files.max_bytes: raise it, or set it to 0 for no limit"
+)
+
+
 def _ensure_remote_success(response: httpx.Response) -> None:
     if response.status_code < 400:
         return
@@ -700,6 +708,7 @@ async def _request_remote(
     base_url: str | None = None,
     json_body: Any | None = None,
     content_body: bytes | None = None,
+    content_stream: AsyncIterator[bytes] | None = None,
     params: list[tuple[str, str]] | None = None,
     extra_headers: dict[str, str] | None = None,
     embedded_app: ASGIApp | None = None,
@@ -733,6 +742,10 @@ async def _request_remote(
     }
     if content_body is not None:
         request_kwargs["content"] = content_body
+    elif content_stream is not None:
+        # Sent as it is read (a large file never sits in memory here); a caller that knows
+        # the length passes it as ``content-length`` in ``extra_headers``.
+        request_kwargs["content"] = content_stream
     elif json_body is not None:
         request_kwargs["json"] = json_body
     if embedded:
@@ -772,6 +785,59 @@ async def _request_remote(
             **request_kwargs,
         )
     return response
+
+
+@asynccontextmanager
+async def _stream_remote(
+    instance: RegisteredInstance,
+    request: Request,
+    *,
+    method: str,
+    path: str,
+    remote_prefix: str = "/api/v1/forge",
+    params: list[tuple[str, str]] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    embedded_app: ASGIApp | None = None,
+    timeout: float = 30.0,
+) -> AsyncIterator[httpx.Response]:
+    """Like :func:`_request_remote`, but the response is not read: the caller streams its
+    body, and the connection closes when the block ends. For a large file."""
+    embedded = _uses_embedded_transport(instance)
+    if not embedded and presented_session_claims(request) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=LOCAL_NODE_ONLY_DETAIL.format(instance_id=instance.id),
+        )
+    headers = _forward_local_headers(request) if embedded else _forward_headers(request)
+    if extra_headers:
+        headers.update(extra_headers)
+    if embedded:
+        if embedded_app is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Embedded Forge target is not available in this process",
+            )
+        remote_url = build_remote_url("http://embedded.local", remote_prefix, path)
+        client = httpx.AsyncClient(
+            transport=StreamingASGITransport(embedded_app), base_url="http://embedded.local"
+        )
+    else:
+        try:
+            remote_url = build_remote_url(instance.base_url, remote_prefix, path)
+            client = await build_guild_httpx_client(
+                instance, dial_url=instance.base_url, timeout_seconds=timeout
+            )
+        except (ValueError, GuildTransportError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+    async with client:
+        upstream = await client.send(
+            client.build_request(method, remote_url, headers=headers, params=params),
+            stream=True,
+        )
+        try:
+            yield upstream
+        finally:
+            await upstream.aclose()
 
 
 async def _sync_persona_to_instance(
@@ -6339,18 +6405,36 @@ def create_volundr_router(
         file_id: str = Path(description="Opaque presented-file id (present-file command)"),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
-        response = await _proxy_session_file_api(
-            request,
-            principal,
-            session_id,
-            method="GET",
-            path=f"/sessions/{session_id}/files/presented/{file_id}",
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
         )
-        _ensure_remote_success(response)
+        # Streamed to the client as the node sends it, never held whole: a presented file
+        # has no size cap by default.
+        stack = AsyncExitStack()
+        try:
+            upstream = await stack.enter_async_context(
+                _stream_remote(
+                    instance,
+                    request,
+                    method="GET",
+                    path=f"/sessions/{session_id}/files/presented/{file_id}",
+                    params=_query_params(request),
+                    extra_headers={
+                        name: value for name in ("accept",) if (value := request.headers.get(name))
+                    },
+                    embedded_app=embedded_forge_app,
+                )
+            )
+            if upstream.status_code >= 400:
+                await upstream.aread()
+                _ensure_remote_success(upstream)
+        except BaseException:
+            await stack.aclose()
+            raise
         # Agent-supplied content (judge R16-1): the safety policy is enforced here too, whatever
         # the node sent, and the node's cache policy is kept (never cached when it sent none).
-        cache = response.headers.get("cache-control")
-        media_type = response.headers.get("content-type", "application/octet-stream")
+        cache = upstream.headers.get("cache-control")
+        media_type = upstream.headers.get("content-type", "application/octet-stream")
         headers: dict[str, str] = {
             # Only the two known policies pass; anything else (an old or wrong node) isn't cached.
             "cache-control": (
@@ -6358,14 +6442,21 @@ def create_volundr_router(
             ),
             **presented_file_safety_headers(media_type),
         }
-        disposition = response.headers.get("content-disposition")
+        disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
-            media_type=response.headers.get("content-type", "application/octet-stream"),
-            headers=headers,
-        )
+        length = upstream.headers.get("content-length")
+        if length and "content-encoding" not in upstream.headers:
+            headers["content-length"] = length
+
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+            finally:
+                await stack.aclose()
+
+        return StreamingResponse(body(), media_type=media_type, headers=headers)
 
     @router.put("/sessions/{session_id}/files/presented/{file_id}")
     async def store_presented_file(
@@ -6381,23 +6472,32 @@ def create_volundr_router(
         a final refusal from a retryable one. The session credential stays local
         (``_request_remote`` refuses to forward it to another node).
         """
-        # Bounded before it is buffered: Forge's own cap, refused at the edge.
+        # Bounded as it streams: Forge's own cap, if the operator set one (0: no limit),
+        # refused at the edge. The body is forwarded as it arrives, never held whole.
+        cap = presented_file_max_bytes
         declared = request.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > presented_file_max_bytes:
-            raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "file exceeds max_bytes")
-        chunks: list[bytes] = []
-        received = 0
-        async for chunk in request.stream():
-            received += len(chunk)
-            if received > presented_file_max_bytes:
-                raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "file exceeds max_bytes")
-            chunks.append(chunk)
+        if cap and declared and declared.isdigit() and int(declared) > cap:
+            raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, _PRESENTED_TOO_LARGE)
         instance, _ = await _find_session_owner(
             service, principal, request, session_id, embedded_app=embedded_forge_app
         )
+
+        async def body() -> AsyncIterator[bytes]:
+            received = 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if cap and received > cap:
+                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, _PRESENTED_TOO_LARGE)
+                yield chunk
+
         passthrough = {
             name: value
-            for name in ("content-type", PRESENTED_FILE_NAME_HEADER, "retry-after")
+            for name in (
+                "content-type",
+                "content-length",
+                PRESENTED_FILE_NAME_HEADER,
+                "retry-after",
+            )
             if (value := request.headers.get(name)) is not None
         }
         upstream = await _request_remote(
@@ -6405,7 +6505,7 @@ def create_volundr_router(
             request,
             method="PUT",
             path=f"/sessions/{session_id}/files/presented/{file_id}",
-            content_body=b"".join(chunks),
+            content_stream=body(),
             extra_headers=passthrough,
             embedded_app=embedded_forge_app,
         )

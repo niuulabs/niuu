@@ -31,12 +31,16 @@ from volundr.domain.presented_files import (
     PresentedFileConflictError,
     PresentedFileStore,
     PresentedFileStoreUnavailableError,
+    SpooledCopy,
     is_presented_file_id,
 )
 
 _DIR_MODE = 0o700
 _CONTENT = "content"
 _META = "meta.json"
+#: Uploads wait here, on the store's own volume, until quota admission moves them into place
+#: (one rename, so a reader never sees a partial copy).
+_SPOOL = ".spool"
 
 
 class LocalPresentedFileStore(PresentedFileStore):
@@ -97,10 +101,41 @@ class LocalPresentedFileStore(PresentedFileStore):
             raise ValueError("presented file path escapes the store root")
         return Path(path)
 
-    async def put(
-        self, session_id: UUID, file_id: str, *, name: str, mime: str, data: bytes
+    async def spool(self, chunks: AsyncIterator[bytes]) -> SpooledCopy:
+        handle, path = await asyncio.to_thread(self._new_spool_file)
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            async for chunk in chunks:
+                digest.update(chunk)
+                size += len(chunk)
+                await asyncio.to_thread(handle.write, chunk)
+            await asyncio.to_thread(self._finish_spool_file, handle)
+        except BaseException:
+            handle.close()
+            path.unlink(missing_ok=True)
+            raise
+        return SpooledCopy(path=path, size=size, sha256=digest.hexdigest())
+
+    def _new_spool_file(self) -> tuple[BinaryIO, Path]:
+        spool = self._root / _SPOOL
+        spool.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=spool, prefix=".tmp-")
+        return os.fdopen(fd, "wb"), Path(tmp)
+
+    @staticmethod
+    def _finish_spool_file(handle: BinaryIO) -> None:
+        with handle:
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    async def discard(self, spooled: SpooledCopy) -> None:
+        await asyncio.to_thread(spooled.path.unlink, missing_ok=True)
+
+    async def put_spooled(
+        self, session_id: UUID, file_id: str, *, name: str, mime: str, spooled: SpooledCopy
     ) -> PresentedFile:
-        return await asyncio.to_thread(self._put, session_id, file_id, name, mime, data)
+        return await asyncio.to_thread(self._put, session_id, file_id, name, mime, spooled)
 
     async def get(
         self, session_id: UUID, file_id: str
@@ -162,12 +197,11 @@ class LocalPresentedFileStore(PresentedFileStore):
         return removed
 
     def _put(
-        self, session_id: UUID, file_id: str, name: str, mime: str, data: bytes
+        self, session_id: UUID, file_id: str, name: str, mime: str, spooled: SpooledCopy
     ) -> PresentedFile:
-        digest = hashlib.sha256(data).hexdigest()
         existing = self._get(session_id, file_id)
         if existing is not None:
-            if existing.sha256 != digest:
+            if existing.sha256 != spooled.sha256:
                 raise PresentedFileConflictError(f"{file_id} is already stored with other bytes")
             return existing
         target = self._dir(session_id, file_id)
@@ -177,16 +211,16 @@ class LocalPresentedFileStore(PresentedFileStore):
             file_id=file_id,
             name=name,
             mime=mime,
-            size=len(data),
-            sha256=digest,
+            size=spooled.size,
+            sha256=spooled.sha256,
             stored_at=datetime.now(UTC),
         )
-        self._write_atomic(target / _CONTENT, data)
+        self._place_content(target, spooled)
         meta = {
             "name": name,
             "mime": mime,
             "size": record.size,
-            "sha256": digest,
+            "sha256": spooled.sha256,
             "stored_at": record.stored_at.isoformat(),
         }
         self._write_atomic(target / _META, json.dumps(meta).encode())
@@ -216,6 +250,11 @@ class LocalPresentedFileStore(PresentedFileStore):
         except (OSError, ValueError, KeyError, TypeError):
             return None
         return record
+
+    @staticmethod
+    def _place_content(target: Path, spooled: SpooledCopy) -> None:
+        """Move the spooled copy to ``target/content``: one rename on the store's volume."""
+        os.replace(spooled.path, target / _CONTENT)
 
     @staticmethod
     def _write_atomic(path: Path, data: bytes) -> None:

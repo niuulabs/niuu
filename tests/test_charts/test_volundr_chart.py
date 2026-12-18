@@ -893,7 +893,7 @@ class TestConfigMapTemplate:
         files = PresentedFilesConfig.model_validate(config["presented_files"])
         assert files.enabled and files.public_base_url == "https://forge.example.com"
         assert files.public_access.value == "authenticated"
-        assert files.max_total_bytes == 5368709120 and files.max_bytes == 52428800
+        assert files.max_total_bytes == 5368709120 and files.max_bytes == 0
         assert files.store == {
             "adapter": "volundr.adapters.outbound.postgres_presented_files."
             "PostgresPresentedFileStore",

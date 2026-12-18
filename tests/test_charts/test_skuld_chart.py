@@ -282,7 +282,7 @@ class TestValuesDefaults:
         broker = values_yaml["broker"]
         assert broker["cliBinary"] == "claude"
         assert broker["remoteControlPermissionMode"] == ""
-        assert broker["maxPresentedFileBytes"] == 52_428_800
+        assert broker["maxPresentedFileBytes"] == 0  # no limit unless an operator sets one
 
     def test_external_api_token_uses_secret_reference(self, values_yaml):
         """Outbound service credentials are references, never inline values."""
@@ -2268,3 +2268,28 @@ def test_claude_permission_mode_reaches_runtime_configuration(chart):
 @pytest.mark.parametrize("chart", ["skuld", "skuld-planner"])
 def test_no_claude_permission_mode_leaves_skulds_default(chart):
     assert "claude_permission_mode" not in _rendered_skuld_config(chart)
+
+
+class TestPresentedFileLimitRendering:
+    """0 means no limit: Helm's `default` treats 0 as empty, so the template must not use it."""
+
+    @staticmethod
+    def _broker_cfg(rendered: str) -> dict:
+        return next(
+            yaml.safe_load(doc["data"]["config.yaml"])
+            for doc in yaml.safe_load_all(rendered)
+            if isinstance(doc, dict)
+            and doc.get("kind") == "ConfigMap"
+            and "transport_adapter" in doc.get("data", {}).get("config.yaml", "")
+        )
+
+    def test_default_renders_no_limit(self, tmp_path):
+        assert self._broker_cfg(_render_skuld_chart(tmp_path, {}))["max_presented_file_bytes"] == 0
+
+    def test_an_explicit_zero_stays_zero(self, tmp_path):
+        rendered = _render_skuld_chart(tmp_path, {"broker": {"maxPresentedFileBytes": 0}})
+        assert self._broker_cfg(rendered)["max_presented_file_bytes"] == 0
+
+    def test_a_cap_set_on_purpose_renders_as_an_integer(self, tmp_path):
+        rendered = _render_skuld_chart(tmp_path, {"broker": {"maxPresentedFileBytes": 1073741824}})
+        assert self._broker_cfg(rendered)["max_presented_file_bytes"] == 1073741824

@@ -248,7 +248,7 @@ Core Skuld broker configuration controlling which AI CLI backend to use and how 
 | `broker.transportAdapter` | string | `"skuld.transports.sdk.SDKTransport"` | Fully-qualified class path of the transport adapter. Replaces `broker.cliType` + `broker.transport` with a single, extensible field |
 | `broker.cliBinary` | string | `"claude"` | CLI executable used by subprocess-based transports |
 | `broker.remoteControlPermissionMode` | string | `""` | Claude Remote Control permission mode; empty follows `broker.skipPermissions` |
-| `broker.maxPresentedFileBytes` | int | `52428800` | Maximum file size accepted by the present-file endpoint |
+| `broker.maxPresentedFileBytes` | int | `0` | Largest file the present-file endpoint accepts, in bytes; `0` is no limit |
 | `broker.cliType` | string | `"claude"` | **(DEPRECATED)** AI CLI backend: `"claude"` (Claude Code) or `"codex"` (OpenAI Codex). Use `broker.transportAdapter` instead |
 | `broker.transport` | string | `"sdk"` | **(DEPRECATED)** CLI transport mode: `"sdk"` (WebSocket, default) or `"subprocess"` (legacy). Use `broker.transportAdapter` instead |
 | `broker.skipPermissions` | bool | `true` | Skip tool permission prompts and use full access (Claude `bypassPermissions`; Codex `approvalPolicy=never` with `danger-full-access`) |

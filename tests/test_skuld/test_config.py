@@ -469,7 +469,12 @@ class TestBehaviorSettingsAliases:
     def test_presented_file_limit_alias_and_validation(self, monkeypatch):
         monkeypatch.setenv("SKULD__MAX_PRESENTED_FILE_BYTES", "4096")
         assert SkuldSettings().max_presented_file_bytes == 4096
+        # 0 is no limit, and the default: a cap is only ever set on purpose.
         monkeypatch.setenv("SKULD__MAX_PRESENTED_FILE_BYTES", "0")
+        assert SkuldSettings().max_presented_file_bytes == 0
+        monkeypatch.delenv("SKULD__MAX_PRESENTED_FILE_BYTES")
+        assert SkuldSettings().max_presented_file_bytes == 0
+        monkeypatch.setenv("SKULD__MAX_PRESENTED_FILE_BYTES", "-1")
         with pytest.raises(ValueError):
             SkuldSettings()
 
