@@ -9,6 +9,7 @@ frames.
 
 from __future__ import annotations
 
+import copy
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
@@ -368,6 +369,10 @@ class _MessageStatusArgs(_SessionRef):
     request_id: str = Field(pattern=_REQUEST_ID_PATTERN)
 
 
+def _sets_project_choice(args: _CreateSessionArgs) -> bool:
+    return bool(args.project_id or args.role or args.parent_session_id or args.objective)
+
+
 class _CreateSessionArgs(_Args):
     name: str = Field(min_length=1)
     initial_prompt: str = ""
@@ -385,6 +390,10 @@ class _CreateSessionArgs(_Args):
     parent_instance_id: str | None = None
     objective: str = Field(default="", max_length=4000)
     standalone: bool = False
+    #: The full create body, as ``POST /sessions`` takes it. Forge validates it with that
+    #: route's own model and applies its own rules (grant cap, project checks); nothing
+    #: here re-describes it, so it cannot drift from the REST shape.
+    spec: dict[str, Any] | None = None
 
     @field_validator("local_path")
     @classmethod
@@ -1562,7 +1571,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             "not completion; follow it with get_session and session_transcript. Give "
             "either repo (+branch) or an absolute local_path as the workspace. When you "
             "belong to a Forge project, the new session joins it as your worker (you are "
-            "its parent) unless you pass standalone, another project_id or a parent."
+            "its parent) unless you pass standalone, another project_id or a parent. For "
+            "anything beyond these fields (mcp_servers, forge_mcp grants, workload_config "
+            "such as reasoningEffort or host_selector, resource_config, source, …) pass "
+            "spec: the same body POST /sessions takes. Forge validates it exactly as that "
+            "route does, and refuses grants you do not hold yourself. The named fields "
+            "override the same field in spec; project, role, parent and objective override "
+            "spec.coordination key by key."
         ),
         input_schema=_object(
             {
@@ -1608,6 +1623,18 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
                     "type": "boolean",
                     "default": False,
                     "description": "Create an independent session outside any project.",
+                },
+                "spec": {
+                    "type": "object",
+                    "description": (
+                        "The full create body, the same shape as the REST POST /sessions "
+                        "request (SessionCreate): e.g. mcp_servers, forge_mcp {grants}, "
+                        "workload_config {reasoningEffort, host_selector, …}, "
+                        "resource_config, source, credential_names, coordination. The new "
+                        "session is still yours: it belongs to your owner whatever the spec "
+                        "says. name and the explicit fields above win over the spec."
+                    ),
+                    "additionalProperties": True,
                 },
             },
             required=("name",),
@@ -2726,7 +2753,16 @@ class ForgeMcpToolbox:
     async def _create_session(self, args: _CreateSessionArgs) -> ToolResult:
         if args.repo and args.local_path:
             return ToolResult.error("create_session takes repo or local_path, not both.")
-        body: dict[str, Any] = {"name": args.name}
+        spec = copy.deepcopy(args.spec) if args.spec else {}
+        spec_coordination = spec.pop("coordination", None)
+        if spec_coordination is not None and not isinstance(spec_coordination, dict):
+            return ToolResult.error("spec.coordination must be an object.")
+        if args.standalone and spec_coordination:
+            return ToolResult.error(
+                "create_session: standalone contradicts spec.coordination; send one of them."
+            )
+        # The spec is the base; each explicit field the caller set replaces its own.
+        body: dict[str, Any] = {**spec, "name": args.name}
         for key in (
             "initial_prompt",
             "model",
@@ -2745,6 +2781,21 @@ class ForgeMcpToolbox:
         if args.local_path:
             body["source"] = {"type": "local_mount", "local_path": args.local_path}
         coordination = await self._launch_coordination(args)
+        if spec_coordination and not _sets_project_choice(args):
+            # The spec named its own project wiring and the caller named none: keep it.
+            coordination = spec_coordination
+        elif spec_coordination:
+            # Only what the caller named replaces the spec's key; the caller's own project
+            # is the default for a launch with no wiring, never over a spec that has some.
+            named = {
+                key: value
+                for key, value in (coordination or {}).items()
+                if (key == "project_id" and args.project_id)
+                or (key == "role" and args.role)
+                or (key == "objective" and args.objective)
+                or (key == "parent" and args.parent_session_id)
+            }
+            coordination = {**spec_coordination, **named}
         if coordination is not None:
             body["coordination"] = coordination
         created = await self._client.create_session(body)

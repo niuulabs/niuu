@@ -609,6 +609,88 @@ class TestGrants:
         assert started.structured["session"]["status"] == "starting"
         assert stopped.structured["session"]["status"] == "stopped"
 
+    async def test_create_session_spec_is_forwarded_as_the_rest_body(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        spec = {
+            "mcp_servers": ["solidcraft"],
+            "forge_mcp": {"grants": ["lifecycle"]},
+            "workload_config": {"reasoningEffort": "high", "host_selector": {"tags": ["gpu"]}},
+            "resource_config": {"cpu": "2"},
+            "source": {"type": "git", "repo": "github.com/acme/app", "branch": "main"},
+            "model": "spec-model",
+        }
+        result = await toolbox.call("create_session", {"name": "w", "spec": spec})
+        assert not result.is_error
+        body = [payload for name, payload in client.calls if name == "create_session"][-1]
+        for key, value in spec.items():
+            assert body[key] == value
+        assert body["name"] == "w"
+        # Nothing the tool did not get from the caller or the spec is invented.
+        assert set(body) == {*spec, "name", "coordination"}
+        assert spec["workload_config"] == {  # the caller's dict is not mutated
+            "reasoningEffort": "high",
+            "host_selector": {"tags": ["gpu"]},
+        }
+
+    async def test_create_session_explicit_fields_override_the_spec(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        spec = {
+            "name": "from-spec",
+            "model": "spec-model",
+            "mcp_servers": ["a"],
+            "source": {"type": "git", "repo": "github.com/acme/old"},
+            "workload_config": {"reasoningEffort": "low"},
+        }
+        await toolbox.call(
+            "create_session",
+            {
+                "name": "explicit",
+                "model": "mine",
+                "mcp_servers": ["b"],
+                "repo": "github.com/acme/new",
+                "branch": "fix",
+                "spec": spec,
+            },
+        )
+        body = [payload for name, payload in client.calls if name == "create_session"][-1]
+        assert body["name"] == "explicit"
+        assert body["model"] == "mine"
+        assert body["mcp_servers"] == ["b"]
+        assert body["source"] == {"type": "git", "repo": "github.com/acme/new", "branch": "fix"}
+        assert body["workload_config"] == {"reasoningEffort": "low"}  # not named: the spec's
+
+    async def test_create_session_spec_coordination_and_explicit_choices(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+
+        async def sent(**arguments: Any) -> dict[str, Any]:
+            result = await toolbox.call("create_session", {"name": "w", **arguments})
+            assert not result.is_error, result
+            return [payload for name, payload in client.calls if name == "create_session"][-1]
+
+        wiring = {"project_id": "proj-9", "role": "reviewer", "objective": "look"}
+        # The spec's own project wiring stands when the caller names none.
+        assert (await sent(spec={"coordination": wiring}))["coordination"] == wiring
+        # Named choices replace the same keys; the rest of the spec's wiring stays.
+        merged = (await sent(spec={"coordination": wiring}, role="worker"))["coordination"]
+        assert merged["project_id"] == "proj-9" and merged["role"] == "worker"
+        assert merged["objective"] == "look"
+        # Without spec coordination, today's rule: the caller's project, as its worker.
+        default = (await sent(spec={"model": "m"}))["coordination"]
+        assert default["project_id"] == "proj-1" and default["role"] == "worker"
+        contradiction = await toolbox.call(
+            "create_session", {"name": "w", "standalone": True, "spec": {"coordination": wiring}}
+        )
+        assert contradiction.is_error and "standalone" in contradiction.text
+
+    async def test_create_session_spec_is_advertised_and_stays_an_object(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        tool = next(t for t in toolbox.list_tools() if t["name"] == "create_session")
+        assert tool["inputSchema"]["properties"]["spec"]["type"] == "object"
+        assert "spec" not in tool["inputSchema"].get("required", [])
+        refused = await toolbox.call("create_session", {"name": "w", "spec": "not-an-object"})
+        assert refused.is_error
+        assert not [name for name, _ in client.calls if name == "create_session"]
+
     async def test_create_session_project_membership_choices(self) -> None:
         toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
 
