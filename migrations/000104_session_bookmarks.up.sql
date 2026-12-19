@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS session_bookmarks (
     turn_id TEXT NOT NULL CHECK (turn_id <> ''),
     source_turn_id TEXT NOT NULL CHECK (source_turn_id <> ''),
     seq BIGINT CHECK (seq IS NULL OR seq > 0),
+    -- The highest log seq already searched for this message's row while seq is null.
+    seq_checked_through BIGINT NOT NULL DEFAULT 0 CHECK (seq_checked_through >= 0),
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     sender JSONB,
     excerpt TEXT NOT NULL,

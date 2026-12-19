@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from niuu.adapters.inbound.forge_bookmark_feed import (
+    FleetCursor,
     FleetCursorError,
     NodeBookmarks,
     NodePageError,
@@ -21,7 +22,14 @@ from niuu.adapters.inbound.forge_bookmark_feed import (
     merge_bookmarks,
     parse_node_page,
 )
-from niuu.domain.bookmark_cursor import BIGINT_MAX, BookmarkCursor, BookmarkCursorError
+from niuu.domain.bookmark_cursor import (
+    BIGINT_MAX,
+    BookmarkCursor,
+    BookmarkCursorError,
+    BookmarkReaderError,
+    decode_reader,
+    encode_reader,
+)
 from niuu.domain.models import Principal
 from volundr.domain.models import EventType
 from volundr.domain.ports import SessionBookmarkRepository
@@ -215,7 +223,9 @@ class TestService:
     def parts(self):
         repo = InMemoryBookmarks()
         broadcaster = SimpleNamespace(publish=AsyncMock())
-        service = SessionBookmarkService(repo, broadcaster=broadcaster, excerpt_chars=280)
+        service = SessionBookmarkService(
+            repo, broadcaster=broadcaster, excerpt_chars=280, scan_batch=1
+        )
         return service, repo, broadcaster
 
     async def test_add_and_remove_publish_a_hint_once_each(self, parts):
@@ -323,17 +333,47 @@ class TestService:
         )
         assert [r.turn_id for r in rest.items] == ["k0"] and rest.next_before is None
 
+    async def test_r2_item12_hidden_rows_cost_one_query_per_batch(self, parts):
+        _, repo, _ = parts
+        service = SessionBookmarkService(repo, broadcaster=None, excerpt_chars=9, scan_batch=50)
+        lost, kept = uuid4(), uuid4()
+        await service.add(kept, reader(), turn(id="old"))
+        for i in range(100):
+            await service.add(lost, reader(), turn(id=f"h{i}"))
+        await service.add(kept, reader(), turn(id="new"))
+        calls = []
+        original = repo.list_for_user
+
+        async def counted(*args, **kwargs):
+            calls.append(kwargs["limit"])
+            return await original(*args, **kwargs)
+
+        repo.list_for_user = counted
+        decisions = []
+
+        async def only_kept(session_ids):
+            decisions.append(set(session_ids))
+            return session_ids & {kept}
+
+        page = await service.list_for_user("reader-a", before=None, limit=1, readable=only_kept)
+        assert [r.turn_id for r in page.items] == ["new"] and page.next_before
+        assert calls == [50, 50, 50]  # 102 rows in three batches, never one row at a time
+        # One access decision per session per request, however many batches see it.
+        assert decisions == [{kept, lost}]
+        with pytest.raises(ValueError, match="bookmark_list_scan_batch"):
+            SessionBookmarkService(repo, broadcaster=None, excerpt_chars=9, scan_batch=0)
+
     async def test_bad_paging_and_config_raise(self, parts):
         service, repo, _ = parts
         for bad in (0, BIGINT_MAX):
             with pytest.raises(ValueError, match="limit"):
                 await service.list_for_user("r", before=None, limit=bad, readable=everything)
         with pytest.raises(ValueError, match="bookmark_excerpt_chars"):
-            SessionBookmarkService(repo, broadcaster=None, excerpt_chars=0)
+            SessionBookmarkService(repo, broadcaster=None, excerpt_chars=0, scan_batch=1)
 
     async def test_without_a_broadcaster_nothing_is_published(self, parts):
         _, repo, _ = parts
-        service = SessionBookmarkService(repo, broadcaster=None, excerpt_chars=10)
+        service = SessionBookmarkService(repo, broadcaster=None, excerpt_chars=10, scan_batch=1)
         sid = uuid4()
         await service.add(sid, reader(), turn())
         assert await service.remove(sid, reader(), ["turn-1"]) == "turn-1"
@@ -371,49 +411,103 @@ class TestCursor:
 
     @pytest.mark.parametrize(
         "token",
-        ["", "12", "a:1", "1:b", "-1:1", "1:0", f"1:{BIGINT_MAX + 1}", f"{10**30}:1", 5],
+        [
+            "",
+            "12",
+            "a:1",
+            "1:b",
+            "-1:1",
+            "1:0",
+            f"1:{BIGINT_MAX + 1}",
+            f"{10**30}:1",
+            5,
+            None,
+            "²:1",  # isdigit() but not ASCII
+            "١٢:3",  # Arabic-Indic digits
+            "1:" + "9" * 4301,  # past int()'s digit limit
+            " 1:1",
+            "1:1 ",
+        ],
     )
-    def test_r1_item11_out_of_range_or_malformed_positions_are_refused(self, token):
+    def test_r2_item8_malformed_positions_are_cursor_errors(self, token):
         with pytest.raises(BookmarkCursorError):
             BookmarkCursor.parse(token)
 
-    def test_naive_time_is_refused(self):
+    def test_r2_item8_of_applies_the_parsers_bounds(self):
         with pytest.raises(BookmarkCursorError):
-            BookmarkCursor.of(datetime(2026, 1, 1), 1)  # noqa: DTZ001
+            BookmarkCursor.of(datetime(1969, 12, 31, tzinfo=UTC), 1)  # before 1970
+        with pytest.raises(BookmarkCursorError):
+            BookmarkCursor.of(T0, BIGINT_MAX + 1)
+        with pytest.raises(BookmarkCursorError):
+            BookmarkCursor.of(datetime(2026, 1, 1), 1)  # noqa: DTZ001 (naive)
+
+    def test_r2_item8_just_above_has_a_checked_successor_that_parses_back(self):
+        top = BookmarkCursor.of(T0, BIGINT_MAX)
+        nxt = top.just_above()
+        assert nxt > top and BookmarkCursor.parse(nxt.token()) == nxt
+        # Computed independently: the next microsecond's first id.
+        micros = int((T0 - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds()) * 1_000_000
+        assert nxt.token() == f"{micros + 1}:1"
+        assert BookmarkCursor.of(T0, 7).just_above().token() == f"{micros}:8"
 
 
-def row(node: str, ident: int, minute: int, second: int = 0) -> dict:
+class TestReader:
+    @pytest.mark.parametrize("user", ["reader-a", "陳", "dev user/✓"])
+    def test_r2_item11_reader_ids_travel_as_ascii(self, user):
+        encoded = encode_reader(user)
+        assert encoded.isascii() and decode_reader(encoded) == user
+
+    @pytest.mark.parametrize("value", ["", "a b", "!!", "_"])
+    def test_malformed_assertion(self, value):
+        with pytest.raises(BookmarkReaderError):
+            decode_reader(value)
+
+
+def row(node: str, ident: int, minute: int, second: int = 0, **extra) -> dict:
     return {
         "instance_id": node,
         "id": ident,
+        "session_id": "s",
+        "turn_id": f"t{ident}",
+        "seq": None,
+        "role": "assistant",
+        "sender": None,
+        "excerpt": "x",
+        "excerpt_truncated": False,
+        "message_at": None,
         "created_at": f"2026-12-19T10:{minute:02d}:{second:02d}Z",
+        "session_name": "s",
+        "agent_name": None,
+        "project": None,
+        **extra,
     }
 
 
 def page(*rows: dict, next_before: bool = False) -> NodeBookmarks:
-    items = [
-        (
-            parse_node_page({"items": [r], "next_before": None}, limit=None, before=None).items[0][
-                0
-            ],
-            r,
-        )
-        for r in rows
-    ]
+    items = [(pos(r), r) for r in rows]
     return NodeBookmarks(items, items[-1][0] if next_before else None)
 
 
 def pos(r: dict) -> BookmarkCursor:
-    return page(r).items[0][0]
+    return BookmarkCursor.of(
+        datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")), r["id"]
+    )
+
+
+def merge(pages, *, asked=None, last=None, retry=frozenset(), limit=None):
+    return merge_bookmarks(
+        pages, asked=asked or {}, previous_last=last, retry=set(retry), limit=limit
+    )
 
 
 class TestNodePage:
-    def test_a_valid_page(self):
-        rows = [row("a", 9, 50), row("a", 8, 30)]
+    def test_a_valid_page_keeps_only_public_fields(self):
+        rows = [row("a", 9, 50, extra_field="dropped"), row("a", 8, 30)]
         parsed = parse_node_page(
             {"items": rows, "next_before": pos(rows[-1]).token()}, limit=2, before=None
         )
         assert parsed.next_before == pos(rows[-1]) and len(parsed.items) == 2
+        assert "extra_field" not in parsed.items[0][1] and "instance_id" not in parsed.items[0][1]
 
     @pytest.mark.parametrize(
         ("payload", "limit", "before"),
@@ -423,15 +517,16 @@ class TestNodePage:
             ({"items": "x", "next_before": None}, 2, None),
             ({"items": []}, 2, None),
             ({"items": ["x"], "next_before": None}, 2, None),
+            ({"items": [row("a", 1, 1, id="x")], "next_before": None}, 2, None),
+            ({"items": [row("a", 1, 1, id=True)], "next_before": None}, 2, None),
+            ({"items": [row("a", 1, 1, created_at="later")], "next_before": None}, 2, None),
             (
-                {"items": [{"id": "x", "created_at": "2026-12-19T10:00:00Z"}], "next_before": None},
+                {"items": [row("a", 1, 1, created_at="2026-12-19T10:00:00")], "next_before": None},
                 2,
                 None,
             ),
-            ({"items": [{"id": 1}], "next_before": None}, 2, None),
-            ({"items": [{"id": 1, "created_at": "later"}], "next_before": None}, 2, None),
             (
-                {"items": [{"id": 1, "created_at": "2026-12-19T10:00:00"}], "next_before": None},
+                {"items": [row("a", 1, 1, created_at="1960-01-01T00:00:00Z")], "next_before": None},
                 2,
                 None,
             ),
@@ -456,24 +551,90 @@ class TestNodePage:
         with pytest.raises(NodePageError):
             parse_node_page(payload, limit=limit, before=position)
 
+    @pytest.mark.parametrize(
+        "broken",
+        [
+            {"excerpt": "lone " + chr(0xD800) + " surrogate"},
+            {"sender": {"n": chr(0xDFFF)}},
+            {"sender": {"kind": {"nested": "x"}}},
+            {"project": {"id": 1}},
+            {"role": "system"},
+            {"turn_id": ""},
+            {"excerpt_truncated": "no"},
+            {"seq": "3"},
+            {"seq": True},
+            {"session_name": None},
+        ],
+    )
+    def test_r2_item6_the_whole_public_row_is_checked(self, broken):
+        with pytest.raises(NodePageError):
+            parse_node_page(
+                {"items": [row("a", 1, 1, **broken)], "next_before": None},
+                limit=None,
+                before=None,
+            )
+
+    def test_r2_item6_a_missing_field_or_deep_nesting_is_refused(self):
+        missing = row("a", 1, 1)
+        del missing["excerpt"]
+        with pytest.raises(NodePageError):
+            parse_node_page({"items": [missing], "next_before": None}, limit=None, before=None)
+        deep: dict = {}
+        node = deep
+        for _ in range(5000):
+            node["x"] = {}
+            node = node["x"]
+        with pytest.raises(NodePageError):
+            parse_node_page(
+                {"items": [row("a", 1, 1, sender=deep)], "next_before": None},
+                limit=None,
+                before=None,
+            )
+
 
 class TestFleetCursor:
     def test_round_trip(self):
-        positions = {"a": BookmarkCursor(5, 2), "b": None}
-        assert decode_fleet_cursor(encode_fleet_cursor(positions)) == positions
+        cursor = FleetCursor({"a": BookmarkCursor(5, 2), "b": None}, (BookmarkCursor(9, 9), "a"))
+        assert decode_fleet_cursor(encode_fleet_cursor(cursor)) == cursor
+        bare = FleetCursor({"a": None}, None)
+        assert decode_fleet_cursor(encode_fleet_cursor(bare)) == bare
 
     @pytest.mark.parametrize(
         "raw",
-        ["!!", "e30", base64.urlsafe_b64encode(b"[1]").decode(), "eyIiOm51bGx9"],
+        [
+            "!!",
+            "e30",
+            base64.urlsafe_b64encode(b"[1]").decode(),
+            base64.urlsafe_b64encode(b'{"nodes":{}}').decode(),
+            base64.urlsafe_b64encode(b'{"nodes":{"":null}}').decode(),
+            base64.urlsafe_b64encode(b'{"nodes":{"a":null},"x":1}').decode(),
+            base64.urlsafe_b64encode(b'{"nodes":{"a":null},"last":"1:1"}').decode(),
+            base64.urlsafe_b64encode('{"nodes":{"a":"²:1"}}'.encode()).decode(),
+            base64.urlsafe_b64encode(b'{"nodes":{"a":"1:1"}}').decode() + "!!!!",
+            "a",  # not a whole base64 quantum
+            base64.urlsafe_b64encode(b"not json").decode(),
+        ],
     )
-    def test_malformed(self, raw):
+    def test_r2_item8_malformed_fleet_cursors(self, raw):
         with pytest.raises(FleetCursorError):
             decode_fleet_cursor(raw.rstrip("="))
 
     def test_r1_item11_out_of_range_positions_are_refused(self):
-        token = base64.urlsafe_b64encode(json.dumps({"a": f"1:{BIGINT_MAX + 1}"}).encode()).decode()
+        token = base64.urlsafe_b64encode(
+            json.dumps({"nodes": {"a": f"1:{BIGINT_MAX + 1}"}}).encode()
+        ).decode()
         with pytest.raises(FleetCursorError):
             decode_fleet_cursor(token)
+
+    def test_r2_item7_bound_for_keeps_every_node_below_the_last_row_sent(self):
+        last = BookmarkCursor(100, 5)
+        cursor = FleetCursor(
+            {"a": None, "m": BookmarkCursor(50, 1), "z": BookmarkCursor(200, 1)}, (last, "m")
+        )
+        assert cursor.bound_for("a") == last.just_above()  # sorts after m at equal positions
+        assert cursor.bound_for("z") == last  # sorts before m: equal positions already sent
+        assert cursor.bound_for("m") == BookmarkCursor(50, 1)  # its own is lower
+        assert FleetCursor({"a": None}, None).bound_for("a") is None
 
 
 class TestFleetMerge:
@@ -482,59 +643,86 @@ class TestFleetMerge:
             "a": page(row("a", 9, 50), row("a", 8, 30), next_before=True),
             "b": page(row("b", 4, 40), row("b", 3, 10)),
         }
-        items, cursor = merge_bookmarks(pages, previous={}, retry=set(), limit=2)
+        items, cursor = merge(pages, limit=2)
         assert [(i["instance_id"], i["id"]) for i in items] == [("a", 9), ("b", 4)]
-        assert cursor == {"a": pos(row("a", 9, 50)), "b": pos(row("b", 4, 40))}
+        assert cursor.nodes == {"a": pos(row("a", 9, 50)), "b": pos(row("b", 4, 40))}
+        assert cursor.last == (pos(row("b", 4, 40)), "b")
 
     def test_r1_item5_same_order_as_the_nodes_not_the_id(self):
-        # Node a's ids disagree with its times; the merge follows (created_at, id).
         pages = {
             "a": page(row("a", 1, 50), row("a", 7, 40)),
             "b": page(row("b", 2, 45)),
         }
-        items, _ = merge_bookmarks(pages, previous={}, retry=set(), limit=None)
+        items, _ = merge(pages)
         assert [i["id"] for i in items] == [1, 2, 7]
+
+    def test_r2_item13_equal_times_break_on_id_then_instance(self):
+        pages = {
+            "a": page(row("a", 5, 30), row("a", 4, 30)),
+            "b": page(row("b", 5, 30), row("b", 3, 30)),
+        }
+        items, _ = merge(pages)
+        assert [(i["instance_id"], i["id"]) for i in items] == [
+            ("b", 5),
+            ("a", 5),
+            ("a", 4),
+            ("b", 3),
+        ]
 
     def test_r1_item5_an_untouched_node_keeps_a_boundary(self):
         pages = {
             "a": page(row("a", 9, 50), next_before=True),
             "b": page(row("b", 4, 30)),
         }
-        items, cursor = merge_bookmarks(pages, previous={}, retry=set(), limit=1)
+        items, cursor = merge(pages, limit=1)
         assert [i["id"] for i in items] == [9]
-        # b holds a boundary at its newest row: a later bookmark on b stays out of page 2.
-        assert cursor["b"] == pos(row("b", 4, 30)).just_above()
-        later = pos(row("b", 5, 59))
-        assert not later < cursor["b"] and pos(row("b", 4, 30)) < cursor["b"]
+        # Computed independently of just_above(): b's newest row (10:30:00, id 4) is kept.
+        micros = (
+            int(
+                (
+                    datetime(2026, 12, 19, 10, 30, tzinfo=UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+                ).total_seconds()
+            )
+            * 1_000_000
+        )
+        assert cursor.nodes["b"].token() == f"{micros}:5"
 
     def test_r1_item12_a_node_whose_page_is_all_taken_but_has_more_stays(self):
         pages = {"a": page(row("a", 9, 50), row("a", 8, 40), next_before=True)}
-        _, cursor = merge_bookmarks(pages, previous={}, retry=set(), limit=2)
-        assert cursor == {"a": pos(row("a", 8, 40))}
+        _, cursor = merge(pages, limit=2)
+        assert cursor.nodes == {"a": pos(row("a", 8, 40))}
 
     def test_an_exhausted_or_empty_node_leaves_the_cursor(self):
         pages = {"a": page(row("a", 9, 50)), "b": NodeBookmarks([], None)}
-        items, cursor = merge_bookmarks(pages, previous={}, retry=set(), limit=5)
+        items, cursor = merge(pages, limit=5)
         assert [i["id"] for i in items] == [9] and cursor is None
 
-    def test_a_node_with_nothing_taken_keeps_its_previous_position(self):
+    def test_a_node_with_nothing_taken_keeps_its_asked_position(self):
         pages = {
             "a": page(row("a", 9, 50), next_before=True),
             "b": page(row("b", 4, 10)),
         }
         held = BookmarkCursor(1, 1)
-        _, cursor = merge_bookmarks(pages, previous={"b": held}, retry=set(), limit=1)
-        assert cursor["b"] == held
+        _, cursor = merge(pages, asked={"b": held}, limit=1)
+        assert cursor.nodes["b"] == held
 
     def test_unanswered_nodes_are_retried_from_where_they_were(self):
         pages = {"a": page(row("a", 9, 50), row("a", 8, 40), next_before=True)}
         held = BookmarkCursor(7, 7)
-        items, cursor = merge_bookmarks(pages, previous={"down": held}, retry={"down"}, limit=2)
-        assert len(items) == 2 and cursor == {"a": pos(row("a", 8, 40)), "down": held}
+        items, cursor = merge(pages, asked={"down": held}, retry={"down"}, limit=2)
+        assert len(items) == 2 and cursor.nodes == {"a": pos(row("a", 8, 40)), "down": held}
 
     def test_r1_item5_paging_ends_when_only_unanswering_nodes_are_left(self):
         pages = {"a": page(row("a", 9, 50))}
-        items, cursor = merge_bookmarks(pages, previous={"down": None}, retry={"down"}, limit=5)
+        items, cursor = merge(pages, asked={"down": None}, retry={"down"}, limit=5)
         assert [i["id"] for i in items] == [9] and cursor is None
-        items, cursor = merge_bookmarks({}, previous={"down": None}, retry={"down"}, limit=5)
+        items, cursor = merge({}, asked={"down": None}, retry={"down"}, limit=5)
         assert items == [] and cursor is None
+
+    def test_an_empty_page_keeps_the_previous_last_row(self):
+        held = (BookmarkCursor(9, 9), "a")
+        pages = {"b": page(row("b", 1, 1), next_before=True)}
+        _, cursor = merge(
+            pages, asked={"b": None, "down": None}, last=held, retry={"down"}, limit=0
+        )
+        assert cursor.last == held

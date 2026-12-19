@@ -28,6 +28,12 @@ from niuu.adapters.inbound.session_file_stream import (
     relay_stream,
     stream_timeout,
 )
+from niuu.domain.bookmark_cursor import (
+    BOOKMARK_READER_MISMATCH,
+    BookmarkReaderError,
+    decode_reader,
+    encode_reader,
+)
 from niuu.domain.broker_contract import BROKER_CONTRACT, contract_state
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
@@ -213,6 +219,7 @@ from volundr.domain.session_bookmarks import (
     BookmarkCursor,
     BookmarkCursorError,
     BookmarkEmptyError,
+    BookmarkIdError,
     BookmarkInProgressError,
     BookmarkSessionGoneError,
     BookmarkTargetError,
@@ -2302,6 +2309,16 @@ class WorkspaceResponse(BaseModel):
         )
 
 
+def _implicit_dev_reader(request: Request) -> bool:
+    """An allow-all identity about to resolve a caller who named no one to its dev user."""
+    from identity.adapters.identity import AllowAllIdentityAdapter
+
+    if not isinstance(getattr(request.app.state, "identity", None), AllowAllIdentityAdapter):
+        return False
+    named = request.headers.get("x-auth-user-id", "").strip()
+    return not named and not request.query_params.get("devUserId", "").strip()
+
+
 def _register_bookmark_routes(
     router: APIRouter,
     bookmarks: SessionBookmarkService,
@@ -2309,6 +2326,7 @@ def _register_bookmark_routes(
     forge: ForgeService,
     optional_principal: Callable[..., Awaitable[Principal | None]],
     get_conversation: Callable[..., Awaitable[dict]],
+    dev_reader_allowed: bool,
 ) -> None:
     """Per-reader message bookmarks (LEX-3516), scoped like ``/read-state``.
 
@@ -2321,10 +2339,42 @@ def _register_bookmark_routes(
     """
 
     async def identified(request: Request, response: Response) -> Principal:
+        """The reader, established before any bookmark is read or written.
+
+        Refused (nothing read or written, nothing published):
+
+        * no reader identity (401);
+        * the implicit development fallback: an allow-all identity that resolved a caller
+          who named no one (no ``x-auth-user-id``, no ``devUserId``) to its dev user,
+          unless this Forge runs ``auth_mode: none``, where that single development
+          reader is the operator's explicit choice (403);
+        * a reader asserted in ``X-Forge-Bookmark-Reader`` (Niuu sends its caller) that
+          is not the principal this Forge resolved (409, ``bookmark_reader_mismatch``).
+        """
         principal = await optional_principal(request, strict=True)
         if principal is None:
             raise HTTPException(status_code=401, detail="Reader identity is required")
-        response.headers[BOOKMARK_READER_HEADER] = principal.user_id
+        if not dev_reader_allowed and _implicit_dev_reader(request):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "No reader identity: this Forge resolves an unidentified caller to its "
+                    "development user, which cannot own bookmarks unless auth_mode is 'none'"
+                ),
+            )
+        asserted = request.headers.get(BOOKMARK_READER_HEADER)
+        if asserted is not None:
+            try:
+                expected = decode_reader(asserted)
+            except BookmarkReaderError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if expected != principal.user_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This Forge resolved the caller as a different reader than asserted",
+                    headers={"x-forge-error-code": BOOKMARK_READER_MISMATCH},
+                )
+        response.headers[BOOKMARK_READER_HEADER] = encode_reader(principal.user_id)
         return principal
 
     async def existing(session_id: UUID) -> Session:
@@ -2417,7 +2467,7 @@ def _register_bookmark_routes(
             return await bookmarks.add(session_id, principal, turn)
         except (BookmarkInProgressError, BookmarkChangedError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
-        except BookmarkEmptyError as exc:
+        except (BookmarkEmptyError, BookmarkIdError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         except (BookmarkTargetError, BookmarkSessionGoneError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
@@ -2467,9 +2517,18 @@ def _register_bookmark_routes(
         try:
             await forge.ensure_access(session, principal, "read")
             row_id = str((await conversation_row(request, response, session, turn_id))["id"])
-        except (SessionAccessDeniedError, HTTPException):
-            # Not readable, or not in the transcript now: only the stored id can match.
-            return None
+        except SessionAccessDeniedError:
+            return None  # not readable now: only the stored id can match
+        except HTTPException as exc:
+            if exc.status_code in (403, 404):
+                return None  # not in the transcript now (or not readable)
+            raise  # a transient failure (503): no claim that nothing was bookmarked
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="The transcript could not be read to resolve this id; retry",
+            ) from exc
+        checked_turn_id(row_id)
         return row_id if row_id != turn_id else None
 
     @router.get(
@@ -2527,11 +2586,9 @@ def _register_bookmark_routes(
             raise HTTPException(status_code=422, detail=str(exc)) from None
 
         async def readable(session_ids: set[UUID]) -> set[UUID]:
+            sessions = await forge.get_many_sessions(list(session_ids))
             allowed: set[UUID] = set()
-            for session_id in session_ids:
-                session = await forge.get_session(session_id)
-                if session is None:
-                    continue
+            for session_id, session in sessions.items():
                 try:
                     await forge.ensure_access(session, principal, "read")
                 except SessionAccessDeniedError:
@@ -2579,6 +2636,7 @@ def create_router(
     presented_file_store: PresentedFileStore | None = None,
     session_icon_processor: SessionIconProcessor | None = None,
     bookmark_service: SessionBookmarkService | None = None,
+    bookmark_dev_reader_allowed: bool = False,
 ) -> APIRouter:
     """Create FastAPI router with session, stats, token, repo, and SSE endpoints."""
     router = APIRouter(prefix=prefix)
@@ -6166,6 +6224,7 @@ def create_router(
             forge=forge,
             optional_principal=_optional_principal,
             get_conversation=get_conversation,
+            dev_reader_allowed=bookmark_dev_reader_allowed,
         )
 
     async def _fetch_full_tool_result(

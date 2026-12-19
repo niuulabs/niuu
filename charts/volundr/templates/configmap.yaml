@@ -47,6 +47,7 @@ data:
     conversation_tail_initial_frames: {{ .Values.config.conversationTailInitialFrames | default 2000 }}
     conversation_tail_growth: {{ .Values.config.conversationTailGrowth | default 2 }}
     bookmark_excerpt_chars: {{ .Values.config.bookmarkExcerptChars | default 280 }}
+    bookmark_list_scan_batch: {{ .Values.config.bookmarkListScanBatch | default 200 }}
     runtime_health_timeout_seconds: {{ .Values.config.runtimeHealthTimeoutSeconds | default 3.0 }}
     {{- $sessionFileStream := (.Values.config | default dict).sessionFileStream | default dict }}
     session_file_stream:

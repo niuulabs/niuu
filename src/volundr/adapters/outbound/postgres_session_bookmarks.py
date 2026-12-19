@@ -19,16 +19,22 @@ from volundr.domain.session_bookmarks import (
     SessionBookmarkListing,
 )
 
-# The message's own conversation.turn row in the durable log: the cursor read state
-# reports as latest_output_seq. Read for a row stored before its log row was written.
-_LOG_SEQ = (
-    "(SELECT MIN(l.seq) FROM session_event_log l WHERE l.session_id = b.session_id "
-    "AND l.kind = 'conversation.turn' AND l.payload->'turn'->>'id' = b.source_turn_id)"
-)
 _COLUMNS = (
-    f"b.id, b.session_id, b.turn_id, COALESCE(b.seq, {_LOG_SEQ}) AS seq, b.role, b.sender, "
+    "b.id, b.session_id, b.turn_id, b.seq, b.role, b.sender, "
     "b.excerpt, b.excerpt_truncated, b.message_at, b.created_at"
 )
+# A bookmark stored before its message's conversation.turn row reached the durable log
+# has no seq yet. This fills it from the log rows written since it was last looked for
+# (``seq_checked_through``), so a row whose log entry never comes costs an index range
+# over new rows only, not a scan of the whole session log on every list.
+_REFRESH_SEQ = """UPDATE session_bookmarks b SET
+    seq = (SELECT MIN(l.seq) FROM session_event_log l
+           WHERE l.session_id = b.session_id AND l.seq > b.seq_checked_through
+             AND l.kind = 'conversation.turn' AND l.payload->'turn'->>'id' = b.source_turn_id),
+    seq_checked_through = COALESCE(
+        (SELECT MAX(l.seq) FROM session_event_log l WHERE l.session_id = b.session_id),
+        b.seq_checked_through)
+    WHERE b.seq IS NULL AND {scope}"""
 _KEY = "b.session_id = $1 AND b.user_id = $2 AND b.turn_id = $3"
 
 
@@ -73,46 +79,38 @@ class PostgresSessionBookmarkRepository(SessionBookmarkRepository):
         key = (session_id, user_id, target.turn_id)
         async with self._pool.acquire() as conn, conn.transaction():
             existing = await conn.fetchrow(
-                f"SELECT {_COLUMNS}, b.seq AS stored_seq FROM session_bookmarks b "
-                f"WHERE {_KEY} FOR UPDATE",
-                *key,
+                f"SELECT {_COLUMNS} FROM session_bookmarks b WHERE {_KEY} FOR UPDATE", *key
             )
-            if existing is not None:
-                if existing["stored_seq"] is None and existing["seq"] is not None:
-                    await conn.execute(
-                        f"UPDATE session_bookmarks b SET seq = $4 WHERE {_KEY}",
-                        *key,
-                        existing["seq"],
-                    )
+            if existing is not None and existing["seq"] is not None:
                 return SessionBookmark(**_bookmark_fields(existing)), False
-            try:
-                row = await conn.fetchrow(
-                    """INSERT INTO session_bookmarks AS b
-                        (session_id, user_id, turn_id, source_turn_id, role, sender,
-                         excerpt, excerpt_truncated, message_at)
-                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
-                    ON CONFLICT (session_id, user_id, turn_id) DO NOTHING
-                    RETURNING b.id""",
-                    *key,
-                    target.source_turn_id,
-                    snapshot.role,
-                    dumps_jsonb(snapshot.sender) if snapshot.sender is not None else None,
-                    scrub_text(snapshot.excerpt),
-                    snapshot.excerpt_truncated,
-                    snapshot.message_at,
-                )
-            except asyncpg.ForeignKeyViolationError as exc:
-                raise BookmarkSessionGoneError(f"Session not found: {session_id}") from exc
+            created = False
+            if existing is None:
+                try:
+                    inserted = await conn.fetchrow(
+                        """INSERT INTO session_bookmarks AS b
+                            (session_id, user_id, turn_id, source_turn_id, role, sender,
+                             excerpt, excerpt_truncated, message_at)
+                        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
+                        ON CONFLICT (session_id, user_id, turn_id) DO NOTHING
+                        RETURNING b.id""",
+                        *key,
+                        target.source_turn_id,
+                        snapshot.role,
+                        dumps_jsonb(snapshot.sender) if snapshot.sender is not None else None,
+                        scrub_text(snapshot.excerpt),
+                        snapshot.excerpt_truncated,
+                        snapshot.message_at,
+                    )
+                except asyncpg.ForeignKeyViolationError as exc:
+                    raise BookmarkSessionGoneError(f"Session not found: {session_id}") from exc
+                created = inserted is not None
+            await conn.execute(_REFRESH_SEQ.format(scope=_KEY), *key)
             stored = await conn.fetchrow(
                 f"SELECT {_COLUMNS} FROM session_bookmarks b WHERE {_KEY}", *key
             )
             if stored is None:
                 raise BookmarkChangedError("The bookmark was removed while it was added; retry")
-            if row is not None and stored["seq"] is not None:
-                await conn.execute(
-                    f"UPDATE session_bookmarks b SET seq = $4 WHERE {_KEY}", *key, stored["seq"]
-                )
-            return SessionBookmark(**_bookmark_fields(stored)), row is not None
+            return SessionBookmark(**_bookmark_fields(stored)), created
 
     async def remove(self, session_id: UUID, user_id: str, turn_id: str) -> bool:
         result = await self._pool.execute(
@@ -124,6 +122,11 @@ class PostgresSessionBookmarkRepository(SessionBookmarkRepository):
         return result == "DELETE 1"
 
     async def list_for_session(self, session_id: UUID, user_id: str) -> list[SessionBookmark]:
+        await self._pool.execute(
+            _REFRESH_SEQ.format(scope="b.session_id = $1 AND b.user_id = $2"),
+            session_id,
+            user_id,
+        )
         rows = await self._pool.fetch(
             f"""SELECT {_COLUMNS} FROM session_bookmarks b
             WHERE b.session_id=$1 AND b.user_id=$2
@@ -136,6 +139,7 @@ class PostgresSessionBookmarkRepository(SessionBookmarkRepository):
     async def list_for_user(
         self, user_id: str, *, before: BookmarkCursor | None, limit: int | None
     ) -> list[SessionBookmarkListing]:
+        await self._pool.execute(_REFRESH_SEQ.format(scope="b.user_id = $1"), user_id)
         rows = await self._pool.fetch(
             f"""SELECT {_COLUMNS}, s.name AS session_name,
                 s.workload_config->>'persona' AS agent_name, s.coordination

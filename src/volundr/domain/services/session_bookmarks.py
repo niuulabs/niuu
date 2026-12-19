@@ -38,12 +38,16 @@ class SessionBookmarkService:
         *,
         broadcaster: EventBroadcaster | None,
         excerpt_chars: int,
+        scan_batch: int,
     ) -> None:
         if excerpt_chars < 1:
             raise ValueError("bookmark_excerpt_chars must be at least 1")
+        if scan_batch < 1:
+            raise ValueError("bookmark_list_scan_batch must be at least 1")
         self._repository = repository
         self._broadcaster = broadcaster
         self._excerpt_chars = excerpt_chars
+        self._scan_batch = scan_batch
 
     async def add(
         self, session_id: UUID, reader: Principal, turn: dict[str, Any]
@@ -83,14 +87,20 @@ class SessionBookmarkService:
             raise ValueError(f"limit must be between 1 and {BIGINT_MAX - 1}")
         page: list[SessionBookmarkListing] = []
         position = before
+        # One decision per session per request, asked only for sessions not seen yet.
+        decided: dict[UUID, bool] = {}
         while True:
-            # One extra row says whether an older page exists, without a second query.
-            want = limit + 1 - len(page) if limit is not None else None
+            # Every batch reads at least a full page plus one, and at least
+            # bookmark_list_scan_batch rows, however few slots are left: a run of rows on
+            # sessions the reader lost costs one query per batch, not one per row.
+            want = max(limit + 1, self._scan_batch) if limit is not None else None
             rows = await self._repository.list_for_user(user_id, before=position, limit=want)
-            allowed = await readable({row.session_id for row in rows}) if rows else set()
-            page.extend(row for row in rows if row.session_id in allowed)
-            exhausted = want is None or len(rows) < want
-            if exhausted or len(page) > limit:
+            unknown = {row.session_id for row in rows} - decided.keys()
+            if unknown:
+                allowed = await readable(unknown)
+                decided.update({session_id: session_id in allowed for session_id in unknown})
+            page.extend(row for row in rows if decided[row.session_id])
+            if want is None or len(rows) < want or len(page) > limit:
                 break
             position = rows[-1].cursor
         if limit is None or len(page) <= limit:

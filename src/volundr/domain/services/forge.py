@@ -235,6 +235,10 @@ class ForgeService:
     ) -> SessionReadState:
         return await self._session_service.change_read_state(session_id, change, principal)
 
+    async def get_many_sessions(self, session_ids: list[UUID]) -> dict[UUID, Session]:
+        """Batch-fetch sessions by id; only the ones that exist are returned."""
+        return await self._session_service.get_many_sessions(session_ids)
+
     async def get_session(self, session_id: UUID) -> Session | None:
         return await self._session_service.reconcile_session_if_active(session_id)
 

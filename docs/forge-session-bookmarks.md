@@ -49,19 +49,30 @@ per-session route to the session's own Forge, the way it forwards `/read-state`.
 host returns also carry `instance_id`, `instance_name` and `instance_slug`. A bookmark is
 unique per `(instance_id, session_id, turn_id)`.
 
-### Identity across the host
+### Identity: the reader is established before anything is read or written
 
-Every Forge answer to a bookmark route names, in `X-Forge-Bookmark-Reader`, the reader it
-acted for. The Niuu host checks this name against its own caller:
+Every bookmark call carries the reader it acts for in `X-Forge-Bookmark-Reader`. The value
+is base64url (no padding) of the reader id's UTF-8, so any id, `陳` included, is ASCII on
+the wire.
 
-- A Forge in the same process receives the identity the host resolved, including a
-  `devUserId` caller in dev mode.
-- A remote Forge receives only the caller's bearer, and must resolve it to the same user.
-- An answer served for anyone else (for example an allow-all node that maps every bearer
-  to its dev user) is refused with **502**, or, in the fleet list, the node is listed in
-  `unavailable`.
-
-Read state has no such check. Bookmarks are never looser than read state.
+- **The Niuu host asserts its caller** on every call to a Forge, or to another Niuu host.
+- **The receiver refuses a mismatch first.** If its own authenticated principal is someone
+  else, a Forge (or a host in front of one) answers **409** with
+  `x-forge-error-code: bookmark_reader_mismatch` *before* it reads or writes a bookmark or
+  publishes a hint.
+  - Example: a remote allow-all Forge maps every bearer to its `dev-user`, so it refuses
+    and cannot store or delete for the wrong reader.
+- **Every answer names its reader** in the same header, and the host checks it again. This
+  also covers an older Forge, which does not check the assertion. A malformed assertion is
+  **400**.
+- **The implicit development fallback cannot own bookmarks.** An allow-all identity that
+  resolved a caller who named no one (no `x-auth-user-id`, no `devUserId`) to its dev user
+  is refused (**403**), unless the Forge runs `auth_mode: none`. Mini mode does: there,
+  the single development reader is the operator's explicit choice.
+- **A Forge in the same process** receives the identity the host resolved (including a
+  `devUserId` caller), for owner discovery as well. It travels as `x-auth-*` header bytes,
+  or for an id Latin-1 cannot carry, as `devUserId`/`devTenantId`/… parameters. A remote
+  Forge receives only the caller's bearer.
 
 The host forwards only `limit` and `before` to a Forge. If the owning Forge cannot be
 reached after the host found it, the request fails with **502**, or **504** on a timeout.
@@ -98,8 +109,11 @@ Bookmarking a message that is already bookmarked returns the stored bookmark unc
   message;
 - `409` when the message is still in progress, or when the bookmark was removed at the
   same moment (retry);
-- `422` when the row has no text, or the id contains NUL;
-- `401` when there is no reader identity, and `403` when access to the session is denied.
+- `422` when the row has no text, or the row id or the id of the stored turn it comes from
+  contains NUL;
+- `401` when there is no reader identity;
+- `403` when access to the session is denied, or the caller is the implicit dev user;
+- `409` with `bookmark_reader_mismatch` when the receiver resolved a different reader.
 
 The returned `turn_id` is the row's id. A completion id resolves to its row, and that is
 the id stored.
@@ -118,9 +132,15 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
 
 - The stored `turn_id` always works, whatever the transcript says now.
 - A completion id removes the row it resolves to, the same way PUT stored it.
-- A reader who has lost access to the session can still remove their own bookmark.
+  - If the transcript cannot be read at that moment, the answer is **503**. Retry: an
+    outage is never reported as "nothing to remove".
+  - A completion id that resolves to an id containing NUL is **422**.
+- A reader who has lost access to the session can still remove their own bookmark, also
+  through the Niuu host. The host asks the Forges in turn, the remembered owner first,
+  because finding the owner by `GET /sessions/{id}` would need read access.
 - `removed` is `false` when there was no bookmark, and `turn_id` is the id removed.
-- The route returns `404` only when the session does not exist.
+- `404` only when no Forge has the session. `502` when the Forges that could have it did
+  not answer or could not act as the caller.
 
 ### `GET /sessions/{id}/bookmarks`: one session's bookmarks, newest first
 
@@ -172,13 +192,25 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 - Only sessions the reader may read now are listed. A page is full unless the list is
   exhausted.
+  - A run of bookmarks on sessions the reader lost costs one query per
+    `bookmark_list_scan_batch` rows (default 200; a Forge setting), with one access decision
+    per session per request.
+  - It never shortens a page.
 - `agent_name` is the persona the session was launched with, or `null`.
 - `project` is `{"id", "role"}` of the session's project, or `null`.
 - To get the next older page, pass `next_before` back as `before`, with the same `limit`.
   `next_before` is opaque. Without `limit`, the route returns every bookmark.
-- A Forge that does not answer, answers malformed, or did not act as the caller is listed
-  in `unavailable` (and in the `X-Forge-Unavailable-Instances` header). This is never a
-  5xx.
+- A Forge is listed in `unavailable` (and in the `X-Forge-Unavailable-Instances` header)
+  when it:
+  - fails in any way;
+  - does not answer;
+  - answers malformed: any row off the public shape, or text that cannot be sent on as
+    JSON;
+  - names no reader (for example a login page).
+
+  Such a Forge is asked again on the next page.
+- A Forge that **acted as someone else** is listed there too, but is not asked again.
+- This is never a 5xx.
 - A Forge without these routes (an older release) is listed in `unsupported`.
 - Without `all_instances=true`, the route lists one Forge: the selected `instance_id`, or
   the default one. A Forge's own `GET /bookmarks` pages with
@@ -188,16 +220,22 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 #### Paging rules
 
-- The merged page is the true newest prefix across all Forges.
+- The merged page is the true newest prefix across all Forges. Every layer orders by
+  `(created_at, id)`, and the host breaks remaining ties by instance id.
+- The cursor remembers the **last row the fleet sent**. Every Forge, including one
+  recovering from an outage, is asked only for rows after it. So a later page never holds a
+  row newer than an earlier page's.
+  - Rows a recovered Forge holds above that point were missed by this paging run. A
+    refresh (no `before`) brings them back, and the `session_bookmark` hint or a
+    pull-to-refresh starts one.
 - Every Forge that answered keeps a boundary in the cursor, even one that contributed no
   row to this page. A bookmark added after page 1 therefore never appears on page 2; it
   shows on the next refresh.
 - A Forge that did not answer keeps its position, and the next page asks it again.
 - **Paging ends** (`next_before` is null) once the only Forges left in the cursor are ones
   that did not answer this request. This means a Forge that stays down cannot make paging
-  loop forever. `unavailable` names what was missed, and a refresh (no `before`) asks every
-  Forge again.
-- A Forge that served someone else's bookmarks is not asked again on later pages.
+  loop forever. `unavailable` names what was missed, and a refresh asks every Forge again.
+- A malformed cursor (non-ASCII digits, an id past BIGINT, bad base64url) is **422**.
 
 ## Live updates: `session_bookmark`
 
@@ -219,7 +257,21 @@ data: {"session_id": "487bb828-…", "owner_id": "dev-user", "tenant_id": "defau
   the last hint is always current.
 - A repeated add or remove changes nothing and publishes nothing.
 - After reconnecting, a client re-reads the lists, because a missed hint is not replayed.
-- The event reaches only the identified reader it names (`owner_id`), within that reader's
-  tenant. It never reaches an anonymous subscriber.
-- The Forge and the Niuu host both filter it. The host also drops `session_read_state`
-  hints that are not the subscriber's own.
+- The event reaches only the identified reader it names (`owner_id`). When the subscriber
+  has a tenant, the event must name that same tenant: a tenantless bookmark hint (from an
+  older Forge) is withheld. It never reaches an anonymous subscriber.
+- The Forge and the Niuu host both filter it.
+- The host relays only `session_id`, `owner_id`, `tenant_id` and `turn_id`. An older
+  Forge's snapshot fields are dropped.
+
+### Read-state hints changed with this release
+
+`session_read_state` hints follow the same reader rule, with one difference: they carry no
+tenant, so they are matched on the reader alone.
+
+- A Forge no longer sends them to an anonymous subscriber. Read state itself needs a reader
+  identity, so no identified client loses anything.
+- The Niuu host drops a read-state hint that names someone other than its subscriber.
+- A node whose identity collapses every caller into one user (an allow-all remote Forge)
+  therefore no longer reaches identified subscribers with its read-state hints. Reader
+  hints need a node that identifies its callers.

@@ -9,6 +9,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from identity.adapters.identity import AllowAllIdentityAdapter
+from niuu.domain.bookmark_cursor import encode_reader
 from niuu.domain.models import Principal
 from tests.conftest import (
     InMemorySessionRepository,
@@ -90,7 +92,7 @@ def forge():
             session_participant_service=make_session_participant_service(service),
             durable_transcripts=transcripts,
             bookmark_service=SessionBookmarkService(
-                bookmarks, broadcaster=broadcaster, excerpt_chars=280
+                bookmarks, broadcaster=broadcaster, excerpt_chars=280, scan_batch=1
             ),
         )
     )
@@ -127,7 +129,7 @@ def bookmark_events(f) -> list:
 def test_put_fills_the_snapshot_from_the_conversation_and_is_idempotent(forge):
     response = forge.client.put(path(forge, "a-1"))
     assert response.status_code == 200
-    assert response.headers["X-Forge-Bookmark-Reader"] == "reader-a"
+    assert response.headers["X-Forge-Bookmark-Reader"] == encode_reader("reader-a")
     body = response.json()
     assert body["turn_id"] == "a-1" and body["seq"] == 12 and body["role"] == "assistant"
     assert body["excerpt"] == ("Fixed. " + "x" * 400)[:280] and body["excerpt_truncated"]
@@ -162,10 +164,10 @@ def test_list_newest_first_and_delete_is_idempotent_and_announced(forge):
     forge.client.put(path(forge, "a-1"))
     listed = forge.client.get(path(forge))
     assert [item["turn_id"] for item in listed.json()["items"]] == ["a-1", "u-1"]
-    assert listed.headers["X-Forge-Bookmark-Reader"] == "reader-a"
+    assert listed.headers["X-Forge-Bookmark-Reader"] == encode_reader("reader-a")
     first = forge.client.delete(path(forge, "a-1"))
     assert first.status_code == 200 and first.json()["removed"] is True
-    assert first.headers["X-Forge-Bookmark-Reader"] == "reader-a"
+    assert first.headers["X-Forge-Bookmark-Reader"] == encode_reader("reader-a")
     second = forge.client.delete(path(forge, "a-1"))
     assert second.status_code == 200 and second.json()["removed"] is False
     assert [e.data["turn_id"] for e in bookmark_events(forge)] == ["u-1", "a-1", "a-1"]
@@ -185,9 +187,87 @@ def test_r1_item7_delete_by_stored_id_needs_no_transcript(forge):
     forge.transcripts.full.side_effect = RuntimeError("archive unavailable")
     removed = forge.client.delete(path(forge, "a-1"))
     assert removed.status_code == 200 and removed.json()["removed"] is True
-    # An unknown id with no transcript to resolve it is simply not bookmarked.
+
+
+def test_r2_item9_an_alias_delete_during_an_outage_is_503_not_removed_false(forge):
+    forge.client.put(path(forge, "stored-a-1"))  # stored as a-1
+    forge.transcripts.shallow.side_effect = RuntimeError("archive unavailable")
+    forge.transcripts.full.side_effect = RuntimeError("archive unavailable")
+    outage = forge.client.delete(path(forge, "stored-a-1"))
+    assert outage.status_code == 503
+    assert [i["turn_id"] for i in forge.client.get(path(forge)).json()["items"]] == ["a-1"]
+    forge.transcripts.shallow.side_effect = None
+    forge.transcripts.full.side_effect = None
+    assert forge.client.delete(path(forge, "stored-a-1")).json()["removed"] is True
+
+
+def test_r2_item9_an_unknown_id_is_removed_false(forge):
     other = forge.client.delete(path(forge, "never-bookmarked"))
     assert other.status_code == 200 and other.json()["removed"] is False
+
+
+def test_r2_item14_any_other_alias_failure_is_503(forge):
+    forge.transcripts.shallow.side_effect = KeyError("unexpected")
+    response = forge.client.delete(path(forge, "never-bookmarked"))
+    assert response.status_code == 503 and "retry" in response.json()["detail"]
+
+
+def test_r2_item10_a_nul_source_id_is_422_and_nothing_is_stored(forge):
+    forge.transcripts.shallow.return_value = {
+        "turns": [
+            {
+                "id": "clean",
+                "role": "assistant",
+                "content": "x",
+                "metadata": {"present_file_fragment": {"source_turn_id": "bad\x00id"}},
+            }
+        ]
+    }
+    response = forge.client.put(path(forge, "clean"))
+    assert response.status_code == 422 and "NUL" in response.json()["detail"]
+    assert forge.bookmarks.rows == {} and bookmark_events(forge) == []
+
+
+def test_r2_item10_an_alias_resolving_to_a_nul_id_is_422(forge):
+    stamp = {
+        "schema": 1,
+        "seq": 3,
+        "observed_at": "2026-12-19T10:00:00+00:00",
+        "source_turn_id": "done-1",
+        "source_turn_terminal": True,
+    }
+    forge.transcripts.shallow.return_value = {
+        "turns": [
+            {
+                "id": "x\x00y",
+                "role": "assistant",
+                "content": "x",
+                "metadata": {"conversation_timeline": stamp},
+            }
+        ]
+    }
+    assert forge.client.delete(path(forge, "done-1")).status_code == 422
+
+
+@pytest.mark.parametrize("method", ["put", "delete", "get"])
+def test_r2_item1_a_mismatched_assertion_is_refused_before_anything_changes(forge, method):
+    forge.client.put(path(forge, "a-1"))
+    before_rows = dict(forge.bookmarks.rows)
+    before_events = len(bookmark_events(forge))
+    suffix = "" if method == "get" else "u-1" if method == "put" else "a-1"
+    response = getattr(forge.client, method)(
+        path(forge, suffix), headers={"X-Forge-Bookmark-Reader": encode_reader("reader-b")}
+    )
+    assert response.status_code == 409
+    assert response.headers["x-forge-error-code"] == "bookmark_reader_mismatch"
+    assert forge.bookmarks.rows == before_rows and len(bookmark_events(forge)) == before_events
+
+
+def test_r2_item1_a_matching_assertion_acts_and_a_malformed_one_is_400(forge):
+    mine = {"X-Forge-Bookmark-Reader": encode_reader("reader-a")}
+    assert forge.client.put(path(forge, "a-1"), headers=mine).status_code == 200
+    bad = {"X-Forge-Bookmark-Reader": "not base64!"}
+    assert forge.client.get(path(forge), headers=bad).status_code == 400
 
 
 def test_foreign_or_non_message_rows_are_404_and_announce_nothing(forge):
@@ -229,7 +309,7 @@ def test_r1_item1_readers_are_isolated(forge):
     assert forge.client.get(path(forge)).json()["items"] == []
     gone = forge.client.delete(path(forge, "a-1"))
     assert gone.json()["removed"] is False
-    assert gone.headers["X-Forge-Bookmark-Reader"] == "reader-b"
+    assert gone.headers["X-Forge-Bookmark-Reader"] == encode_reader("reader-b")
     assert forge.client.get("/api/v1/forge/bookmarks").json()["items"] == []
     forge.identity.return_value = principal("reader-a")
     assert len(forge.client.get(path(forge)).json()["items"]) == 1
@@ -249,7 +329,7 @@ def test_instance_list_pages_newest_first(forge):
     forge.client.put(path(forge, "u-1"))
     forge.client.put(path(forge, "a-1"))
     page = forge.client.get("/api/v1/forge/bookmarks", params={"limit": 1})
-    assert page.headers["X-Forge-Bookmark-Reader"] == "reader-a"
+    assert page.headers["X-Forge-Bookmark-Reader"] == encode_reader("reader-a")
     page = page.json()
     assert [i["turn_id"] for i in page["items"]] == ["a-1"]
     assert page["items"][0]["session_name"] == "bookmarks"
@@ -304,3 +384,64 @@ def test_routes_are_absent_without_the_service():
         service, session_participant_service=make_session_participant_service(service)
     )
     assert not any("bookmarks" in getattr(route, "path", "") for route in router.routes)
+
+
+# -- the allow-all identity: an implicit dev user cannot own bookmarks ------------------
+
+
+def _allow_all_forge(*, dev_reader_allowed: bool):
+    repo = InMemorySessionRepository()
+    session = Session(
+        id=uuid4(),
+        name="dev",
+        model="model",
+        status=SessionStatus.STOPPED,
+        source=GitSource(repo="https://example.test/repo", branch="main"),
+    )
+    asyncio.run(repo.create(session))
+    service = SessionService(repo, MockPodManager())
+    turns = [{"id": "m-1", "role": "assistant", "content": "Synthetic reply", "metadata": {}}]
+    bookmarks = InMemoryBookmarks()
+    app = FastAPI()
+    app.state.identity = AllowAllIdentityAdapter(user_repository=AsyncMock())
+    app.state.settings = SimpleNamespace()
+    app.include_router(
+        create_router(
+            service,
+            session_participant_service=make_session_participant_service(service),
+            durable_transcripts=SimpleNamespace(
+                full=AsyncMock(return_value={"turns": turns}),
+                shallow=AsyncMock(return_value={"turns": turns}),
+            ),
+            bookmark_service=SessionBookmarkService(
+                bookmarks, broadcaster=None, excerpt_chars=280, scan_batch=1
+            ),
+            bookmark_dev_reader_allowed=dev_reader_allowed,
+        )
+    )
+    return TestClient(app), session, bookmarks
+
+
+@pytest.mark.parametrize("method", ["put", "delete", "get"])
+def test_r2_item1_the_implicit_dev_user_is_refused_without_auth_mode_none(method):
+    client, session, bookmarks = _allow_all_forge(dev_reader_allowed=False)
+    url = f"/api/v1/forge/sessions/{session.id}/bookmarks" + ("" if method == "get" else "/m-1")
+    response = getattr(client, method)(url, headers={"authorization": "Bearer anything"})
+    assert response.status_code == 403 and bookmarks.rows == {}
+    # A caller who names a reader is no implicit fallback.
+    named = getattr(client, method)(url, headers={"x-auth-user-id": "alice"})
+    assert named.status_code == 200
+
+
+def test_r2_item1_auth_mode_none_keeps_its_single_dev_reader():
+    client, session, _ = _allow_all_forge(dev_reader_allowed=True)
+    response = client.put(f"/api/v1/forge/sessions/{session.id}/bookmarks/m-1")
+    assert response.status_code == 200
+    assert response.headers["X-Forge-Bookmark-Reader"] == encode_reader("dev-user")
+
+
+def test_r2_item11_a_non_ascii_reader_is_named_in_ascii():
+    client, session, _ = _allow_all_forge(dev_reader_allowed=False)
+    response = client.put(f"/api/v1/forge/sessions/{session.id}/bookmarks/m-1?devUserId=陳")
+    assert response.status_code == 200
+    assert response.headers["X-Forge-Bookmark-Reader"] == encode_reader("陳")

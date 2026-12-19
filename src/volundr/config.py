@@ -4270,6 +4270,15 @@ class Settings(BaseSettings):
         ),
     )
     conversation_recent_max_turns: int = Field(default=15, gt=0)
+    bookmark_list_scan_batch: int = Field(
+        default=200,
+        gt=0,
+        description=(
+            "Fewest bookmark rows read per query while a bookmark list skips sessions the "
+            "reader can no longer read (LEX-3516). It bounds the number of queries a page "
+            "costs, never the page: a page is always filled to its limit or the list's end."
+        ),
+    )
     bookmark_excerpt_chars: int = Field(
         default=280,
         gt=0,

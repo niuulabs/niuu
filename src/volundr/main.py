@@ -1719,7 +1719,10 @@ def create_app(
                     PostgresSessionBookmarkRepository(pool),
                     broadcaster=broadcaster,
                     excerpt_chars=settings.bookmark_excerpt_chars,
+                    scan_batch=settings.bookmark_list_scan_batch,
                 ),
+                # auth_mode 'none' (mini mode) is an explicit single development reader.
+                bookmark_dev_reader_allowed=settings.auth_mode == "none",
             )
             app.include_router(forge_router)
             app.include_router(

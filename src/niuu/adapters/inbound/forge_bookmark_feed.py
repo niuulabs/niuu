@@ -8,18 +8,26 @@ newest prefix across nodes:
 * A node that has more answers a full page (exactly ``limit`` rows) ending at its
   ``next_before``. Anything it holds beyond its page is older than every row it sent,
   so the newest ``limit`` merged rows never skip one of its unsent rows.
-* A node's answer is checked in full; one that does not hold to this contract (bad
-  JSON, a malformed row, rows out of order or not older than the position asked for,
-  a continuation that does not match its last row or a short page that claims more)
-  is treated as not answering.
+* A node's answer is checked in full, every row to the public bookmark shape and to
+  JSON that can be sent on; one that does not hold to this contract is treated as not
+  answering.
 
-The fleet cursor is base64url JSON ``{instance_id: "<µs>:<id>" | null}`` (``null``:
-from that node's newest). Every node that answered keeps a boundary, including one
-that gave no row to this page, so a bookmark added after page 1 is never served on
-page 2 (it shows on a refresh). A node that did not answer keeps its position and is
-asked again on the next page; but when every node left in the cursor is one that did
-not answer, ``next_before`` is null: paging ends rather than looping on empty pages,
-and ``unavailable`` names what was missed (a refresh asks every node again).
+The fleet cursor is base64url JSON::
+
+    {"nodes": {instance_id: "<µs>:<id>" | null}, "last": "<µs>:<id>", "last_node": id}
+
+``nodes`` holds each node's position (``null``: from its newest). Every node that
+answered keeps a boundary, including one that gave no row to the page, so a bookmark
+added after page 1 is never served on page 2. ``last``/``last_node`` is the last row
+the fleet emitted: every node is asked only for rows after it, so a page never holds a
+row newer than an earlier page's, even from a node that was down and has recovered.
+What a recovered node holds above that point (rows the client has not seen) comes back
+on a refresh, which the ``session_bookmark`` hint or a pull-to-refresh starts.
+
+A node that did not answer keeps its position and is asked again on the next page; but
+when every node left in the cursor is one that did not answer, ``next_before`` is null:
+paging ends rather than looping on empty pages, and ``unavailable`` names what was
+missed.
 """
 
 from __future__ import annotations
@@ -28,6 +36,7 @@ import base64
 import binascii
 import heapq
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,13 +44,47 @@ from typing import Any
 
 from niuu.domain.bookmark_cursor import BookmarkCursor, BookmarkCursorError
 
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
+#: The public bookmark row a node returns: field -> accepted JSON types.
+_ROW_FIELDS: dict[str, tuple[type, ...]] = {
+    "id": (int,),
+    "session_id": (str,),
+    "turn_id": (str,),
+    "seq": (int, type(None)),
+    "role": (str,),
+    "sender": (dict, type(None)),
+    "excerpt": (str,),
+    "excerpt_truncated": (bool,),
+    "message_at": (str, type(None)),
+    "created_at": (str,),
+    "session_name": (str,),
+    "agent_name": (str, type(None)),
+    "project": (dict, type(None)),
+}
+
 
 class FleetCursorError(ValueError):
-    """A fleet ``before`` cursor that is not base64url JSON of node positions."""
+    """A fleet ``before`` cursor that is not one this host issued."""
 
 
 class NodePageError(ValueError):
     """A node's answer that breaks the bookmark list contract."""
+
+
+@dataclass(frozen=True)
+class FleetCursor:
+    nodes: dict[str, BookmarkCursor | None]
+    last: tuple[BookmarkCursor, str] | None
+
+    def bound_for(self, node: str) -> BookmarkCursor | None:
+        """The position ``node`` is asked from: its own, never above the last row sent."""
+        own = self.nodes.get(node)
+        if self.last is None:
+            return own
+        last, last_node = self.last
+        # Rows after (last, last_node) in (position, instance) descending order.
+        bound = last.just_above() if node < last_node else last
+        return bound if own is None else min(own, bound)
 
 
 @dataclass(frozen=True)
@@ -52,46 +95,78 @@ class NodeBookmarks:
     next_before: BookmarkCursor | None
 
 
-def encode_fleet_cursor(positions: Mapping[str, BookmarkCursor | None]) -> str:
-    raw = json.dumps(
-        {node: (p.token() if p is not None else None) for node, p in sorted(positions.items())},
-        separators=(",", ":"),
-    ).encode("utf-8")
+def encode_fleet_cursor(cursor: FleetCursor) -> str:
+    body: dict[str, Any] = {
+        "nodes": {
+            n: (p.token() if p is not None else None) for n, p in sorted(cursor.nodes.items())
+        }
+    }
+    if cursor.last is not None:
+        body["last"], body["last_node"] = cursor.last[0].token(), cursor.last[1]
+    raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def decode_fleet_cursor(token: str) -> dict[str, BookmarkCursor | None]:
-    padded = token + "=" * (-len(token) % 4)
+def decode_fleet_cursor(token: str) -> FleetCursor:
+    bad = FleetCursorError("before must be the next_before of a previous page")
+    if not _BASE64URL.fullmatch(token):
+        raise bad
     try:
-        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
-    except (binascii.Error, UnicodeError, ValueError) as exc:
-        raise FleetCursorError("before must be the next_before of a previous page") from exc
-    if not isinstance(decoded, dict) or not decoded:
-        raise FleetCursorError("before must be the next_before of a previous page")
-    positions: dict[str, BookmarkCursor | None] = {}
-    for node, value in decoded.items():
-        if not node:
-            raise FleetCursorError("before names an empty instance id")
-        try:
-            positions[node] = BookmarkCursor.parse(value) if value is not None else None
-        except BookmarkCursorError as exc:
-            raise FleetCursorError(f"before: {exc}") from exc
-    return positions
+        raw = base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True)
+        decoded = json.loads(raw)
+    except (binascii.Error, UnicodeError, ValueError, RecursionError) as exc:
+        raise bad from exc
+    if not isinstance(decoded, dict) or set(decoded) - {"nodes", "last", "last_node"}:
+        raise bad
+    nodes = decoded.get("nodes")
+    if not isinstance(nodes, dict) or not nodes or not all(nodes):
+        raise bad
+    try:
+        positions = {
+            node: BookmarkCursor.parse(value) if value is not None else None
+            for node, value in nodes.items()
+        }
+        last = None
+        if "last" in decoded or "last_node" in decoded:
+            last_node = decoded.get("last_node")
+            if not isinstance(last_node, str) or not last_node:
+                raise bad
+            last = (BookmarkCursor.parse(decoded.get("last")), last_node)
+    except BookmarkCursorError as exc:
+        raise FleetCursorError(f"before: {exc}") from exc
+    return FleetCursor(positions, last)
 
 
-def _row_position(item: Any) -> BookmarkCursor:
+def _row(item: Any) -> tuple[BookmarkCursor, dict[str, Any]]:
+    """A node's bookmark row, checked to the public shape and to sendable JSON."""
     if not isinstance(item, dict):
         raise NodePageError("a bookmark row is not an object")
-    ident = item.get("id")
-    if type(ident) is not int or ident < 1:
-        raise NodePageError("a bookmark row has no positive integer id")
-    created = item.get("created_at")
-    if not isinstance(created, str):
-        raise NodePageError("a bookmark row has no created_at")
+    for field, types in _ROW_FIELDS.items():
+        value = item.get(field)
+        if (
+            field not in item
+            or not isinstance(value, types)
+            or (isinstance(value, bool) and bool not in types)
+        ):
+            raise NodePageError(f"a bookmark row has a bad {field}")
+    if item["role"] not in ("user", "assistant") or not item["turn_id"]:
+        raise NodePageError("a bookmark row has a bad role or turn_id")
+    for field in ("sender", "project"):
+        # Both are flat string maps on a Forge (a LEX-1910 sender, a project {id, role}).
+        value = item[field]
+        if value is not None and not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+        ):
+            raise NodePageError(f"a bookmark row has a bad {field}")
+    row = {field: item[field] for field in _ROW_FIELDS}
     try:
-        return BookmarkCursor.of(datetime.fromisoformat(created.replace("Z", "+00:00")), ident)
-    except (ValueError, BookmarkCursorError) as exc:
-        raise NodePageError(f"a bookmark row has a bad created_at: {exc}") from exc
+        json.dumps(row, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        position = BookmarkCursor.of(
+            datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")), row["id"]
+        )
+    except (ValueError, TypeError, RecursionError, BookmarkCursorError) as exc:
+        raise NodePageError(f"a bookmark row cannot be sent on: {exc}") from exc
+    return position, row
 
 
 def parse_node_page(
@@ -102,7 +177,7 @@ def parse_node_page(
         raise NodePageError("the answer has no items list")
     if "next_before" not in payload:
         raise NodePageError("the answer has no next_before")
-    items = [(_row_position(item), item) for item in payload["items"]]
+    items = [_row(item) for item in payload["items"]]
     positions = [position for position, _ in items]
     if any(newer <= older for newer, older in zip(positions, positions[1:], strict=False)):
         raise NodePageError("rows are not strictly newest first")
@@ -125,14 +200,15 @@ def parse_node_page(
 def merge_bookmarks(
     pages: Mapping[str, NodeBookmarks],
     *,
-    previous: Mapping[str, BookmarkCursor | None],
+    asked: Mapping[str, BookmarkCursor | None],
+    previous_last: tuple[BookmarkCursor, str] | None,
     retry: set[str],
     limit: int | None,
-) -> tuple[list[dict[str, Any]], dict[str, BookmarkCursor | None] | None]:
-    """The merged page and the next positions (``None`` when paging ends).
+) -> tuple[list[dict[str, Any]], FleetCursor | None]:
+    """The merged page and the next cursor (``None`` when paging ends).
 
-    ``previous`` is each node's position for this request; nodes in ``retry`` did not
-    answer and keep it.
+    ``asked`` is the position each node was asked from on this request; nodes in
+    ``retry`` did not answer and keep it.
     """
     streams = [
         [(position, node, item) for position, item in page.items] for node, page in pages.items()
@@ -148,9 +224,11 @@ def merge_bookmarks(
             continue
         if page.items:
             # Nothing of it on this page: hold its boundary where this page saw it.
-            positions[node] = previous.get(node) or page.items[0][0].just_above()
+            positions[node] = asked.get(node) or page.items[0][0].just_above()
     for node in retry:
-        positions[node] = previous.get(node)
+        positions[node] = asked.get(node)
+    items = [item for _, _, item in taken]
     if not positions or set(positions) <= retry:
-        return [item for _, _, item in taken], None
-    return [item for _, _, item in taken], positions
+        return items, None
+    last = (taken[-1][0], taken[-1][1]) if taken else previous_last
+    return items, FleetCursor(positions, last)

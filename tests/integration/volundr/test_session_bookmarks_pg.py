@@ -94,12 +94,56 @@ async def test_r1_item9_a_seq_written_later_is_listed_and_kept(txn_pool):
     assert early.seq is None  # the log row is not written yet
     await log.append([stored_turn(session.id, 21, "late")])
     assert (await bookmarks.list_for_session(session.id, "reader-a"))[0].seq == 21
+    stored = await txn_pool.fetchrow(
+        "SELECT seq, seq_checked_through FROM session_bookmarks "
+        "WHERE session_id=$1 AND turn_id='t-1'",
+        session.id,
+    )
+    assert (stored["seq"], stored["seq_checked_through"]) == (21, 21)  # the list kept it
     repeat, created = await bookmarks.add(session.id, "reader-a", snapshot("t-1", source="late"))
     assert not created and repeat.seq == 21
-    stored = await txn_pool.fetchval(
-        "SELECT seq FROM session_bookmarks WHERE session_id=$1 AND turn_id='t-1'", session.id
+
+
+async def test_r2_item12_a_missing_seq_is_searched_only_in_new_log_rows(txn_pool):
+    sessions = PostgresSessionRepository(txn_pool)
+    bookmarks = PostgresSessionBookmarkRepository(txn_pool)
+    log = PostgresSessionEventLog(txn_pool)
+    session = await make_session(sessions)
+    await log.append([stored_turn(session.id, 5, "other")])
+    await bookmarks.add(session.id, "reader-a", snapshot("t-1", source="never"))
+    await bookmarks.list_for_user("reader-a", before=None, limit=None)
+    checked = await txn_pool.fetchval(
+        "SELECT seq_checked_through FROM session_bookmarks WHERE session_id=$1", session.id
     )
-    assert stored == 21  # the repeat persisted it
+    assert checked == 5  # the next list searches only rows after seq 5
+    # A row for the source below the checked mark is not searched again (it was already).
+    await txn_pool.execute(
+        "UPDATE session_bookmarks SET seq_checked_through = 99 WHERE session_id=$1", session.id
+    )
+    await log.append([stored_turn(session.id, 50, "never")])
+    listed = await bookmarks.list_for_session(session.id, "reader-a")
+    assert listed[0].seq is None
+    await log.append([stored_turn(session.id, 120, "never")])
+    assert (await bookmarks.list_for_session(session.id, "reader-a"))[0].seq == 120
+
+
+async def test_r2_item13_a_repeat_put_with_a_seq_does_not_look_it_up_again(txn_pool):
+    sessions = PostgresSessionRepository(txn_pool)
+    bookmarks = PostgresSessionBookmarkRepository(txn_pool)
+    log = PostgresSessionEventLog(txn_pool)
+    session = await make_session(sessions)
+    await log.append([stored_turn(session.id, 9, "src")])
+    first, _ = await bookmarks.add(session.id, "reader-a", snapshot("t", source="src"))
+    assert first.seq == 9
+    # Rewrite the log under it: a repeat that looked the seq up again would see 30.
+    await txn_pool.execute(
+        "DELETE FROM session_event_log WHERE session_id=$1 AND seq=9", session.id
+    )
+    await log.append([stored_turn(session.id, 30, "src")])
+    repeat, created = await bookmarks.add(session.id, "reader-a", snapshot("t", source="src"))
+    assert not created and repeat.seq == 9
+    listed = await bookmarks.list_for_user("reader-a", before=None, limit=None)
+    assert [b.seq for b in listed if b.session_id == session.id] == [9]
 
 
 async def test_r1_item12_same_source_in_two_sessions_takes_each_sessions_seq(txn_pool):

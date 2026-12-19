@@ -49,6 +49,10 @@ class BookmarkEmptyError(BookmarkTargetError):
     """The row holds no text (a tool-only step), so there is nothing to show for it."""
 
 
+class BookmarkIdError(BookmarkTargetError):
+    """A row or source id that cannot be stored (it contains NUL)."""
+
+
 class BookmarkSessionGoneError(LookupError):
     """The session was deleted while its message was being bookmarked."""
 
@@ -165,6 +169,8 @@ def bookmark_target(turn: dict[str, Any], *, excerpt_chars: int) -> BookmarkTarg
     raw_metadata = turn.get("metadata")
     metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
     source = _source_turn_id(turn, metadata)
+    if "\x00" in turn_id or "\x00" in source:
+        raise BookmarkIdError("The row or its source id contains NUL and cannot be stored")
     if is_unfinished(turn, metadata, source):
         raise BookmarkInProgressError("The message is still in progress; bookmark it once it ends")
     content = turn.get("content")

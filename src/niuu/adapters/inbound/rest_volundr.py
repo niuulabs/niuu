@@ -8,6 +8,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
@@ -40,6 +41,7 @@ from niuu.adapters.inbound.attachment_proxy import (
 from niuu.adapters.inbound.auth import extract_principal, presented_session_claims
 from niuu.adapters.inbound.auth_context import presents_scoped_credential
 from niuu.adapters.inbound.forge_bookmark_feed import (
+    FleetCursor,
     FleetCursorError,
     NodeBookmarks,
     NodePageError,
@@ -95,8 +97,12 @@ from niuu.adapters.outbound.guild_transport import (
 from niuu.domain.bookmark_cursor import (
     BIGINT_MAX,
     BOOKMARK_READER_HEADER,
+    BOOKMARK_READER_MISMATCH,
     BookmarkCursor,
     BookmarkCursorError,
+    BookmarkReaderError,
+    decode_reader,
+    encode_reader,
 )
 from niuu.domain.guild_membership import GuildInstance, GuildMembership
 from niuu.domain.message_sender import SENDER_NODE_HEADER
@@ -461,6 +467,9 @@ def _ensure_history_success(response: httpx.Response) -> None:
 
 #: Per-reader hints (LEX-3516): only the reader they name may receive them.
 READER_EVENTS = frozenset({"session_read_state", "session_bookmark"})
+BOOKMARK_EVENT = "session_bookmark"
+#: The only fields a relayed bookmark hint carries (an older node also sent a snapshot).
+BOOKMARK_HINT_FIELDS = ("session_id", "owner_id", "tenant_id", "turn_id")
 
 
 def _event_visible(name: str, data: Any, principal: Principal) -> bool:
@@ -468,11 +477,15 @@ def _event_visible(name: str, data: Any, principal: Principal) -> bool:
 
     Nodes filter too; this re-check keeps an older or unscoped node from relaying a
     reader's hint (or another owner's notification) to every subscriber of its stream.
+    A bookmark hint must also name the subscriber's tenant when the subscriber has one;
+    a read-state hint carries no tenant and is matched on the reader alone.
     """
     if name in READER_EVENTS:
         if not isinstance(data, dict) or data.get("owner_id") != principal.user_id:
             return False
         tenant = data.get("tenant_id")
+        if name == BOOKMARK_EVENT and principal.tenant_id:
+            return tenant == principal.tenant_id
         return not (tenant and principal.tenant_id and tenant != principal.tenant_id)
     if name != NOTIFICATION_EVENT:
         return True
@@ -487,16 +500,52 @@ def _event_visible(name: str, data: Any, principal: Principal) -> bool:
     )
 
 
-def _principal_identity_headers(principal: Principal) -> dict[str, str]:
-    """The caller's resolved identity, for a Forge in this same process only."""
-    headers = {"x-auth-user-id": principal.user_id}
-    if principal.email:
-        headers["x-auth-email"] = principal.email
-    if principal.tenant_id:
-        headers["x-auth-tenant"] = principal.tenant_id
-    if principal.roles:
-        headers["x-auth-roles"] = ",".join(principal.roles)
-    return headers
+@dataclass(frozen=True)
+class EmbeddedIdentity:
+    """The caller's resolved identity, for a Forge in this same process only.
+
+    Every ``x-auth-*`` key is set, empty when the principal has no value, so nothing the
+    client sent alongside survives into a mixed identity. Header values travel as
+    Latin-1 bytes (what the in-process Forge reads them as); an id Latin-1 cannot carry
+    (``陳``) travels instead in the ``devUserId``/``devEmail``/``devTenantId``/``devRoles``
+    parameters, with the headers cleared. Only an allow-all Forge reads either form; a
+    token identity validates the bearer itself and ignores both.
+    """
+
+    headers: dict[str, bytes]
+    params: list[tuple[str, str]]
+
+    @classmethod
+    def of(cls, principal: Principal) -> EmbeddedIdentity:
+        fields = {
+            "x-auth-user-id": principal.user_id,
+            "x-auth-email": principal.email or "",
+            "x-auth-tenant": principal.tenant_id or "",
+            "x-auth-roles": ",".join(principal.roles),
+        }
+        try:
+            return cls({key: value.encode("latin-1") for key, value in fields.items()}, [])
+        except UnicodeEncodeError:
+            return cls(
+                {key: b"" for key in fields},
+                [
+                    ("devUserId", principal.user_id),
+                    ("devEmail", principal.email or ""),
+                    ("devTenantId", principal.tenant_id or ""),
+                    ("devRoles", ",".join(principal.roles)),
+                ],
+            )
+
+
+def _served_reader(response: httpx.Response) -> str | None:
+    """The reader a bookmark answer names, or None when it names none it can prove."""
+    value = response.headers.get(BOOKMARK_READER_HEADER)
+    if value is None:
+        return None
+    try:
+        return decode_reader(value)
+    except BookmarkReaderError:
+        return None
 
 
 def _require_reader(
@@ -504,25 +553,51 @@ def _require_reader(
 ) -> None:
     """Refuse a bookmark answer served for anyone but the caller (LEX-3516).
 
-    A Forge names the reader it acted for. One that resolved the caller's credential to
-    someone else (an allow-all node maps every bearer to its dev user) would mix
-    readers' bookmarks, so its answer is never relayed.
+    Forges of this release refuse a mismatch before acting (the request asserts the
+    reader); this check also covers an older Forge, which only names its reader.
     """
-    served_for = response.headers.get(BOOKMARK_READER_HEADER)
+    served_for = _served_reader(response)
     if served_for == principal.user_id:
         return
     raise HTTPException(
         status.HTTP_502_BAD_GATEWAY,
         f"Forge instance {instance.id} did not act as the caller for bookmarks "
-        f"(it served {served_for or 'no named reader'}); its identity configuration must "
-        "resolve the caller's own credential",
+        f"(it named {'another reader' if served_for else 'no reader'}); its identity "
+        "configuration must resolve the caller's own credential",
     )
+
+
+def _refused_reader(answer: httpx.Response) -> bool:
+    """A Forge (or facade) refused the asserted reader: it resolved someone else."""
+    return (
+        answer.status_code == status.HTTP_409_CONFLICT
+        and answer.headers.get(FORGE_ERROR_CODE_HEADER) == BOOKMARK_READER_MISMATCH
+    )
+
+
+def _asserted_reader_matches(request: Request, principal: Principal) -> None:
+    """A facade asked by another facade honours that facade's reader assertion."""
+    asserted = request.headers.get(BOOKMARK_READER_HEADER)
+    if asserted is None:
+        return
+    try:
+        reader = decode_reader(asserted)
+    except BookmarkReaderError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if reader != principal.user_id:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This host resolved the caller as a different reader than the one asserted",
+            headers={FORGE_ERROR_CODE_HEADER: BOOKMARK_READER_MISMATCH},
+        )
 
 
 def _tag_event(name: str, data: Any, instance: RegisteredInstance) -> Any:
     """Tag a live event with its node; notifications also get node-routed image URLs."""
     if name == NOTIFICATION_EVENT:
         return _tag_notification(data, instance)
+    if name == BOOKMARK_EVENT and isinstance(data, dict):
+        data = {key: data[key] for key in BOOKMARK_HINT_FIELDS if key in data}
     return _with_instance(data, instance)
 
 
@@ -1014,18 +1089,27 @@ async def _find_runtime_owner(
     rebase_chat_endpoint: bool = True,
     local_scope: bool = False,
     extra_headers: dict[str, str] | None = None,
+    embedded_identity: EmbeddedIdentity | None = None,
     candidates: list[RegisteredInstance] | None = None,
 ) -> tuple[RegisteredInstance, dict[str, Any]]:
+    """``embedded_identity`` goes only to a Forge in this process (never over the network)."""
+
     async def probe(
         instance: RegisteredInstance,
     ) -> tuple[RegisteredInstance, httpx.Response | httpx.RequestError | HTTPException]:
+        local = embedded_identity if _uses_embedded_transport(instance) else None
         try:
             response = await _request_remote(
                 instance,
                 request,
                 method="GET",
                 path=path,
-                extra_headers={**(extra_headers or {}), OWNER_PROBE_HEADER: "1"},
+                params=local.params if local and local.params else None,
+                extra_headers={
+                    **(extra_headers or {}),
+                    **(local.headers if local else {}),
+                    OWNER_PROBE_HEADER: "1",
+                },
                 embedded_app=embedded_app,
                 timeout=5.0,
             )
@@ -1133,6 +1217,7 @@ async def _find_session_owner(
     *,
     embedded_app: ASGIApp | None = None,
     extra_headers: dict[str, str] | None = None,
+    embedded_identity: EmbeddedIdentity | None = None,
     candidates: list[RegisteredInstance] | None = None,
 ) -> tuple[RegisteredInstance, dict[str, Any]]:
     return await _find_runtime_owner(
@@ -1144,6 +1229,7 @@ async def _find_session_owner(
         embedded_app=embedded_app,
         local_scope=_local_session_scope(request),
         extra_headers=extra_headers,
+        embedded_identity=embedded_identity,
         candidates=candidates,
     )
 
@@ -2982,16 +3068,18 @@ def create_volundr_router(
         One node's list, or with ``all_instances=true`` every visible node's merged
         newest first (``forge_bookmark_feed``). Paged with ``limit`` and the opaque
         ``before`` cursor from ``next_before``. Only ``limit`` and ``before`` reach a
-        node. A node that does not answer, answers malformed, or did not act as the
-        caller is listed in ``unavailable``; a node without the bookmark routes (an
-        older Forge) in ``unsupported``. Paging ends (``next_before`` null) when only
-        unanswering nodes are left.
+        node. A node that fails, does not answer, answers malformed or names no reader is
+        listed in ``unavailable`` and asked again on the next page; one that acted as
+        someone else is listed there too but not asked again; a node without the
+        bookmark routes (an older Forge) is listed in ``unsupported``. Paging ends
+        (``next_before`` null) when only unanswering nodes are left. Never a 5xx.
 
         ```
         curl -H "Authorization: Bearer $TOKEN" \\
           "$NIUU/api/v1/forge/bookmarks?all_instances=true&limit=50"
         ```
         """
+        _asserted_reader_matches(request, principal)
         query = request.query_params
         limit = _optional_limit(query.get("limit"))
         if limit is not None and limit >= BIGINT_MAX:
@@ -3001,38 +3089,48 @@ def create_volundr_router(
         limit_param = [("limit", str(limit))] if limit is not None else []
         if not _fleet_request(request):
             instance = await _notification_target(request, principal)
-            params = list(limit_param)
+            before = None
             if "before" in query:
                 try:
-                    params.append(("before", BookmarkCursor.parse(query["before"]).token()))
+                    before = BookmarkCursor.parse(query["before"])
                 except BookmarkCursorError as exc:
                     raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+            params = [*limit_param, *([("before", before.token())] if before else [])]
             remote = await _bookmark_request(
                 instance, request, principal, method="GET", path="/bookmarks", params=params
             )
             _ensure_remote_success(remote)
             _require_reader(remote, principal, instance)
             payload = _remote_json(remote)
-            if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            try:
+                page = parse_node_page(payload, limit=limit, before=before)
+            except NodePageError as exc:
                 raise HTTPException(
-                    status.HTTP_502_BAD_GATEWAY, "Unexpected Forge bookmark response"
-                )
-            return {
-                **payload,
-                "items": [_with_instance(item, instance) for item in payload["items"]],
-                "instance_id": instance.id,
-            }
+                    status.HTTP_502_BAD_GATEWAY, f"Unexpected Forge bookmark response: {exc}"
+                ) from exc
+            return _relayed(
+                response,
+                principal,
+                {
+                    "items": [_with_instance(item, instance) for _, item in page.items],
+                    "next_before": page.next_before.token() if page.next_before else None,
+                    "instance_id": instance.id,
+                },
+            )
         try:
-            before = decode_fleet_cursor(query["before"]) if "before" in query else None
+            before_cursor = decode_fleet_cursor(query["before"]) if "before" in query else None
         except FleetCursorError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         visible = await _visible_instances(service, principal)
         # A node missing from a before-cursor has no older bookmarks left.
-        instances = [i for i in visible if i.id in before] if before is not None else visible
-        previous = before or {}
+        cursor = before_cursor or FleetCursor({}, None)
+        instances = (
+            [i for i in visible if i.id in cursor.nodes] if before_cursor is not None else visible
+        )
+        asked = {instance.id: cursor.bound_for(instance.id) for instance in instances}
 
         async def ask(instance: RegisteredInstance) -> httpx.Response:
-            position = previous.get(instance.id)
+            position = asked[instance.id]
             params = [*limit_param, *([("before", position.token())] if position else [])]
             return await _bookmark_request(
                 instance, request, principal, method="GET", path="/bookmarks", params=params
@@ -3044,44 +3142,74 @@ def create_volundr_router(
         retry: set[str] = set()
         unsupported: set[str] = set()
         for instance, answer in zip(instances, answers, strict=True):
-            if isinstance(answer, HTTPException) and answer.status_code >= 500:
-                unavailable.add(instance.id)
-                retry.add(instance.id)
-                continue
-            if isinstance(answer, BaseException):
-                raise answer
-            if _is_client_error(answer):
-                _ensure_remote_success(answer)
-            if _route_is_missing(answer):
-                unsupported.add(instance.id)
-                continue
-            if answer.status_code >= 400:
-                unavailable.add(instance.id)
-                retry.add(instance.id)
-                continue
-            if answer.headers.get(BOOKMARK_READER_HEADER) != principal.user_id:
-                # It did not act as the caller: asking again cannot help.
-                unavailable.add(instance.id)
-                continue
+            if not isinstance(answer, Exception) and isinstance(answer, BaseException):
+                raise answer  # cancellation and process control are never one node's fault
+            if isinstance(answer, httpx.Response) and _is_client_error(answer):
+                _ensure_remote_success(answer)  # a request error every node would repeat
             try:
-                page = parse_node_page(answer.json(), limit=limit, before=previous.get(instance.id))
-            except (ValueError, NodePageError) as exc:
-                logger.error("Forge instance %s answered a bad bookmark page: %s", instance.id, exc)
+                outcome = _node_outcome(instance, answer, principal, limit, asked[instance.id])
+            except Exception as exc:  # noqa: BLE001 — one node's fault, named below
+                logger.error("Forge instance %s failed the bookmark list: %s", instance.id, exc)
+                outcome = "retry"
+            if outcome == "unsupported":
+                unsupported.add(instance.id)
+            elif outcome in ("retry", "refused"):
                 unavailable.add(instance.id)
-                retry.add(instance.id)
-                continue
-            pages[instance.id] = NodeBookmarks(
-                [(position, _with_instance(item, instance)) for position, item in page.items],
-                page.next_before,
-            )
+                if outcome == "retry":
+                    retry.add(instance.id)
+            else:
+                pages[instance.id] = outcome
         _set_unavailable(response, unavailable)
-        items, positions = merge_bookmarks(pages, previous=previous, retry=retry, limit=limit)
-        return {
-            "items": items,
-            "next_before": encode_fleet_cursor(positions) if positions else None,
-            "unavailable": sorted(unavailable),
-            "unsupported": sorted(unsupported),
-        }
+        items, next_cursor = merge_bookmarks(
+            pages, asked=asked, previous_last=cursor.last, retry=retry, limit=limit
+        )
+        return _relayed(
+            response,
+            principal,
+            {
+                "items": items,
+                "next_before": encode_fleet_cursor(next_cursor) if next_cursor else None,
+                "unavailable": sorted(unavailable),
+                "unsupported": sorted(unsupported),
+            },
+        )
+
+    def _node_outcome(
+        instance: RegisteredInstance,
+        answer: Any,
+        principal: Principal,
+        limit: int | None,
+        before: BookmarkCursor | None,
+    ) -> NodeBookmarks | str:
+        """One node's part of the fleet list: its page, or how it failed.
+
+        ``retry``: it failed or cannot be verified (asked again next page); ``refused``:
+        it acted as someone else (not asked again); ``unsupported``: an older Forge.
+        """
+        if isinstance(answer, Exception):
+            if isinstance(answer, HTTPException) and answer.status_code < 500:
+                raise answer
+            return "retry"
+        if _route_is_missing(answer):
+            return "unsupported"
+        if _refused_reader(answer):
+            return "refused"
+        if answer.status_code >= 400:
+            return "retry"
+        served_for = _served_reader(answer)
+        if served_for is None:
+            return "retry"  # e.g. a login page: nothing proves who it answered for
+        if served_for != principal.user_id:
+            return "refused"
+        try:
+            page = parse_node_page(answer.json(), limit=limit, before=before)
+        except (ValueError, RecursionError, NodePageError) as exc:
+            logger.error("Forge instance %s answered a bad bookmark page: %s", instance.id, exc)
+            return "retry"
+        return NodeBookmarks(
+            [(position, _with_instance(item, instance)) for position, item in page.items],
+            page.next_before,
+        )
 
     # -- artifact publications (F1/F1n) and host identity (F7): one node at a time --------
 
@@ -4121,21 +4249,26 @@ def create_volundr_router(
         path: str,
         params: list[tuple[str, str]] | None = None,
     ) -> httpx.Response:
-        """One bookmark call to a Forge as the caller; a transport failure is a 502/504."""
+        """One bookmark call to a Forge as the caller; a transport failure is a 502/504.
+
+        Every call asserts the reader (``X-Forge-Bookmark-Reader``); a Forge whose own
+        principal differs refuses before it reads or writes anything.
+        """
+        headers: dict[str, Any] = {BOOKMARK_READER_HEADER: encode_reader(principal.user_id)}
+        if _uses_embedded_transport(instance):
+            # A Forge in this process gets the identity this facade resolved (a
+            # devUserId caller included); a remote one only the bearer.
+            identity = EmbeddedIdentity.of(principal)
+            headers.update(identity.headers)
+            params = [*(params or []), *identity.params]
         try:
             return await _request_remote(
                 instance,
                 request,
                 method=method,
                 path=path,
-                params=params,
-                # A Forge in this process gets the identity this facade resolved (a
-                # devUserId caller included); a remote one only the bearer.
-                extra_headers=(
-                    _principal_identity_headers(principal)
-                    if _uses_embedded_transport(instance)
-                    else None
-                ),
+                params=params or None,
+                extra_headers=headers,
                 embedded_app=embedded_forge_app,
             )
         except httpx.TimeoutException as exc:
@@ -4149,20 +4282,86 @@ def create_volundr_router(
                 f"Forge instance {instance.id} could not be reached ({type(exc).__name__})",
             ) from exc
 
+    def _relayed(response: Response, principal: Principal, payload: Any) -> Any:
+        """A bookmark answer this facade sends on: JSON it can send, naming its reader."""
+        try:
+            json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, "Forge returned a bookmark answer it cannot send on"
+            ) from exc
+        response.headers[BOOKMARK_READER_HEADER] = encode_reader(principal.user_id)
+        return payload
+
     async def _bookmark_owner_call(
         request: Request, principal: Principal, session_id: str, *, method: str, path: str
     ) -> tuple[RegisteredInstance, Any]:
+        _asserted_reader_matches(request, principal)
         instance, _ = await _find_session_owner(
-            service, principal, request, session_id, embedded_app=embedded_forge_app
+            service,
+            principal,
+            request,
+            session_id,
+            embedded_app=embedded_forge_app,
+            embedded_identity=EmbeddedIdentity.of(principal),
         )
-        response = await _bookmark_request(instance, request, principal, method=method, path=path)
-        _ensure_remote_success(response)
-        _require_reader(response, principal, instance)
-        return instance, _remote_json(response)
+        answer = await _bookmark_request(instance, request, principal, method=method, path=path)
+        _ensure_remote_success(answer)
+        _require_reader(answer, principal, instance)
+        return instance, _remote_json(answer)
+
+    async def _bookmark_delete(
+        request: Request, principal: Principal, session_id: str, path: str
+    ) -> tuple[RegisteredInstance, Any]:
+        """DELETE on whichever node holds the session, without needing read access to it.
+
+        Finding the owner through ``GET /sessions/{id}`` needs read access, which a reader
+        who lost it no longer has. A Forge's bookmark DELETE needs only the session to
+        exist (404 otherwise), so the nodes are asked in turn, the remembered owner first.
+        """
+        _asserted_reader_matches(request, principal)
+        selected = request.query_params.get("instance_id")
+        if selected:
+            candidates = [await _resolve_target_instance(service, principal, selected)]
+        elif _local_session_scope(request):
+            candidates = [await _local_session_instance(service, principal, request)]
+        else:
+            candidates = await _visible_instances(service, principal)
+            remembered = session_owners.owner_of(session_id) if session_owners else None
+            candidates.sort(key=lambda instance: instance.id != remembered)
+        unanswered: list[str] = []
+        for instance in candidates:
+            try:
+                answer = await _bookmark_request(
+                    instance, request, principal, method="DELETE", path=path
+                )
+            except HTTPException as exc:
+                if exc.status_code < 500:
+                    raise
+                unanswered.append(instance.id)
+                continue
+            if answer.status_code == status.HTTP_404_NOT_FOUND:
+                continue  # not this node's session (or an older Forge without the route)
+            if _refused_reader(answer):
+                unanswered.append(instance.id)  # it cannot act as the caller at all
+                continue
+            _ensure_remote_success(answer)
+            _require_reader(answer, principal, instance)
+            if session_owners is not None:
+                session_owners.learn([(session_id, instance.id)])
+            return instance, _remote_json(answer)
+        if unanswered:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                f"Session {session_id} was not found on the Forges that acted as the caller; "
+                f"{', '.join(unanswered)} did not answer or could not act as the caller",
+            )
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Session not found: {session_id}")
 
     @router.put("/sessions/{session_id}/bookmarks/{turn_id}")
     async def put_session_bookmark(
         request: Request,
+        response: Response,
         session_id: str = Path(description="Volundr session identifier"),
         turn_id: str = Path(description="The message's conversation row id"),
         principal: Principal = Depends(extract_principal),
@@ -4175,28 +4374,32 @@ def create_volundr_router(
             method="PUT",
             path=f"/sessions/{session_id}/bookmarks/{quote(turn_id, safe='')}",
         )
-        return _with_instance(payload, instance)
+        return _relayed(response, principal, _with_instance(payload, instance))
 
     @router.delete("/sessions/{session_id}/bookmarks/{turn_id}")
     async def delete_session_bookmark(
         request: Request,
+        response: Response,
         session_id: str = Path(description="Volundr session identifier"),
         turn_id: str = Path(description="The bookmark's turn_id"),
         principal: Principal = Depends(extract_principal),
     ) -> dict[str, Any]:
-        """Remove the caller's bookmark on a message (idempotent; ``removed`` says if any)."""
-        instance, payload = await _bookmark_owner_call(
+        """Remove the caller's bookmark on a message (idempotent; ``removed`` says if any).
+
+        Works for a reader who has since lost read access to the session.
+        """
+        instance, payload = await _bookmark_delete(
             request,
             principal,
             session_id,
-            method="DELETE",
-            path=f"/sessions/{session_id}/bookmarks/{quote(turn_id, safe='')}",
+            f"/sessions/{session_id}/bookmarks/{quote(turn_id, safe='')}",
         )
-        return _with_instance(payload, instance)
+        return _relayed(response, principal, _with_instance(payload, instance))
 
     @router.get("/sessions/{session_id}/bookmarks")
     async def list_session_bookmarks(
         request: Request,
+        response: Response,
         session_id: str = Path(description="Volundr session identifier"),
         principal: Principal = Depends(extract_principal),
     ) -> dict[str, Any]:
@@ -4206,10 +4409,14 @@ def create_volundr_router(
         )
         if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Unexpected Forge bookmark response")
-        return {
-            **_with_instance(payload, instance),
-            "items": [_with_instance(item, instance) for item in payload["items"]],
-        }
+        return _relayed(
+            response,
+            principal,
+            {
+                **_with_instance(payload, instance),
+                "items": [_with_instance(item, instance) for item in payload["items"]],
+            },
+        )
 
     @router.patch("/sessions/{session_id}/archive")
     async def archive_session(

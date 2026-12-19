@@ -57,17 +57,23 @@ EVENT_AUDIENCE: dict[EventType, EventAudience] = {
 }
 
 
-def reader_event_visible(data: dict, principal: Principal | None) -> bool:
+def reader_event_visible(
+    data: dict, principal: Principal | None, *, tenant_required: bool = False
+) -> bool:
     """A per-reader hint goes to the identified reader it names, in its tenant only.
 
-    An event that carries a ``tenant_id`` is withheld from a subscriber in another
-    tenant; one without (read-state hints) is matched on the reader id alone.
+    ``tenant_required`` (bookmark hints): when the subscriber has a tenant, the event
+    must name that same tenant; an event naming none is withheld. Otherwise (read-state
+    hints, which carry no tenant) an event that names a tenant is matched on it and one
+    that names none on the reader alone.
     """
     if principal is None or not data.get("owner_id"):
         return False
     if data["owner_id"] != principal.user_id:
         return False
     tenant = data.get("tenant_id")
+    if tenant_required and principal.tenant_id:
+        return tenant == principal.tenant_id
     return not (tenant and principal.tenant_id and tenant != principal.tenant_id)
 
 
@@ -162,7 +168,11 @@ class SessionEventStream:
         if audience is EventAudience.UNATTRIBUTED:
             return principal is None
         if audience is EventAudience.READER:
-            return reader_event_visible(event.data, principal)
+            return reader_event_visible(
+                event.data,
+                principal,
+                tenant_required=event.type is EventType.SESSION_BOOKMARK,
+            )
         if audience is EventAudience.NOTIFICATION:
             return principal is None or notification_visible_to(
                 user_id=principal.user_id,

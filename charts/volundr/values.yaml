@@ -1387,6 +1387,9 @@ config:
   # -- Characters of a bookmarked message kept in its list snapshot (LEX-3516); longer
   # messages are cut and marked excerpt_truncated
   bookmarkExcerptChars: 280
+  # -- Fewest rows a bookmark list reads per query while skipping sessions the reader lost
+  # (bounds queries per page, never the page)
+  bookmarkListScanBatch: 200
   # -- Timeout (seconds) for the runtime-version health probe against a session's runtime
   runtimeHealthTimeoutSeconds: 3.0
   # -- Session downloads, presented files and uploads relayed by Forge (LEX-3349). Bodies
