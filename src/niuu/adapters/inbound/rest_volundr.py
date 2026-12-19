@@ -443,6 +443,10 @@ def _resize_timeout(body: bytes) -> float:
     return max(wait, 0.0) + _RESIZE_ANSWER_MARGIN_SECONDS
 
 
+#: How long the facade waits for a node's MCP reconnect: Forge's own mcp_broker_timeout.
+_MCP_RECONNECT_ANSWER_SECONDS = 600.0
+
+
 def _ensure_remote_success(response: httpx.Response) -> None:
     if response.status_code < 400:
         return
@@ -4588,6 +4592,52 @@ def create_volundr_router(
             extra_headers={"content-type": "application/json"},
             # The kubelet may take as long as the caller's wait_seconds asks for.
             timeout=_resize_timeout(body),
+            embedded_app=embedded_forge_app,
+        )
+        _ensure_remote_success(response)
+        payload = response.json()
+        return _with_instance(payload, instance) if isinstance(payload, dict) else {}
+
+    @router.post("/sessions/{session_id}/mcp/reconnect")
+    async def reconnect_session_mcp(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """Reconnect a session's MCP servers in place (see Forge's route)."""
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        response = await _request_remote(
+            instance,
+            request,
+            method="POST",
+            path=f"/sessions/{session_id}/mcp/reconnect",
+            content_body=await request.body(),
+            extra_headers={"content-type": "application/json"},
+            # The engine dials each server in turn (Skuld's mcp_reconnect_timeout_s each).
+            timeout=_MCP_RECONNECT_ANSWER_SECONDS,
+            embedded_app=embedded_forge_app,
+        )
+        _ensure_remote_success(response)
+        payload = response.json()
+        return _with_instance(payload, instance) if isinstance(payload, dict) else {}
+
+    @router.get("/sessions/{session_id}/mcp")
+    async def get_session_mcp(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """The state of a session's MCP servers as last found (see Forge's route)."""
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        response = await _request_remote(
+            instance,
+            request,
+            method="GET",
+            path=f"/sessions/{session_id}/mcp",
             embedded_app=embedded_forge_app,
         )
         _ensure_remote_success(response)

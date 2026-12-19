@@ -1969,6 +1969,15 @@ class SkuldSettings(BaseSettings):
         gt=0,
         description="Time allowed for a native effort or model change to be acknowledged.",
     )
+    mcp_reconnect_timeout_s: float = Field(
+        default=120.0,
+        gt=0,
+        description=(
+            "Time allowed for the engine to answer the reconnect of one MCP server (Claude "
+            "Code dials it, lists its tools and may retry). A server with no answer by then "
+            "is reported failed, naming this setting, and counted as a cap hit."
+        ),
+    )
     acp_prompt_timeout_s: float = Field(
         default=300.0,
         gt=0,

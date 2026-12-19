@@ -33,9 +33,9 @@ from stat import S_ISREG
 from typing import Any
 
 from niuu.build_info import build_info
-from niuu.cap_telemetry import record_degraded
+from niuu.cap_telemetry import record_cap_hit, record_degraded
 from niuu.domain.reasoning import MODEL_EFFORTS, preferred_effort, validate_effort
-from niuu.ports.cli import CLITransport, TransportCapabilities
+from niuu.ports.cli import CLITransport, McpServerOutcome, TransportCapabilities
 from skuld.agent_usage import AgentUsageTracker
 from skuld.claude_auth import ClaudeAuthMode
 from skuld.claude_permission import (
@@ -46,6 +46,7 @@ from skuld.control_errors import ControlRecoveryError
 from skuld.delivery_errors import DeliveryNotAcceptedError
 from skuld.session_runtime import write_private_file
 from skuld.transports.claude_env import claude_spawn_env
+from skuld.transports.claude_mcp_answers import answers_in, last_outcome
 from skuld.transports.claude_policy import ClaudeToolPolicy
 from skuld.transports.claude_text_order import preceding_tool_text
 from skuld.transports.mcp_config import build_claude_mcp_config, build_claude_mcp_payload
@@ -436,6 +437,7 @@ class TmuxInteractiveTransport(CLITransport):
         native_text_poll_s: float = 0.005,
         reasoning_effort: str = "",
         effort_control_timeout_s: float = 15.0,
+        mcp_reconnect_timeout_s: float = 120.0,
         session_tools: SessionTools | None = None,
         workspace_trust_stable_s: float = 0.5,
         workspace_trust_settle_s: float = 1.0,
@@ -459,6 +461,7 @@ class TmuxInteractiveTransport(CLITransport):
             else ""
         )
         self._effort_control_timeout = effort_control_timeout_s
+        self._mcp_reconnect_timeout = mcp_reconnect_timeout_s
         self._forge_session_id = session_id or "skuld-interactive"
         self._tool_policy = claude_tool_policy
         # A policy is a boundary the node's own mode and agent teams must not widen.
@@ -758,6 +761,7 @@ class TmuxInteractiveTransport(CLITransport):
             # Behind a model gateway the CLI's models are the gateway's, not this catalog.
             set_model=not self._model_gateway_url,
             runtime_options=not self._model_gateway_url,
+            mcp_reconnect=True,
         )
 
     @property
@@ -1555,6 +1559,48 @@ class TmuxInteractiveTransport(CLITransport):
                     "Claude did not acknowledge /model within effort_control_timeout_s; "
                     "raise it if the CLI is slow to answer"
                 ) from exc
+
+    async def reconnect_mcp_servers(self, names: list[str]) -> list[McpServerOutcome]:
+        """Type ``/mcp reconnect <name>`` for each server and read Claude Code's answer.
+
+        The inline command reconnects without the ``/mcp`` menu. One server at a time, so
+        each answer belongs to its server; an answer is new when the screen shows one more
+        (or a different last one) than before the command. A server with no answer within
+        ``mcp_reconnect_timeout_s`` is reported failed, never assumed connected.
+        """
+        if self._turn_active:
+            raise ValueError("Claude is working. Reconnect MCP servers after this turn finishes.")
+        if not self.is_alive:
+            raise RuntimeError("Claude Code is not running in this session")
+        outcomes: list[McpServerOutcome] = []
+        async with self._send_lock:
+            await self._wait_for_repl_ready()
+            for name in names:
+                outcomes.append(await self._reconnect_mcp_server(name))
+        return outcomes
+
+    async def _reconnect_mcp_server(self, name: str) -> McpServerOutcome:
+        before = answers_in(name, await self._capture_pane_text())
+        await self._send_slash_command("mcp", arguments=f"reconnect {name}")
+        try:
+            async with asyncio.timeout(self._mcp_reconnect_timeout):
+                while True:
+                    screen = await self._capture_pane_text()
+                    after = answers_in(name, screen)
+                    if after and after != before:
+                        outcome = last_outcome(name, screen)
+                        if outcome is not None:
+                            return outcome
+                    await asyncio.sleep(self._pane_poll_interval_s)
+        except TimeoutError:
+            message = (
+                f"Claude Code did not answer the reconnect of {name} within "
+                f"{self._mcp_reconnect_timeout:g}s; raise mcp_reconnect_timeout_s if it is slow"
+            )
+            record_cap_hit("mcp_reconnect_timeout_s", message)
+            return McpServerOutcome(
+                name, "failed", f"no answer within {self._mcp_reconnect_timeout:g}s"
+            )
 
     async def send_control(self, subtype: str, **kwargs: object) -> None:
         if not self.is_alive:

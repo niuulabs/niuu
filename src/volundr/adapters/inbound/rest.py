@@ -11,7 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path as FilePath
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal, NoReturn, cast
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
@@ -190,6 +190,11 @@ from volundr.domain.services.forge_session_launch import (
 )
 from volundr.domain.services.permission_auto_approval import (
     evaluate_permission_auto_approval,
+)
+from volundr.domain.services.session_mcp_reconnect import (
+    BrokerCall,
+    McpBrokerError,
+    SessionMcpReconnectService,
 )
 from volundr.domain.services.session_mcp_servers import MCP_SERVERS_KEY
 from volundr.domain.services.session_participants import SessionParticipantService
@@ -665,6 +670,43 @@ class SessionResizeRequest(BaseModel):
         if self.memory is None and self.cpu is None:
             raise ValueError("name a memory or cpu to change")
         return self
+
+
+class McpReconnectRequest(BaseModel):
+    """Request body for ``POST /sessions/{id}/mcp/reconnect``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    servers: list[str] | None = Field(
+        default=None,
+        description="MCP servers to reconnect by name; every server of the session when absent.",
+    )
+
+
+class McpServerState(BaseModel):
+    """One MCP server: a status word, a short reason, when and how it was found."""
+
+    name: str
+    status: str = Field(
+        description=(
+            "connected, failed, needs_auth, disabled, not_found, pending (still dialling), "
+            "queued (reconnects when the next turn starts) or unknown (not checked yet)"
+        )
+    )
+    reason: str = ""
+    checked_at: str | None = Field(default=None, description="When it was found (ISO 8601)")
+    source: str | None = Field(
+        default=None,
+        description=(
+            "How it was found: reconnect (the engine answered), token_check (the session's "
+            "token was refused), credential_refresh (the sign-in could not be renewed) or "
+            "request (no such server). Never a live reading."
+        ),
+    )
+
+
+class McpServersResponse(BaseModel):
+    servers: list[McpServerState]
 
 
 class SessionResizeResponse(BaseModel):
@@ -2654,6 +2696,8 @@ def create_router(
     presented_file_store: PresentedFileStore | None = None,
     guild_membership: GuildMembership | None = None,
     persona_playability: PersonaPlayabilityPort | None = None,
+    mcp_reconnect_factory: Callable[..., SessionMcpReconnectService] | None = None,
+    mcp_broker_timeout: float = 600.0,
 ) -> APIRouter:
     """Create FastAPI router with session, stats, token, repo, and SSE endpoints.
 
@@ -4143,6 +4187,120 @@ def create_router(
             )
             raise HTTPException(status_code=code, detail=str(e))
         return SessionResizeResponse(**result.as_dict())
+
+    async def _mcp_broker_call(
+        session: Session, method: str, segments: tuple[str, ...], body: dict[str, Any] | None
+    ) -> Any:
+        """Call ``/api/<segments>`` on the session's Skuld; a refusal is McpBrokerError."""
+        if not session.chat_endpoint:
+            raise McpBrokerError(409, "The session is not running, so it has no MCP servers")
+        live_session, base_url = await forge.get_session_proxy_target(session.id)
+        url, headers = await _broker_request(live_session, base_url, "api", *segments)
+        # Called only after _mcp_session checked the caller's access, as the room route
+        # stamps owner after its ownership check: the broker reads the role from this.
+        headers[ROOM_ROLE_HEADER] = "owner"
+        try:
+            # The engine may dial and retry each server (mcp_reconnect_timeout_s per server).
+            async with httpx.AsyncClient(timeout=mcp_broker_timeout) as client:
+                response = await client.request(method, url, headers=headers, json=body)
+        except httpx.TimeoutException as exc:
+            raise McpBrokerError(
+                504,
+                f"The session's Skuld did not answer within {mcp_broker_timeout:g}s "
+                "(mcp_broker_timeout); the reconnect may still finish, read GET .../mcp",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise McpBrokerError(
+                502, f"The session's Skuld could not be reached ({type(exc).__name__})"
+            ) from exc
+        if response.status_code >= 400:
+            try:
+                detail = response.json().get("detail")
+            except ValueError:
+                detail = None
+            code = response.status_code if response.status_code in (400, 409, 501) else 502
+            raise McpBrokerError(code, str(detail or f"Skuld answered {response.status_code}"))
+        return response.json()
+
+    mcp_reconnect = (
+        mcp_reconnect_factory(broker=cast(BrokerCall, _mcp_broker_call))
+        if mcp_reconnect_factory is not None
+        else None
+    )
+
+    async def _mcp_session(request: Request, session_id: UUID, action: str) -> Session:
+        if mcp_reconnect is None:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="This Forge was started without MCP reconnect (no integrations service)",
+            )
+        session = await forge.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        try:
+            await forge.ensure_access(session, await _optional_principal(request), action)
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=403, detail=f"Access denied to session {session_id}"
+            ) from None
+        return session
+
+    @router.post(
+        "/sessions/{session_id}/mcp/reconnect",
+        dependencies=[Depends(require_scope(FORGE_SESSION_LIFECYCLE_SCOPE))],
+        response_model=McpServersResponse,
+        responses={
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+            501: {"model": ErrorResponse},
+            502: {"model": ErrorResponse},
+        },
+        tags=["Sessions"],
+    )
+    async def reconnect_session_mcp(
+        request: Request,
+        data: McpReconnectRequest,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> McpServersResponse:
+        """Reconnect a running session's MCP servers in place, keeping its conversation.
+
+        Each integration's sign-in is renewed first; one the provider refuses is reported
+        ``failed`` ("credential expired: sign in to <integration> again") and not
+        reconnected. The rest are reconnected by the session's engine. The answer has one row
+        per server, nothing left out. A session in a turn (Claude Code in a terminal) is
+        refused with 409: reconnect after the turn ends.
+        """
+        session = await _mcp_session(request, session_id, "update")
+        assert mcp_reconnect is not None
+        try:
+            rows = await mcp_reconnect.reconnect(session, data.servers)
+        except McpBrokerError as e:
+            raise HTTPException(status_code=e.status, detail=str(e)) from None
+        return McpServersResponse(servers=[McpServerState(**row) for row in rows])
+
+    @router.get(
+        "/sessions/{session_id}/mcp",
+        response_model=McpServersResponse,
+        responses={403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+        tags=["Sessions"],
+    )
+    async def get_session_mcp(
+        request: Request,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> McpServersResponse:
+        """The state of a running session's MCP servers as last found, with when and how.
+
+        Never a live reading: each row is what the last reconnect (or token check) found, and
+        ``unknown`` for a server not checked since the session started.
+        """
+        session = await _mcp_session(request, session_id, "read")
+        assert mcp_reconnect is not None
+        try:
+            rows = await mcp_reconnect.status(session)
+        except McpBrokerError as e:
+            raise HTTPException(status_code=e.status, detail=str(e)) from None
+        return McpServersResponse(servers=[McpServerState(**row) for row in rows])
 
     @router.post(
         "/sessions/{session_id}/activity",

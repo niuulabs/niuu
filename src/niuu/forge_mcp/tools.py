@@ -152,6 +152,10 @@ class _ResizeSessionArgs(_SessionRef):
         return self
 
 
+class _ReconnectMcpArgs(_SessionRef):
+    servers: list[str] | None = Field(default=None, min_length=1)
+
+
 class _NoArgs(_Args):
     pass
 
@@ -1700,6 +1704,34 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         grant=ForgeMcpGrant.LIFECYCLE,
     ),
     ToolSpec(
+        name="reconnect_mcp",
+        description=(
+            "Reconnect a running session's MCP servers in place, without restarting it or "
+            "losing its conversation: use it when a session's MCP tools stop working. Works on "
+            "any of your sessions, your own included. Each integration's sign-in is renewed "
+            "first. Returns one row per server: name, status (connected, failed, needs_auth, "
+            "disabled, not_found, pending, or queued when the engine reconnects it at the "
+            "next turn) and a short reason. A sign-in the provider refused is failed with "
+            "'credential expired: sign in to <integration> again'; tell the owner. A session "
+            "in a turn (Claude Code in a terminal) is refused: try again after its turn."
+        ),
+        input_schema=_object(
+            {
+                "session_id": _SESSION_ID_SCHEMA,
+                "instance_id": _INSTANCE_ID_SCHEMA,
+                "servers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "Servers to reconnect by name; every server when omitted.",
+                },
+            },
+            required=("session_id",),
+        ),
+        args_model=_ReconnectMcpArgs,
+        grant=ForgeMcpGrant.LIFECYCLE,
+    ),
+    ToolSpec(
         name="start_session",
         description="Start (or resume) a stopped Forge session.",
         input_schema=_object(
@@ -2031,6 +2063,7 @@ class ForgeMcpToolbox:
             "start_session": self._start_session,
             "stop_session": self._stop_session,
             "resize_session": self._resize_session,
+            "reconnect_mcp": self._reconnect_mcp,
         }
 
     @property
@@ -2917,6 +2950,21 @@ class ForgeMcpToolbox:
             args.session_id, body, instance_id=args.instance_id
         )
         return self._ok({"resize": resized})
+
+    async def _reconnect_mcp(self, args: _ReconnectMcpArgs) -> ToolResult:
+        answer = await self._client.reconnect_mcp(
+            args.session_id, args.servers, instance_id=args.instance_id
+        )
+        servers = answer.get("servers") if isinstance(answer, dict) else None
+        return self._ok(
+            {
+                "servers": [
+                    {key: row.get(key) for key in ("name", "status", "reason", "checked_at")}
+                    for row in servers or []
+                    if isinstance(row, dict)
+                ]
+            }
+        )
 
     async def _stop_session(self, args: _SessionRef) -> ToolResult:
         refused = self._refuse_self(args.session_id, "stop_session")

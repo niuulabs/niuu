@@ -129,7 +129,7 @@ key exists.
 |---|---|---|
 | none | `forge:notify`, `forge:session:read`, `forge:session:secret` | `environment`, `notify`, `describe_session`, `find_people`, `ask_person`, `list_notifications`, `list_sessions`, `get_session`, `session_transcript` |
 | `message` | `forge:session:message` | `send_message`, `ask`, `message_status`, `room_post`, and `reply` when the answer goes to a session or a room (see [agent messaging](agent-messaging.md)) |
-| `lifecycle` | `forge:session:lifecycle` | `create_session`, `start_session`, `stop_session`, `resize_session` (raise or lower a running session's memory and CPU without restarting it; see [resizing a session](session-resize.md)). Never delete or archive. |
+| `lifecycle` | `forge:session:lifecycle` | `create_session`, `start_session`, `stop_session`, `resize_session` (raise or lower a running session's memory and CPU without restarting it; see [resizing a session](session-resize.md)), `reconnect_mcp` (reconnect a running session's MCP servers in place; see [reconnecting MCP servers](mcp-reconnect.md)). Never delete or archive. |
 
 ### Creating a session with the full body
 

@@ -112,6 +112,12 @@ class ForgeClient(ABC):
         """``PATCH /sessions/{id}/resources``: change a session's CPU and memory in place."""
 
     @abstractmethod
+    async def reconnect_mcp(
+        self, session_id: str, servers: list[str] | None, *, instance_id: str | None
+    ) -> dict[str, Any]:
+        """``POST /sessions/{id}/mcp/reconnect``: reconnect a session's MCP servers in place."""
+
+    @abstractmethod
     async def submit_notification(
         self,
         session_id: str,

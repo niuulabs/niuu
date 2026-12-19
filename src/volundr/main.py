@@ -206,6 +206,7 @@ from volundr.composition_builders import (  # noqa: F401
     _validate_remote_room_role_config,
     create_integration_repository,
     create_oauth_client_registry,
+    create_oauth_token_refresh_service,
     create_presented_file_store,
     create_project_memory,
     create_project_team_service,
@@ -250,6 +251,7 @@ from volundr.domain.services.resident_runtime import (
 from volundr.domain.services.room_grants import RoomGrantSource
 from volundr.domain.services.secret_requests import SecretRequestService
 from volundr.domain.services.session_events import SessionEventStream
+from volundr.domain.services.session_mcp_reconnect import SessionMcpReconnectService
 from volundr.domain.services.session_members import SessionMembersService
 from volundr.domain.services.session_participants import SessionParticipantService
 from volundr.domain.services.team import TeamService
@@ -2175,6 +2177,17 @@ def create_app(
                 presented_file_store=presented_file_store,
                 guild_membership=guild_membership,
                 persona_playability=persona_playability,
+                mcp_reconnect_factory=partial(
+                    SessionMcpReconnectService,
+                    integrations=integration_repo,
+                    registry=integration_registry,
+                    refresher=create_oauth_token_refresh_service(
+                        integration_repository=integration_repo,
+                        integration_registry=integration_registry,
+                        credential_store=credential_store,
+                        oauth_clients=oauth_clients,
+                    ),
+                ),
             )
             app.include_router(forge_router)
             app.include_router(
