@@ -1,6 +1,8 @@
-"""Row mapping of the bookmark adapter (its SQL runs against real PG in the integration suite)."""
+"""Row mapping and statement flow of the bookmark adapter (its SQL runs on real PG in the
+integration suite, ``tests/integration/volundr/test_session_bookmarks_pg.py``)."""
 
 import json
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -8,10 +10,12 @@ from uuid import uuid4
 import asyncpg
 import pytest
 
+from niuu.domain.bookmark_cursor import BookmarkCursor
 from volundr.adapters.outbound.postgres_session_bookmarks import (
     PostgresSessionBookmarkRepository,
 )
 from volundr.domain.session_bookmarks import (
+    BookmarkChangedError,
     BookmarkSessionGoneError,
     BookmarkSnapshot,
     BookmarkTarget,
@@ -37,34 +41,88 @@ def row(**extra):
     return {**base, **extra}
 
 
-def snap() -> BookmarkTarget:
+def target(excerpt: str = "hi", sender=None) -> BookmarkTarget:
     return BookmarkTarget(
         turn_id="t-1",
         source_turn_id="stored-1",
         snapshot=BookmarkSnapshot(
-            role="user", sender={"kind": "user"}, excerpt="hi", excerpt_truncated=False
+            role="user",
+            sender=sender if sender is not None else {"kind": "user"},
+            excerpt=excerpt,
+            excerpt_truncated=False,
         ),
     )
 
 
 @pytest.fixture
-def pool():
-    return MagicMock(fetchrow=AsyncMock(), fetch=AsyncMock(), execute=AsyncMock())
+def conn():
+    return MagicMock(fetchrow=AsyncMock(), execute=AsyncMock())
 
 
-async def test_add_maps_the_row_and_the_insert_flag(pool):
-    pool.fetchrow.return_value = row(sender=json.dumps({"kind": "user"}), created=True)
-    bookmark, created = await PostgresSessionBookmarkRepository(pool).add(SID, "reader", snap())
-    assert created and bookmark.sender == {"kind": "user"} and bookmark.id == 3
-    args = pool.fetchrow.await_args.args
-    assert args[1:5] == (SID, "reader", "t-1", "stored-1")
-    assert json.loads(args[6]) == {"kind": "user"}
+@pytest.fixture
+def pool(conn):
+    @asynccontextmanager
+    async def acquire():
+        yield conn
+
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    conn.transaction = transaction
+    return MagicMock(acquire=acquire, fetch=AsyncMock(), execute=AsyncMock())
 
 
-async def test_add_for_a_deleted_session_is_typed(pool):
-    pool.fetchrow.side_effect = asyncpg.ForeignKeyViolationError("fk")
+async def test_a_new_bookmark_is_inserted_and_its_log_seq_kept(pool, conn):
+    conn.fetchrow.side_effect = [None, {"id": 3}, row(sender=json.dumps({"kind": "user"}))]
+    bookmark, created = await PostgresSessionBookmarkRepository(pool).add(SID, "reader", target())
+    assert created and bookmark.sender == {"kind": "user"} and bookmark.seq == 9
+    insert = conn.fetchrow.await_args_list[1].args
+    assert insert[1:5] == (SID, "reader", "t-1", "stored-1")
+    conn.execute.assert_awaited_once()  # seq persisted
+
+
+async def test_r1_item11_nul_is_scrubbed_before_insert(pool, conn):
+    conn.fetchrow.side_effect = [None, {"id": 3}, row(seq=None)]
+    await PostgresSessionBookmarkRepository(pool).add(
+        SID, "reader", target(excerpt="a\x00b", sender={"kind": "user", "name": "x\x00y"})
+    )
+    insert = conn.fetchrow.await_args_list[1].args
+    assert "\x00" not in insert[6] and "\\u0000" not in insert[6]
+    assert "\x00" not in insert[7]
+    conn.execute.assert_not_awaited()  # no seq to persist yet
+
+
+async def test_r1_item13_a_repeat_with_a_seq_runs_no_insert(pool, conn):
+    conn.fetchrow.side_effect = [row(stored_seq=9)]
+    bookmark, created = await PostgresSessionBookmarkRepository(pool).add(SID, "reader", target())
+    assert not created and bookmark.seq == 9
+    assert conn.fetchrow.await_count == 1 and conn.execute.await_count == 0
+
+
+async def test_r1_item9_a_repeat_fills_a_seq_the_log_now_has(pool, conn):
+    conn.fetchrow.side_effect = [row(stored_seq=None, seq=11)]
+    bookmark, _ = await PostgresSessionBookmarkRepository(pool).add(SID, "reader", target())
+    assert bookmark.seq == 11
+    assert conn.execute.await_args.args[-1] == 11
+
+
+async def test_a_concurrent_insert_returns_the_stored_row(pool, conn):
+    conn.fetchrow.side_effect = [None, None, row()]
+    _, created = await PostgresSessionBookmarkRepository(pool).add(SID, "reader", target())
+    assert not created
+
+
+async def test_removed_while_added_is_typed(pool, conn):
+    conn.fetchrow.side_effect = [None, None, None]
+    with pytest.raises(BookmarkChangedError):
+        await PostgresSessionBookmarkRepository(pool).add(SID, "reader", target())
+
+
+async def test_add_for_a_deleted_session_is_typed(pool, conn):
+    conn.fetchrow.side_effect = [None, asyncpg.ForeignKeyViolationError("fk")]
     with pytest.raises(BookmarkSessionGoneError):
-        await PostgresSessionBookmarkRepository(pool).add(SID, "reader", snap())
+        await PostgresSessionBookmarkRepository(pool).add(SID, "reader", target())
 
 
 async def test_remove_reports_whether_a_row_went(pool):
@@ -72,9 +130,10 @@ async def test_remove_reports_whether_a_row_went(pool):
     repo = PostgresSessionBookmarkRepository(pool)
     assert await repo.remove(SID, "reader", "t-1") is True
     assert await repo.remove(SID, "reader", "t-1") is False
+    assert pool.execute.await_args.args[1:] == (SID, "reader", "t-1")
 
 
-async def test_lists_map_session_facts(pool):
+async def test_lists_map_session_facts_and_bind_the_keyset(pool):
     pool.fetch.side_effect = [
         [row()],
         [
@@ -88,9 +147,10 @@ async def test_lists_map_session_facts(pool):
         ],
     ]
     repo = PostgresSessionBookmarkRepository(pool)
-    assert [b.turn_id for b in await repo.list_for_session(SID, "reader")] == ["t-1"]
-    listed = await repo.list_for_user("reader", before=None, limit=5)
+    assert [b.message_at for b in await repo.list_for_session(SID, "reader")] == [NOW]
+    position = BookmarkCursor.of(NOW, 4)
+    listed = await repo.list_for_user("reader", before=position, limit=5)
     assert listed[0].project == {"id": "p-1", "role": "worker"} and listed[0].agent_name is None
     assert listed[1].agent_name == "Grace" and listed[1].project is None
-    assert listed[2].project is None
-    assert pool.fetch.await_args.args[1:] == ("reader", None, 5)
+    assert listed[2].project is None and listed[0].message_at == NOW
+    assert pool.fetch.await_args.args[1:] == ("reader", NOW, 4, 5)

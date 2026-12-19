@@ -99,6 +99,7 @@ from volundr.domain.models import (  # noqa: F401
 from volundr.domain.projects import SessionCoordination
 from volundr.domain.push import PushTokenKind
 from volundr.domain.session_bookmarks import (
+    BookmarkCursor,
     BookmarkTarget,
     SessionBookmark,
     SessionBookmarkListing,
@@ -1344,8 +1345,13 @@ class SessionBookmarkRepository(ABC):
         """Bookmark a message; an existing bookmark is kept unchanged.
 
         ``seq`` is read from the session's durable log: the first ``conversation.turn``
-        row whose turn id is ``target.source_turn_id`` (none when the log has no such
-        row). Returns the stored bookmark and whether this call created it.
+        row whose turn id is ``target.source_turn_id`` (none while the log has no such
+        row; a repeat, or a list, fills it once it has). Returns the stored bookmark and
+        whether this call created it.
+
+        Raises:
+            BookmarkSessionGoneError: the session was deleted meanwhile.
+            BookmarkChangedError: the bookmark was removed while it was being added.
         """
 
     @abstractmethod
@@ -1358,12 +1364,12 @@ class SessionBookmarkRepository(ABC):
 
     @abstractmethod
     async def list_for_user(
-        self, user_id: str, *, before: int | None, limit: int | None
+        self, user_id: str, *, before: BookmarkCursor | None, limit: int | None
     ) -> list[SessionBookmarkListing]:
-        """This reader's bookmarks across the instance, newest first.
+        """This reader's bookmarks across the instance, newest first by (created_at, id).
 
-        ``before`` keeps only bookmarks older than that ``id``; ``limit`` bounds the
-        page (``None`` returns every remaining bookmark).
+        ``before`` keeps only bookmarks strictly older than that position; ``limit``
+        bounds the batch (``None`` returns every remaining bookmark).
         """
 
 

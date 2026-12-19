@@ -1,7 +1,10 @@
-"""Message bookmarks (LEX-3516): snapshot, service events and the fleet merge."""
+"""Message bookmarks (LEX-3516): target, service, cursor and the fleet merge."""
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,12 +12,27 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from niuu.adapters.inbound.forge_bookmark_feed import NodeBookmarks, merge_bookmarks
+from niuu.adapters.inbound.forge_bookmark_feed import (
+    FleetCursorError,
+    NodeBookmarks,
+    NodePageError,
+    decode_fleet_cursor,
+    encode_fleet_cursor,
+    merge_bookmarks,
+    parse_node_page,
+)
+from niuu.domain.bookmark_cursor import BIGINT_MAX, BookmarkCursor, BookmarkCursorError
+from niuu.domain.models import Principal
 from volundr.domain.models import EventType
 from volundr.domain.ports import SessionBookmarkRepository
 from volundr.domain.services.session_bookmarks import SessionBookmarkService
-from volundr.domain.services.session_events import EVENT_AUDIENCE, EventAudience
+from volundr.domain.services.session_events import (
+    EVENT_AUDIENCE,
+    EventAudience,
+    reader_event_visible,
+)
 from volundr.domain.session_bookmarks import (
+    BookmarkEmptyError,
     BookmarkInProgressError,
     BookmarkSnapshot,
     BookmarkTargetError,
@@ -22,6 +40,12 @@ from volundr.domain.session_bookmarks import (
     SessionBookmarkListing,
     bookmark_target,
 )
+
+T0 = datetime(2026, 12, 19, 10, tzinfo=UTC)
+
+
+def reader(user: str = "reader-a", tenant: str = "tenant") -> Principal:
+    return Principal(user_id=user, email=f"{user}@example.test", tenant_id=tenant, roles=[])
 
 
 def turn(**overrides):
@@ -41,46 +65,65 @@ def turn(**overrides):
     return {**base, **overrides}
 
 
+async def everything(session_ids: set[UUID]) -> set[UUID]:
+    return set(session_ids)
+
+
 class InMemoryBookmarks(SessionBookmarkRepository):
     """Same contract as the Postgres adapter (its real-PG test checks that one)."""
 
     def __init__(self) -> None:
         self.rows: dict[tuple[UUID, str, str], SessionBookmark] = {}
+        self.sources: dict[tuple[UUID, str, str], str] = {}
         self.next_id = 1
         self.sessions: dict[UUID, str] = {}
         # The durable log's conversation.turn rows: stored turn id -> seq.
         self.log_seqs: dict[str, int] = {}
+        self.clock = T0
+
+    def _with_seq(self, key, row: SessionBookmark) -> SessionBookmark:
+        if row.seq is None and self.sources[key] in self.log_seqs:
+            return row.model_copy(update={"seq": self.log_seqs[self.sources[key]]})
+        return row
 
     async def add(self, session_id, user_id, target):
         key = (session_id, user_id, target.turn_id)
         if key in self.rows:
+            self.rows[key] = self._with_seq(key, self.rows[key])
             return self.rows[key], False
-        row = SessionBookmark(
-            **target.snapshot.model_dump(),
-            id=self.next_id,
-            session_id=session_id,
-            turn_id=target.turn_id,
-            seq=self.log_seqs.get(target.source_turn_id),
-            created_at=datetime(2026, 12, 19, tzinfo=UTC) + timedelta(seconds=self.next_id),
+        self.clock += timedelta(seconds=1)
+        self.sources[key] = target.source_turn_id
+        self.rows[key] = self._with_seq(
+            key,
+            SessionBookmark(
+                **target.snapshot.model_dump(),
+                id=self.next_id,
+                session_id=session_id,
+                turn_id=target.turn_id,
+                created_at=self.clock,
+            ),
         )
         self.next_id += 1
-        self.rows[key] = row
-        return row, True
+        return self.rows[key], True
 
     async def remove(self, session_id, user_id, turn_id):
         return self.rows.pop((session_id, user_id, turn_id), None) is not None
 
     async def list_for_session(self, session_id, user_id):
-        rows = [r for (s, u, _), r in self.rows.items() if s == session_id and u == user_id]
-        return sorted(rows, key=lambda r: r.id, reverse=True)
+        rows = [
+            self._with_seq(k, r)
+            for k, r in self.rows.items()
+            if k[0] == session_id and k[1] == user_id
+        ]
+        return sorted(rows, key=lambda r: r.cursor, reverse=True)
 
     async def list_for_user(self, user_id, *, before, limit):
         rows = sorted(
-            (r for (_, u, _), r in self.rows.items() if u == user_id),
-            key=lambda r: r.id,
+            (self._with_seq(k, r) for k, r in self.rows.items() if k[1] == user_id),
+            key=lambda r: r.cursor,
             reverse=True,
         )
-        rows = [r for r in rows if before is None or r.id < before]
+        rows = [r for r in rows if before is None or r.cursor < before]
         rows = rows if limit is None else rows[:limit]
         return [
             SessionBookmarkListing(
@@ -99,7 +142,7 @@ class TestTarget:
             sender=None,
             excerpt="The fix is in place.",
             excerpt_truncated=False,
-            message_at=datetime(2026, 12, 19, 10, tzinfo=UTC),
+            message_at=T0,
         )
 
     def test_a_projected_fragment_names_its_stored_turn(self):
@@ -109,6 +152,11 @@ class TestTarget:
         )
         assert (target.turn_id, target.source_turn_id) == ("fragment-1", "stored-7")
 
+    def test_r1_item9_present_file_fragment_names_its_stored_turn(self):
+        meta = {"present_file_fragment": {"source_turn_id": "stored-9", "rest": True}}
+        target = bookmark_target(turn(id="pf-1", metadata=meta), excerpt_chars=9)
+        assert target.source_turn_id == "stored-9"
+
     def test_user_row_keeps_sender_and_marks_the_cut(self):
         snap = bookmark_target(
             turn(role="user", content="abcdef", sender={"kind": "user"}, metadata={}),
@@ -117,20 +165,49 @@ class TestTarget:
         assert (snap.excerpt, snap.excerpt_truncated) == ("abcd", True)
         assert snap.sender == {"kind": "user"}
 
-    def test_bad_time_and_missing_content_are_empty_not_errors(self):
-        snap = bookmark_target(turn(content=None, created_at="yesterday"), excerpt_chars=5).snapshot
-        assert (snap.excerpt, snap.message_at) == ("", None)
+    def test_bad_time_is_no_time(self):
+        assert (
+            bookmark_target(turn(created_at="yesterday"), excerpt_chars=5).snapshot.message_at
+            is None
+        )
         assert bookmark_target(turn(created_at=None), excerpt_chars=5).snapshot.message_at is None
 
-    def test_refuses_non_messages_and_unfinished_ones(self):
+    def test_refuses_non_messages(self):
         with pytest.raises(BookmarkTargetError, match="user and assistant"):
             bookmark_target(turn(role="system"), excerpt_chars=5)
-        with pytest.raises(BookmarkInProgressError):
-            bookmark_target(turn(in_progress=True), excerpt_chars=5)
         with pytest.raises(BookmarkTargetError, match="no id"):
             bookmark_target(turn(id=""), excerpt_chars=5)
         with pytest.raises(ValueError, match="bookmark_excerpt_chars"):
             bookmark_target(turn(), excerpt_chars=0)
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"in_progress": True},
+            {"metadata": {"status": "in_progress"}},
+            {"id": "in-progress"},
+            {
+                "id": "fragment-live",
+                "metadata": {
+                    "conversation_timeline": {
+                        "schema": 1,
+                        "seq": 3,
+                        "observed_at": "2026-12-19T10:00:00+00:00",
+                        "source_turn_id": "in-progress",
+                    }
+                },
+            },
+            {"metadata": {"present_file_fragment": {"source_turn_id": "in-progress"}}},
+        ],
+    )
+    def test_r1_item8_unfinished_rows_are_refused(self, overrides):
+        with pytest.raises(BookmarkInProgressError):
+            bookmark_target(turn(**overrides), excerpt_chars=5)
+
+    @pytest.mark.parametrize("content", ["", "   ", None])
+    def test_r1_item14_a_row_without_text_is_refused(self, content):
+        with pytest.raises(BookmarkEmptyError):
+            bookmark_target(turn(content=content, parts=[{"type": "tool_use"}]), excerpt_chars=5)
 
 
 class TestService:
@@ -141,58 +218,116 @@ class TestService:
         service = SessionBookmarkService(repo, broadcaster=broadcaster, excerpt_chars=280)
         return service, repo, broadcaster
 
-    async def test_add_and_remove_publish_once_each_to_the_reader(self, parts):
+    async def test_add_and_remove_publish_a_hint_once_each(self, parts):
         service, repo, broadcaster = parts
         repo.log_seqs["turn-1"] = 42
         sid = uuid4()
-        first = await service.add(sid, "reader-a", turn())
+        first = await service.add(sid, reader(), turn())
         assert first.seq == 42
-        again = await service.add(sid, "reader-a", turn(content="changed"))
+        again = await service.add(sid, reader(), turn(content="changed"))
         assert again == first  # idempotent: the stored bookmark is unchanged
         assert broadcaster.publish.await_count == 1
+        assert await service.remove(sid, reader(), ["turn-1"]) == "turn-1"
+        assert await service.remove(sid, reader(), ["turn-1"]) is None
+        assert broadcaster.publish.await_count == 2
+
+    async def test_r1_item10_the_event_is_a_stateless_hint(self, parts):
+        service, _, broadcaster = parts
+        sid = uuid4()
+        await service.add(sid, reader(), turn())
         event = broadcaster.publish.await_args.args[0]
         assert event.type is EventType.SESSION_BOOKMARK
-        assert event.data["owner_id"] == "reader-a"
-        assert event.data["bookmarked"] is True
-        assert event.data["bookmark"]["turn_id"] == "turn-1"
-        assert await service.remove(sid, "reader-a", "turn-1") is True
-        assert await service.remove(sid, "reader-a", "turn-1") is False
-        assert broadcaster.publish.await_count == 2
-        removed = broadcaster.publish.await_args.args[0].data
-        assert removed == {
+        # Nothing a client could apply out of order: it re-reads the session's list.
+        assert event.data == {
             "session_id": str(sid),
             "owner_id": "reader-a",
+            "tenant_id": "tenant",
             "turn_id": "turn-1",
-            "bookmarked": False,
-            "bookmark": None,
         }
 
-    async def test_reader_scoped_like_read_state(self):
-        assert EVENT_AUDIENCE[EventType.SESSION_BOOKMARK] is EventAudience.READER
+    async def test_r1_item10_overlapping_add_and_remove_converge_on_reread(self, parts):
+        service, repo, broadcaster = parts
+        sid = uuid4()
+        stored = asyncio.Event()
+        original_add = repo.add
+
+        async def slow_add(*args):
+            result = await original_add(*args)
+            stored.set()
+            await asyncio.sleep(0.01)  # the add's hint is published after the remove's
+            return result
+
+        repo.add = slow_add
+        adding = asyncio.create_task(service.add(sid, reader(), turn()))
+        await stored.wait()
+        await service.remove(sid, reader(), ["turn-1"])
+        await adding
+        hints = [call.args[0].data for call in broadcaster.publish.await_args_list]
+        assert len(hints) == 2 and all("bookmarked" not in h for h in hints)
+        # The documented answer to any hint, the re-read, gives the final state.
+        assert await service.list_for_session(sid, "reader-a") == []
+
+    async def test_seq_fills_once_the_log_has_it(self, parts):
+        service, repo, _ = parts
+        sid = uuid4()
+        assert (await service.add(sid, reader(), turn())).seq is None
+        repo.log_seqs["turn-1"] = 7
+        assert (await service.list_for_session(sid, "reader-a"))[0].seq == 7
+        assert (await service.add(sid, reader(), turn())).seq == 7
 
     async def test_pages_newest_first(self, parts):
         service, _, _ = parts
         sid = uuid4()
         for i in range(5):
-            await service.add(sid, "reader-a", turn(id=f"t{i}"))
-        await service.add(sid, "reader-b", turn(id="other"))
-        page = await service.list_for_user("reader-a", before=None, limit=2)
+            await service.add(sid, reader(), turn(id=f"t{i}"))
+        await service.add(sid, reader("reader-b"), turn(id="other"))
+        page = await service.list_for_user("reader-a", before=None, limit=2, readable=everything)
         assert [r.turn_id for r in page.items] == ["t4", "t3"]
-        assert page.next_before == page.items[-1].id
-        page = await service.list_for_user("reader-a", before=page.next_before, limit=2)
+        assert page.next_before == page.items[-1].cursor.token()
+        page = await service.list_for_user(
+            "reader-a",
+            before=BookmarkCursor.parse(page.next_before),
+            limit=2,
+            readable=everything,
+        )
         assert [r.turn_id for r in page.items] == ["t2", "t1"]
-        page = await service.list_for_user("reader-a", before=page.next_before, limit=2)
+        page = await service.list_for_user(
+            "reader-a",
+            before=BookmarkCursor.parse(page.next_before),
+            limit=2,
+            readable=everything,
+        )
         assert [r.turn_id for r in page.items] == ["t0"] and page.next_before is None
-        everything = await service.list_for_user("reader-a", before=None, limit=None)
-        assert len(everything.items) == 5 and everything.next_before is None
-        assert [r.turn_id for r in await service.list_for_session(sid, "reader-b")] == ["other"]
+        whole = await service.list_for_user(
+            "reader-a", before=None, limit=None, readable=everything
+        )
+        assert len(whole.items) == 5 and whole.next_before is None
+
+    async def test_r1_item2_unreadable_sessions_are_skipped_and_pages_stay_full(self, parts):
+        service, _, _ = parts
+        kept, lost = uuid4(), uuid4()
+        for i in range(3):
+            await service.add(kept, reader(), turn(id=f"k{i}"))
+            await service.add(lost, reader(), turn(id=f"l{i}"))
+
+        async def only_kept(session_ids):
+            return session_ids & {kept}
+
+        page = await service.list_for_user("reader-a", before=None, limit=2, readable=only_kept)
+        assert [r.turn_id for r in page.items] == ["k2", "k1"] and page.next_before
+        rest = await service.list_for_user(
+            "reader-a",
+            before=BookmarkCursor.parse(page.next_before),
+            limit=2,
+            readable=only_kept,
+        )
+        assert [r.turn_id for r in rest.items] == ["k0"] and rest.next_before is None
 
     async def test_bad_paging_and_config_raise(self, parts):
         service, repo, _ = parts
-        with pytest.raises(ValueError, match="limit"):
-            await service.list_for_user("r", before=None, limit=0)
-        with pytest.raises(ValueError, match="before"):
-            await service.list_for_user("r", before=0, limit=None)
+        for bad in (0, BIGINT_MAX):
+            with pytest.raises(ValueError, match="limit"):
+                await service.list_for_user("r", before=None, limit=bad, readable=everything)
         with pytest.raises(ValueError, match="bookmark_excerpt_chars"):
             SessionBookmarkService(repo, broadcaster=None, excerpt_chars=0)
 
@@ -200,54 +335,206 @@ class TestService:
         _, repo, _ = parts
         service = SessionBookmarkService(repo, broadcaster=None, excerpt_chars=10)
         sid = uuid4()
-        await service.add(sid, "r", turn())
-        assert await service.remove(sid, "r", "turn-1")
+        await service.add(sid, reader(), turn())
+        assert await service.remove(sid, reader(), ["turn-1"]) == "turn-1"
 
 
-def row(instance, ident, minute):
+class TestReaderAudience:
+    def test_reader_scoped(self):
+        assert EVENT_AUDIENCE[EventType.SESSION_BOOKMARK] is EventAudience.READER
+
+    @pytest.mark.parametrize(
+        ("principal", "visible"),
+        [
+            (reader(), True),
+            (reader("reader-b"), False),
+            (None, False),
+            (reader(tenant="other-tenant"), False),
+            (reader(tenant=""), True),
+        ],
+    )
+    def test_r1_item3_only_the_identified_reader_in_its_tenant(self, principal, visible):
+        data = {"session_id": "s", "owner_id": "reader-a", "tenant_id": "tenant"}
+        assert reader_event_visible(data, principal) is visible
+
+    def test_a_hint_without_tenant_matches_on_the_reader(self):
+        assert reader_event_visible({"owner_id": "reader-a"}, reader(tenant="x"))
+        assert not reader_event_visible({"owner_id": ""}, reader())
+
+
+class TestCursor:
+    def test_round_trip_and_order(self):
+        older = BookmarkCursor.of(T0, 5)
+        newer = BookmarkCursor.of(T0 + timedelta(microseconds=1), 1)
+        assert older < newer and BookmarkCursor.parse(older.token()) == older
+        assert older.created_at == T0 and older.just_above() > older
+
+    @pytest.mark.parametrize(
+        "token",
+        ["", "12", "a:1", "1:b", "-1:1", "1:0", f"1:{BIGINT_MAX + 1}", f"{10**30}:1", 5],
+    )
+    def test_r1_item11_out_of_range_or_malformed_positions_are_refused(self, token):
+        with pytest.raises(BookmarkCursorError):
+            BookmarkCursor.parse(token)
+
+    def test_naive_time_is_refused(self):
+        with pytest.raises(BookmarkCursorError):
+            BookmarkCursor.of(datetime(2026, 1, 1), 1)  # noqa: DTZ001
+
+
+def row(node: str, ident: int, minute: int, second: int = 0) -> dict:
     return {
-        "instance_id": instance,
+        "instance_id": node,
         "id": ident,
-        "created_at": f"2026-12-19T10:{minute:02d}:00+00:00",
+        "created_at": f"2026-12-19T10:{minute:02d}:{second:02d}Z",
     }
+
+
+def page(*rows: dict, next_before: bool = False) -> NodeBookmarks:
+    items = [
+        (
+            parse_node_page({"items": [r], "next_before": None}, limit=None, before=None).items[0][
+                0
+            ],
+            r,
+        )
+        for r in rows
+    ]
+    return NodeBookmarks(items, items[-1][0] if next_before else None)
+
+
+def pos(r: dict) -> BookmarkCursor:
+    return page(r).items[0][0]
+
+
+class TestNodePage:
+    def test_a_valid_page(self):
+        rows = [row("a", 9, 50), row("a", 8, 30)]
+        parsed = parse_node_page(
+            {"items": rows, "next_before": pos(rows[-1]).token()}, limit=2, before=None
+        )
+        assert parsed.next_before == pos(rows[-1]) and len(parsed.items) == 2
+
+    @pytest.mark.parametrize(
+        ("payload", "limit", "before"),
+        [
+            (["not", "a", "dict"], 2, None),
+            ({"next_before": None}, 2, None),
+            ({"items": "x", "next_before": None}, 2, None),
+            ({"items": []}, 2, None),
+            ({"items": ["x"], "next_before": None}, 2, None),
+            (
+                {"items": [{"id": "x", "created_at": "2026-12-19T10:00:00Z"}], "next_before": None},
+                2,
+                None,
+            ),
+            ({"items": [{"id": 1}], "next_before": None}, 2, None),
+            ({"items": [{"id": 1, "created_at": "later"}], "next_before": None}, 2, None),
+            (
+                {"items": [{"id": 1, "created_at": "2026-12-19T10:00:00"}], "next_before": None},
+                2,
+                None,
+            ),
+            ({"items": [row("a", 1, 10), row("a", 2, 20)], "next_before": None}, 2, None),
+            ({"items": [row("a", 1, 10)], "next_before": None}, 2, "before-older"),
+            (
+                {"items": [row("a", 3, 30), row("a", 2, 20), row("a", 1, 10)], "next_before": None},
+                2,
+                None,
+            ),
+            ({"items": [row("a", 1, 10)], "next_before": "bad"}, 1, None),
+            ({"items": [row("a", 1, 10)], "next_before": "1:1"}, 1, None),
+            ({"items": [row("a", 1, 10)], "next_before": "matched"}, 2, None),
+            ({"items": [], "next_before": "1:1"}, 2, None),
+            ({"items": [row("a", 1, 10)], "next_before": "matched"}, None, None),
+        ],
+    )
+    def test_r1_item4_and_item5_contract_breaks_are_refused(self, payload, limit, before):
+        if isinstance(payload, dict) and payload.get("next_before") == "matched":
+            payload = {**payload, "next_before": pos(payload["items"][-1]).token()}
+        position = pos(row("a", 1, 5)) if before == "before-older" else None
+        with pytest.raises(NodePageError):
+            parse_node_page(payload, limit=limit, before=position)
+
+
+class TestFleetCursor:
+    def test_round_trip(self):
+        positions = {"a": BookmarkCursor(5, 2), "b": None}
+        assert decode_fleet_cursor(encode_fleet_cursor(positions)) == positions
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["!!", "e30", base64.urlsafe_b64encode(b"[1]").decode(), "eyIiOm51bGx9"],
+    )
+    def test_malformed(self, raw):
+        with pytest.raises(FleetCursorError):
+            decode_fleet_cursor(raw.rstrip("="))
+
+    def test_r1_item11_out_of_range_positions_are_refused(self):
+        token = base64.urlsafe_b64encode(json.dumps({"a": f"1:{BIGINT_MAX + 1}"}).encode()).decode()
+        with pytest.raises(FleetCursorError):
+            decode_fleet_cursor(token)
 
 
 class TestFleetMerge:
     def test_newest_first_with_per_node_cursors(self):
         pages = {
-            "a": NodeBookmarks([row("a", 9, 50), row("a", 8, 30)], has_more=True),
-            "b": NodeBookmarks([row("b", 4, 40), row("b", 3, 10)], has_more=False),
+            "a": page(row("a", 9, 50), row("a", 8, 30), next_before=True),
+            "b": page(row("b", 4, 40), row("b", 3, 10)),
         }
         items, cursor = merge_bookmarks(pages, previous={}, retry=set(), limit=2)
         assert [(i["instance_id"], i["id"]) for i in items] == [("a", 9), ("b", 4)]
-        assert cursor == {"a": 9, "b": 4}
+        assert cursor == {"a": pos(row("a", 9, 50)), "b": pos(row("b", 4, 40))}
 
-    def test_an_exhausted_node_leaves_the_cursor(self):
+    def test_r1_item5_same_order_as_the_nodes_not_the_id(self):
+        # Node a's ids disagree with its times; the merge follows (created_at, id).
         pages = {
-            "a": NodeBookmarks([row("a", 9, 50)], has_more=False),
-            "b": NodeBookmarks([], has_more=False),
+            "a": page(row("a", 1, 50), row("a", 7, 40)),
+            "b": page(row("b", 2, 45)),
         }
+        items, _ = merge_bookmarks(pages, previous={}, retry=set(), limit=None)
+        assert [i["id"] for i in items] == [1, 2, 7]
+
+    def test_r1_item5_an_untouched_node_keeps_a_boundary(self):
+        pages = {
+            "a": page(row("a", 9, 50), next_before=True),
+            "b": page(row("b", 4, 30)),
+        }
+        items, cursor = merge_bookmarks(pages, previous={}, retry=set(), limit=1)
+        assert [i["id"] for i in items] == [9]
+        # b holds a boundary at its newest row: a later bookmark on b stays out of page 2.
+        assert cursor["b"] == pos(row("b", 4, 30)).just_above()
+        later = pos(row("b", 5, 59))
+        assert not later < cursor["b"] and pos(row("b", 4, 30)) < cursor["b"]
+
+    def test_r1_item12_a_node_whose_page_is_all_taken_but_has_more_stays(self):
+        pages = {"a": page(row("a", 9, 50), row("a", 8, 40), next_before=True)}
+        _, cursor = merge_bookmarks(pages, previous={}, retry=set(), limit=2)
+        assert cursor == {"a": pos(row("a", 8, 40))}
+
+    def test_an_exhausted_or_empty_node_leaves_the_cursor(self):
+        pages = {"a": page(row("a", 9, 50)), "b": NodeBookmarks([], None)}
         items, cursor = merge_bookmarks(pages, previous={}, retry=set(), limit=5)
         assert [i["id"] for i in items] == [9] and cursor is None
 
-    def test_a_node_with_nothing_taken_keeps_its_position(self):
+    def test_a_node_with_nothing_taken_keeps_its_previous_position(self):
         pages = {
-            "a": NodeBookmarks([row("a", 9, 50)], has_more=True),
-            "b": NodeBookmarks([row("b", 4, 10)], has_more=False),
+            "a": page(row("a", 9, 50), next_before=True),
+            "b": page(row("b", 4, 10)),
         }
-        _, cursor = merge_bookmarks(pages, previous={"b": 7, "a": None}, retry=set(), limit=1)
-        assert cursor == {"a": 9, "b": 7}
+        held = BookmarkCursor(1, 1)
+        _, cursor = merge_bookmarks(pages, previous={"b": held}, retry=set(), limit=1)
+        assert cursor["b"] == held
 
     def test_unanswered_nodes_are_retried_from_where_they_were(self):
-        pages = {"a": NodeBookmarks([row("a", 9, 50)], has_more=False)}
-        items, cursor = merge_bookmarks(pages, previous={"down": 12}, retry={"down"}, limit=None)
-        assert len(items) == 1 and cursor == {"down": 12}
+        pages = {"a": page(row("a", 9, 50), row("a", 8, 40), next_before=True)}
+        held = BookmarkCursor(7, 7)
+        items, cursor = merge_bookmarks(pages, previous={"down": held}, retry={"down"}, limit=2)
+        assert len(items) == 2 and cursor == {"a": pos(row("a", 8, 40)), "down": held}
 
-    def test_unparseable_times_sort_last(self):
-        pages = {
-            "a": NodeBookmarks([{"instance_id": "a", "id": 1, "created_at": "?"}], False),
-            "b": NodeBookmarks([{"instance_id": "b", "id": 2}], False),
-            "c": NodeBookmarks([row("c", 3, 1)], False),
-        }
-        items, _ = merge_bookmarks(pages, previous={}, retry=set(), limit=None)
-        assert items[0]["instance_id"] == "c"
+    def test_r1_item5_paging_ends_when_only_unanswering_nodes_are_left(self):
+        pages = {"a": page(row("a", 9, 50))}
+        items, cursor = merge_bookmarks(pages, previous={"down": None}, retry={"down"}, limit=5)
+        assert [i["id"] for i in items] == [9] and cursor is None
+        items, cursor = merge_bookmarks({}, previous={"down": None}, retry={"down"}, limit=5)
+        assert items == [] and cursor is None

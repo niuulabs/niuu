@@ -207,6 +207,12 @@ from volundr.domain.services.permission_auto_approval import (
 from volundr.domain.services.session_bookmarks import SessionBookmarkService
 from volundr.domain.services.session_participants import SessionParticipantService
 from volundr.domain.session_bookmarks import (
+    BIGINT_MAX,
+    BOOKMARK_READER_HEADER,
+    BookmarkChangedError,
+    BookmarkCursor,
+    BookmarkCursorError,
+    BookmarkEmptyError,
     BookmarkInProgressError,
     BookmarkSessionGoneError,
     BookmarkTargetError,
@@ -2308,28 +2314,81 @@ def _register_bookmark_routes(
 
     A message is a row of ``GET /sessions/{id}/conversation``, named by that row's
     ``id`` (the turn id every Lexi client holds per rendered message). Bookmarks are the
-    authenticated reader's own: no route takes a reader id. Changes publish
-    ``session_bookmark`` on ``GET /sessions/stream`` to that reader only.
+    authenticated reader's own: no route takes a reader id, and every answer names the
+    reader it was served for in ``X-Forge-Bookmark-Reader`` so a proxy can verify it
+    acted as its caller. Changes publish the ``session_bookmark`` hint on
+    ``GET /sessions/stream`` to that reader only.
     """
 
-    async def reader(request: Request, session_id: UUID) -> Principal:
+    async def identified(request: Request, response: Response) -> Principal:
         principal = await optional_principal(request, strict=True)
         if principal is None:
             raise HTTPException(status_code=401, detail="Reader identity is required")
+        response.headers[BOOKMARK_READER_HEADER] = principal.user_id
+        return principal
+
+    async def existing(session_id: UUID) -> Session:
         session = await forge.get_session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        return session
+
+    async def readable_session(request: Request, response: Response, session_id: UUID):
+        principal = await identified(request, response)
+        session = await existing(session_id)
         try:
             await forge.ensure_access(session, principal, "read")
         except SessionAccessDeniedError:
             raise HTTPException(status_code=403, detail="Access denied") from None
-        return principal
+        return principal, session
+
+    def checked_turn_id(turn_id: str) -> str:
+        if "\x00" in turn_id:
+            raise HTTPException(status_code=422, detail="turn_id must not contain NUL")
+        return turn_id
+
+    async def conversation_row(
+        request: Request, response: Response, session: Session, turn_id: str
+    ) -> dict:
+        """The conversation row ``turn_id`` names (a completion id resolves to its row).
+
+        A stopped session is read from the shallow per-seq cache; a running one asks its
+        broker for that one row. Missing: 404 from the conversation reader.
+        """
+        reading = {
+            "request": request,
+            "response": response,
+            "session_id": session.id,
+            "detail": "shallow",
+            "limit": 0,
+            "before": 0,
+            "after": -1,
+            "max_bytes": 0,
+            "after_id": None,
+            "history_protocol": 0,
+            "cursor": None,
+            "part_paging": False,
+            "tail": 0,
+            "since_turn": None,
+        }
+        if session.chat_endpoint:
+            return (await get_conversation(**reading, turn_id=turn_id))["turn"]
+        listing = await get_conversation(**reading, turn_id=None)
+        turns = listing.get("turns") if isinstance(listing, dict) else None
+        turn = resolve_timeline_turn(turns if isinstance(turns, list) else [], turn_id)
+        if turn is None:
+            raise HTTPException(404, "History item no longer exists in this projection")
+        return turn
 
     @router.put(
         "/sessions/{session_id}/bookmarks/{turn_id}",
         response_model=SessionBookmark,
         tags=["Sessions"],
-        responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+        responses={
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
     )
     async def put_session_bookmark(
         request: Request,
@@ -2342,8 +2401,9 @@ def _register_bookmark_routes(
         The snapshot (role, sender, excerpt, the message's own time, its log ``seq``)
         is read here from the session's conversation, so the caller sends no body. An
         id the conversation does not hold, or a row that is not a user or assistant
-        message, is 404; a message still being written is 409. Bookmarking an already
-        bookmarked message returns the existing bookmark unchanged. The returned
+        message, is 404; a message still being written is 409; a row with no text (a
+        tool-only step) is 422. Bookmarking an already bookmarked message returns the
+        existing bookmark (filling ``seq`` if the log has it now). The returned
         ``turn_id`` is the row's id (a completion id resolves to its row's id).
 
         ```
@@ -2351,31 +2411,15 @@ def _register_bookmark_routes(
           "$FORGE/api/v1/forge/sessions/$SESSION/bookmarks/$TURN_ID"
         ```
         """
-        principal = await reader(request, session_id)
-        item = await get_conversation(
-            request=request,
-            response=response,
-            session_id=session_id,
-            detail="shallow",
-            limit=0,
-            before=0,
-            after=-1,
-            max_bytes=0,
-            after_id=None,
-            history_protocol=0,
-            cursor=None,
-            turn_id=turn_id,
-            part_paging=False,
-            tail=0,
-            since_turn=None,
-        )
+        principal, session = await readable_session(request, response, session_id)
+        turn = await conversation_row(request, response, session, checked_turn_id(turn_id))
         try:
-            return await bookmarks.add(session_id, principal.user_id, item["turn"])
-        except BookmarkInProgressError as exc:
+            return await bookmarks.add(session_id, principal, turn)
+        except (BookmarkInProgressError, BookmarkChangedError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
-        except BookmarkTargetError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from None
-        except BookmarkSessionGoneError as exc:
+        except BookmarkEmptyError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except (BookmarkTargetError, BookmarkSessionGoneError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
 
     @router.delete(
@@ -2385,21 +2429,48 @@ def _register_bookmark_routes(
     )
     async def delete_session_bookmark(
         request: Request,
+        response: Response,
         session_id: UUID = Path(description="Unique session identifier"),
         turn_id: str = Path(min_length=1, description="The bookmark's turn_id"),
     ) -> dict[str, Any]:
         """Remove the reader's bookmark on one message. Idempotent.
 
-        ``removed`` says whether a bookmark existed. 404 only when the session does not.
+        Removing one's own bookmark needs no read access to the session any more (a
+        reader who lost it can still clean up). The stored ``turn_id`` always works,
+        whatever the transcript says now; a completion id the reader may still resolve
+        removes the row it resolves to, as PUT stored it. ``removed`` says whether a
+        bookmark existed, and ``turn_id`` is the one removed. 404 only when the session
+        does not exist.
 
         ```
         curl -X DELETE -H "Authorization: Bearer $TOKEN" \\
           "$FORGE/api/v1/forge/sessions/$SESSION/bookmarks/$TURN_ID"
         ```
         """
-        principal = await reader(request, session_id)
-        removed = await bookmarks.remove(session_id, principal.user_id, turn_id)
-        return {"session_id": str(session_id), "turn_id": turn_id, "removed": removed}
+        principal = await identified(request, response)
+        session = await existing(session_id)
+        removed = await bookmarks.remove(session_id, principal, [checked_turn_id(turn_id)])
+        if removed is None:
+            alias = await _alias_of(request, response, session, principal, turn_id)
+            if alias is not None:
+                removed = await bookmarks.remove(session_id, principal, [alias])
+        return {
+            "session_id": str(session_id),
+            "turn_id": removed or turn_id,
+            "removed": removed is not None,
+        }
+
+    async def _alias_of(
+        request: Request, response: Response, session: Session, principal: Principal, turn_id: str
+    ) -> str | None:
+        """The row a completion id resolves to, when the reader may still read the session."""
+        try:
+            await forge.ensure_access(session, principal, "read")
+            row_id = str((await conversation_row(request, response, session, turn_id))["id"])
+        except (SessionAccessDeniedError, HTTPException):
+            # Not readable, or not in the transcript now: only the stored id can match.
+            return None
+        return row_id if row_id != turn_id else None
 
     @router.get(
         "/sessions/{session_id}/bookmarks",
@@ -2408,6 +2479,7 @@ def _register_bookmark_routes(
     )
     async def list_session_bookmarks(
         request: Request,
+        response: Response,
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict[str, Any]:
         """The reader's bookmarks in one session, newest first.
@@ -2417,7 +2489,7 @@ def _register_bookmark_routes(
           "$FORGE/api/v1/forge/sessions/$SESSION/bookmarks"
         ```
         """
-        principal = await reader(request, session_id)
+        principal, _ = await readable_session(request, response, session_id)
         items = await bookmarks.list_for_session(session_id, principal.user_id)
         return {
             "session_id": str(session_id),
@@ -2427,26 +2499,49 @@ def _register_bookmark_routes(
     @router.get("/bookmarks", response_model=SessionBookmarkPage, tags=["Sessions"])
     async def list_bookmarks(
         request: Request,
-        before: int | None = Query(
-            None, ge=1, description="Return bookmarks older than this id (from next_before)"
+        response: Response,
+        before: str | None = Query(
+            None, description="Return bookmarks older than this position (from next_before)"
         ),
         limit: int | None = Query(
-            None, ge=1, description="Page size; omitted returns every remaining bookmark"
+            None,
+            ge=1,
+            lt=BIGINT_MAX,
+            description="Page size; omitted returns every remaining bookmark",
         ),
     ) -> SessionBookmarkPage:
         """The reader's bookmarks across this Forge's sessions, newest first.
 
-        Each row carries the session's name, persona (``agent_name``) and project. The
-        Niuu host's ``GET /bookmarks?all_instances=true`` merges every Forge's list.
+        Only sessions the reader may read now are listed. Each row carries the
+        session's name, persona (``agent_name``) and project. The Niuu host's
+        ``GET /bookmarks?all_instances=true`` merges every Forge's list.
 
         ```
         curl -H "Authorization: Bearer $TOKEN" "$FORGE/api/v1/forge/bookmarks?limit=50"
         ```
         """
-        principal = await optional_principal(request, strict=True)
-        if principal is None:
-            raise HTTPException(status_code=401, detail="Reader identity is required")
-        return await bookmarks.list_for_user(principal.user_id, before=before, limit=limit)
+        principal = await identified(request, response)
+        try:
+            position = BookmarkCursor.parse(before) if before is not None else None
+        except BookmarkCursorError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        async def readable(session_ids: set[UUID]) -> set[UUID]:
+            allowed: set[UUID] = set()
+            for session_id in session_ids:
+                session = await forge.get_session(session_id)
+                if session is None:
+                    continue
+                try:
+                    await forge.ensure_access(session, principal, "read")
+                except SessionAccessDeniedError:
+                    continue
+                allowed.add(session_id)
+            return allowed
+
+        return await bookmarks.list_for_user(
+            principal.user_id, before=position, limit=limit, readable=readable
+        )
 
 
 def create_router(

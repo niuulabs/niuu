@@ -20,7 +20,7 @@ from volundr.adapters.inbound.rest import create_router
 from volundr.domain.models import GitSource, Session, SessionStatus
 from volundr.domain.services.session import SessionService
 from volundr.domain.services.session_bookmarks import SessionBookmarkService
-from volundr.domain.session_bookmarks import BookmarkSessionGoneError
+from volundr.domain.session_bookmarks import BookmarkChangedError, BookmarkSessionGoneError
 
 TIMELINE = {"schema": 1, "observed_at": "2026-12-19T10:00:00+00:00"}
 TURNS = [
@@ -38,11 +38,17 @@ TURNS = [
         "content": "Fixed. " + "x" * 400,
         "created_at": "2026-12-19T10:00:00+00:00",
         "metadata": {
-            "conversation_timeline": {**TIMELINE, "seq": 9, "source_turn_id": "stored-a-1"}
+            "conversation_timeline": {
+                **TIMELINE,
+                "seq": 9,
+                "source_turn_id": "stored-a-1",
+                "source_turn_terminal": True,
+            }
         },
     },
     {"id": "sys-1", "role": "system", "content": "Connected", "metadata": {}},
     {"id": "live-1", "role": "assistant", "content": "Working", "in_progress": True},
+    {"id": "tools-1", "role": "assistant", "content": "", "parts": [{"type": "tool_use"}]},
 ]
 
 
@@ -100,6 +106,7 @@ def forge():
                 authz=authz,
                 broadcaster=broadcaster,
                 bookmarks=bookmarks,
+                transcripts=transcripts,
                 app=app,
             )
 
@@ -120,6 +127,7 @@ def bookmark_events(f) -> list:
 def test_put_fills_the_snapshot_from_the_conversation_and_is_idempotent(forge):
     response = forge.client.put(path(forge, "a-1"))
     assert response.status_code == 200
+    assert response.headers["X-Forge-Bookmark-Reader"] == "reader-a"
     body = response.json()
     assert body["turn_id"] == "a-1" and body["seq"] == 12 and body["role"] == "assistant"
     assert body["excerpt"] == ("Fixed. " + "x" * 400)[:280] and body["excerpt_truncated"]
@@ -129,7 +137,18 @@ def test_put_fills_the_snapshot_from_the_conversation_and_is_idempotent(forge):
     assert again.status_code == 200 and again.json() == body
     events = bookmark_events(forge)
     assert len(events) == 1  # the repeat changed nothing
-    assert events[0].data["owner_id"] == "reader-a" and events[0].data["bookmarked"]
+    assert events[0].data == {
+        "session_id": str(forge.session.id),
+        "owner_id": "reader-a",
+        "tenant_id": "tenant",
+        "turn_id": "a-1",
+    }
+
+
+def test_r1_item13_a_stopped_session_reads_the_shallow_cache(forge):
+    forge.client.put(path(forge, "a-1"))
+    transcripts = forge.transcripts
+    assert transcripts.shallow.await_count == 1 and transcripts.full.await_count == 0
 
 
 def test_user_message_keeps_its_sender(forge):
@@ -141,17 +160,34 @@ def test_user_message_keeps_its_sender(forge):
 def test_list_newest_first_and_delete_is_idempotent_and_announced(forge):
     forge.client.put(path(forge, "u-1"))
     forge.client.put(path(forge, "a-1"))
-    listed = forge.client.get(path(forge)).json()
-    assert [item["turn_id"] for item in listed["items"]] == ["a-1", "u-1"]
-    assert listed["session_id"] == str(forge.session.id)
+    listed = forge.client.get(path(forge))
+    assert [item["turn_id"] for item in listed.json()["items"]] == ["a-1", "u-1"]
+    assert listed.headers["X-Forge-Bookmark-Reader"] == "reader-a"
     first = forge.client.delete(path(forge, "a-1"))
     assert first.status_code == 200 and first.json()["removed"] is True
+    assert first.headers["X-Forge-Bookmark-Reader"] == "reader-a"
     second = forge.client.delete(path(forge, "a-1"))
     assert second.status_code == 200 and second.json()["removed"] is False
-    events = bookmark_events(forge)
-    assert [e.data["bookmarked"] for e in events] == [True, True, False]
-    assert events[-1].data["turn_id"] == "a-1"
+    assert [e.data["turn_id"] for e in bookmark_events(forge)] == ["u-1", "a-1", "a-1"]
     assert [i["turn_id"] for i in forge.client.get(path(forge)).json()["items"]] == ["u-1"]
+
+
+def test_r1_item7_delete_resolves_a_completion_id_like_put(forge):
+    added = forge.client.put(path(forge, "stored-a-1")).json()
+    assert added["turn_id"] == "a-1"
+    removed = forge.client.delete(path(forge, "stored-a-1")).json()
+    assert removed == {"session_id": str(forge.session.id), "turn_id": "a-1", "removed": True}
+
+
+def test_r1_item7_delete_by_stored_id_needs_no_transcript(forge):
+    forge.client.put(path(forge, "a-1"))
+    forge.transcripts.shallow.side_effect = RuntimeError("archive unavailable")
+    forge.transcripts.full.side_effect = RuntimeError("archive unavailable")
+    removed = forge.client.delete(path(forge, "a-1"))
+    assert removed.status_code == 200 and removed.json()["removed"] is True
+    # An unknown id with no transcript to resolve it is simply not bookmarked.
+    other = forge.client.delete(path(forge, "never-bookmarked"))
+    assert other.status_code == 200 and other.json()["removed"] is False
 
 
 def test_foreign_or_non_message_rows_are_404_and_announce_nothing(forge):
@@ -168,45 +204,86 @@ def test_in_progress_message_is_409(forge):
     assert bookmark_events(forge) == []
 
 
-def test_session_deleted_meanwhile_is_404(forge):
-    with patch.object(
-        SessionBookmarkService, "add", new=AsyncMock(side_effect=BookmarkSessionGoneError("gone"))
-    ):
-        response = forge.client.put(path(forge, "a-1"))
-    assert response.status_code == 404
+def test_r1_item14_a_tool_only_row_is_422(forge):
+    response = forge.client.put(path(forge, "tools-1"))
+    assert response.status_code == 422 and "no text" in response.json()["detail"]
 
 
-def test_readers_are_isolated(forge):
+def test_r1_item11_a_nul_turn_id_is_422(forge):
+    assert forge.client.put(path(forge, "a%00b")).status_code == 422
+    assert forge.client.delete(path(forge, "a%00b")).status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [(BookmarkSessionGoneError("gone"), 404), (BookmarkChangedError("removed"), 409)],
+)
+def test_races_with_delete_are_typed(forge, error, status):
+    with patch.object(SessionBookmarkService, "add", new=AsyncMock(side_effect=error)):
+        assert forge.client.put(path(forge, "a-1")).status_code == status
+
+
+def test_r1_item1_readers_are_isolated(forge):
     forge.client.put(path(forge, "a-1"))
     forge.identity.return_value = principal("reader-b")
     assert forge.client.get(path(forge)).json()["items"] == []
-    assert forge.client.delete(path(forge, "a-1")).json()["removed"] is False
+    gone = forge.client.delete(path(forge, "a-1"))
+    assert gone.json()["removed"] is False
+    assert gone.headers["X-Forge-Bookmark-Reader"] == "reader-b"
     assert forge.client.get("/api/v1/forge/bookmarks").json()["items"] == []
     forge.identity.return_value = principal("reader-a")
     assert len(forge.client.get(path(forge)).json()["items"]) == 1
+
+
+def test_r1_item2_lost_access_hides_the_list_but_delete_still_works(forge):
+    forge.client.put(path(forge, "a-1"))
+    forge.authz.is_allowed.return_value = False
+    assert forge.client.get("/api/v1/forge/bookmarks").json()["items"] == []
+    assert forge.client.get(path(forge)).status_code == 403
+    removed = forge.client.delete(path(forge, "a-1"))
+    assert removed.status_code == 200 and removed.json()["removed"] is True
 
 
 def test_instance_list_pages_newest_first(forge):
     forge.bookmarks.sessions[forge.session.id] = "bookmarks"
     forge.client.put(path(forge, "u-1"))
     forge.client.put(path(forge, "a-1"))
-    page = forge.client.get("/api/v1/forge/bookmarks", params={"limit": 1}).json()
+    page = forge.client.get("/api/v1/forge/bookmarks", params={"limit": 1})
+    assert page.headers["X-Forge-Bookmark-Reader"] == "reader-a"
+    page = page.json()
     assert [i["turn_id"] for i in page["items"]] == ["a-1"]
     assert page["items"][0]["session_name"] == "bookmarks"
+    assert page["items"][0]["message_at"] == "2026-12-19T10:00:00Z"
     rest = forge.client.get(
         "/api/v1/forge/bookmarks", params={"limit": 1, "before": page["next_before"]}
     ).json()
     assert [i["turn_id"] for i in rest["items"]] == ["u-1"] and rest["next_before"] is None
-    assert forge.client.get("/api/v1/forge/bookmarks", params={"limit": 0}).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"limit": 0},
+        {"limit": 2**63 - 1},
+        {"before": "nope"},
+        {"before": f"1:{2**63}"},
+    ],
+)
+def test_r1_item11_paging_bounds_are_422(forge, params):
+    assert forge.client.get("/api/v1/forge/bookmarks", params=params).status_code == 422
 
 
 @pytest.mark.parametrize(
     ("method", "suffix"),
     [("put", "a-1"), ("delete", "a-1"), ("get", "")],
 )
-def test_missing_session_and_denied_access(forge, method, suffix):
+def test_missing_session_is_404(forge, method, suffix):
     other = f"/api/v1/forge/sessions/{uuid4()}/bookmarks" + (f"/{suffix}" if suffix else "")
     assert getattr(forge.client, method)(other).status_code == 404
+
+
+@pytest.mark.parametrize(("method", "suffix"), [("put", "a-1"), ("get", "")])
+def test_denied_access_is_403(forge, method, suffix):
     forge.authz.is_allowed.return_value = False
     assert getattr(forge.client, method)(path(forge, suffix)).status_code == 403
 
