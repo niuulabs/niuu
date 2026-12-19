@@ -166,6 +166,7 @@ def build_forge_app(
     projects: bool = False,
     project_members: Any = None,
     no_notifications: bool = False,
+    router_kwargs: dict[str, Any] | None = None,
     **service_kwargs: Any,
 ):
     """The Forge app slice. ``tokens=None`` builds one; pass ``False`` for none."""
@@ -226,6 +227,7 @@ def build_forge_app(
             session_participant_service=participants,
             presented_file_store=presented_file_store,
             project_service=project_service,
+            **(router_kwargs or {}),
         )
     )
     if presented_file_store is not None:

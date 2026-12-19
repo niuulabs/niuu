@@ -55,6 +55,7 @@ from skuld.event_log import FORGE_SESSIONS_PATH
 from skuld.file_routes import register_file_routes
 from skuld.forge_mcp.routes import register_forge_mcp_routes
 from skuld.harness_control import HarnessControl, HarnessControlError
+from skuld.mcp_reconnect import McpReconnectError, McpReconnector
 from skuld.memory_mcp.routes import register_memory_mcp_routes
 from skuld.path_security import (
     UnsafePathError,
@@ -95,6 +96,7 @@ class _BrokerProxy:
 
 broker = _BrokerProxy()
 harness_control = HarnessControl(lambda: _broker_getter())
+mcp_reconnector = McpReconnector()
 
 
 def bind_broker(getter: Callable[[], Any], log_buffer: deque[dict]) -> None:
@@ -926,6 +928,35 @@ async def send_slash_command(body: _SlashCommandRequest) -> dict[str, str]:
     if not name.startswith("/"):
         name = f"/{name}"
     return {"status": "sent", "command": name}
+
+
+class _McpReconnectRequest(BaseModel):
+    servers: list[str] | None = Field(
+        default=None, description="Servers to reconnect by name; every server when absent."
+    )
+
+
+@app.post("/api/mcp/reconnect")
+async def reconnect_mcp(body: _McpReconnectRequest) -> dict[str, Any]:
+    """Reconnect the session's MCP servers in place; one row per server, nothing silent.
+
+    Each row is ``{name, status, reason, checked_at, source}`` (see ``skuld.mcp_reconnect``).
+    """
+    try:
+        rows = await mcp_reconnector.reconnect(
+            broker._transport, broker._effective_mcp_servers(), body.servers
+        )
+    except McpReconnectError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"servers": rows}
+
+
+@app.get("/api/mcp/status")
+async def mcp_status() -> dict[str, Any]:
+    """The last state found per MCP server, with when and how; never a live reading."""
+    return {"servers": mcp_reconnector.status(broker._effective_mcp_servers())}
 
 
 @app.post("/api/claude/hooks", dependencies=_LOOPBACK_GUARD)

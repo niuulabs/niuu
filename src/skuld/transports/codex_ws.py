@@ -43,7 +43,7 @@ from niuu.adapters.cli.runtime import (
 )
 from niuu.domain.reasoning import MODEL_EFFORTS, normalize_effort, validate_effort
 from niuu.domain.transcript_reducer import TOOL_ENDED_AT
-from niuu.ports.cli import CLITransport, TransportCapabilities
+from niuu.ports.cli import CLITransport, McpServerOutcome, TransportCapabilities
 from skuld.codex_auth import CodexAuthProviderError, CodexAuthProviderPort, HostCodexAuthProvider
 from skuld.tool_images import image_payloads
 from skuld.transports.codex import (
@@ -3374,7 +3374,22 @@ class CodexWebSocketTransport(CLITransport):
             mcp_set_servers=False,
             permission_requests=True,
             slash_commands=True,
+            mcp_reconnect=True,
         )
+
+    async def reconnect_mcp_servers(self, names: list[str]) -> list[McpServerOutcome]:
+        """Ask the app-server to reload its MCP servers (``config/mcpServer/reload``).
+
+        Codex applies the reload to a loaded thread when that thread's next turn starts, so
+        each server is reported ``queued`` with exactly that, never ``connected``.
+        """
+        if not self._ws:
+            raise RuntimeError("Codex is not running in this session")
+        await self._send_rpc("config/mcpServer/reload", {})
+        return [
+            McpServerOutcome(name, "queued", "Codex reconnects it when the next turn starts")
+            for name in names
+        ]
 
     async def _emit_user_consumed(
         self,

@@ -134,6 +134,10 @@ ROUTE_POLICIES: tuple[RoutePolicy, ...] = (
     # Raise or lower a running session's CPU and memory in place: any session of the same
     # owner, its own included (the container is resized without a restart).
     RoutePolicy("PATCH", f"{_S}/resources", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.OWNED),
+    # Reconnect a running session's MCP servers in place (sign-ins renewed first), and read
+    # the state each reconnect found: any session of the same owner, its own included.
+    RoutePolicy("POST", f"{_S}/mcp/reconnect", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.OWNED),
+    RoutePolicy("GET", f"{_S}/mcp", _READ, Binding.OWNED),
     # Session-bound writes: the session's own record only.
     RoutePolicy("POST", f"{_S}/log", FORGE_NOTIFY_SCOPE, Binding.OWN),
     RoutePolicy("POST", f"{_S}/activity", FORGE_NOTIFY_SCOPE, Binding.OWN),

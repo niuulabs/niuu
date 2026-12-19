@@ -154,6 +154,28 @@ class FakeClient(ForgeClient):
         self._record("resize_session", (session_id, body, instance_id))
         return {"state": "applied", "container": "skuld", "requested": {"memory": "8Gi"}}
 
+    async def reconnect_mcp(self, session_id, servers, *, instance_id):
+        self._record("reconnect_mcp", (session_id, servers, instance_id))
+        return {
+            "servers": [
+                {
+                    "name": "linear",
+                    "status": "connected",
+                    "reason": "",
+                    "checked_at": "2026-12-19T13:00:00+00:00",
+                    "source": "reconnect",
+                },
+                {
+                    "name": "github",
+                    "status": "failed",
+                    "reason": "credential expired: sign in to GitHub again (Integrations settings)",
+                    "checked_at": "2026-12-19T13:00:00+00:00",
+                    "source": "credential_refresh",
+                },
+            ],
+            "instance_id": "i1",
+        }
+
     async def submit_notification(self, session_id, draft, *, idempotency_key, instance_id):
         self._record("submit_notification", (session_id, draft, idempotency_key, instance_id))
         return {"id": "nid-feed", "seq": 12, "session_id": session_id, "source": "agent"}
@@ -367,6 +389,7 @@ class TestToolList:
             "start_session",
             "stop_session",
             "resize_session",
+            "reconnect_mcp",
         }
         for tool in tools:
             assert tool["inputSchema"]["type"] == "object"
@@ -545,6 +568,7 @@ class TestGrants:
             ("start_session", {"session_id": PEER}, "lifecycle"),
             ("stop_session", {"session_id": PEER}, "lifecycle"),
             ("resize_session", {"session_id": PEER, "memory": "8Gi"}, "lifecycle"),
+            ("reconnect_mcp", {"session_id": PEER}, "lifecycle"),
         ],
     )
     async def test_missing_grant_is_an_explained_error(self, tool, arguments, grant) -> None:
@@ -746,6 +770,38 @@ class TestGrants:
         client.fail = ForgeApiError("Kubernetes reports the resize Infeasible", status=409)
         result = await toolbox.call("resize_session", {"session_id": PEER, "memory": "900Gi"})
         assert result.is_error and "Infeasible" in result.text
+
+    async def test_reconnect_mcp_answers_one_short_row_per_server(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call("reconnect_mcp", {"session_id": PEER})
+        assert not result.is_error, result.text
+        assert client.calls[-1] == ("reconnect_mcp", (PEER, None, None))
+        rows = result.structured["servers"]
+        assert [(r["name"], r["status"]) for r in rows] == [
+            ("linear", "connected"),
+            ("github", "failed"),
+        ]
+        assert rows[1]["reason"].startswith("credential expired: sign in to GitHub again")
+        # Phone-readable: name, status word, short reason and when; nothing else.
+        assert set(rows[0]) == {"name", "status", "reason", "checked_at"}
+
+    async def test_reconnect_mcp_names_servers_and_may_reconnect_its_own(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call(
+            "reconnect_mcp", {"session_id": SELF, "servers": ["linear"], "instance_id": "i1"}
+        )
+        assert not result.is_error
+        assert client.calls[-1] == ("reconnect_mcp", (SELF, ["linear"], "i1"))
+        empty = await toolbox.call("reconnect_mcp", {"session_id": PEER, "servers": []})
+        assert empty.is_error
+
+    async def test_reconnect_mcp_shows_a_refusal_with_its_reason(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        client.fail = ForgeApiError(
+            "Claude is working. Reconnect MCP servers after this turn finishes.", status=409
+        )
+        result = await toolbox.call("reconnect_mcp", {"session_id": PEER})
+        assert result.is_error and "after this turn" in result.text
 
     async def test_create_session_project_membership_choices(self) -> None:
         toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)

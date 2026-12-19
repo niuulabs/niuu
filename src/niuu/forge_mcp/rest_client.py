@@ -222,6 +222,18 @@ class RestForgeClient(ForgeClient):
             timeout_s=max(self._timeout_s, float(body.get("wait_seconds", 0)) + 15.0),
         )
 
+    async def reconnect_mcp(
+        self, session_id: str, servers: list[str] | None, *, instance_id: str | None
+    ) -> dict[str, Any]:
+        return await self._object(
+            "POST",
+            f"/sessions/{quote(session_id)}/mcp/reconnect",
+            params=self._instance_params(instance_id),
+            json={} if servers is None else {"servers": servers},
+            # The engine dials each server in turn; Forge waits up to its mcp_broker_timeout.
+            timeout_s=max(self._timeout_s, 600.0),
+        )
+
     async def submit_notification(
         self,
         session_id: str,

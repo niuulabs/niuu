@@ -39,7 +39,7 @@ from claude_agent_sdk.types import (
 )
 
 from niuu.adapters.cli.runtime import filter_cli_event as _filter_event
-from niuu.ports.cli import CLITransport, TransportCapabilities
+from niuu.ports.cli import CLITransport, McpServerOutcome, TransportCapabilities
 from skuld.claude_auth import ClaudeAuthMode
 from skuld.claude_permission import (
     DEFAULT_CLAUDE_PERMISSION_MODE,
@@ -47,6 +47,7 @@ from skuld.claude_permission import (
 )
 from skuld.slash_commands import build_slash_command_catalog, compose_slash_command_text
 from skuld.transports.claude_env import claude_spawn_env
+from skuld.transports.claude_mcp_answers import status_outcome
 from skuld.transports.claude_policy import ClaudeToolPolicy
 from skuld.transports.claude_text_identity import ClaudeTextIdentity
 from skuld.transports.mcp_config import (
@@ -405,7 +406,22 @@ class SDKTransport(CLITransport):
             # session launched without a prompt would otherwise read as provisioning forever.
             announces_ready=False,
             send_runs_turn=True,
+            mcp_reconnect=True,
         )
+
+    async def reconnect_mcp_servers(self, names: list[str]) -> list[McpServerOutcome]:
+        """Claude Code's own ``mcp_reconnect`` for each server, then its live status."""
+        client = self._client
+        if client is None:
+            raise RuntimeError("Claude Code is not running in this session")
+        errors: dict[str, str] = {}
+        for name in names:
+            try:
+                await client.reconnect_mcp_server(name)
+            except Exception as exc:  # the CLI's refusal is the server's reason
+                errors[name] = str(exc) or type(exc).__name__
+        status = await client.get_mcp_status()
+        return [status_outcome(name, status, errors.get(name)) for name in names]
 
     @property
     def session_id(self) -> str | None:
