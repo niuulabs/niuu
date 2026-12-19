@@ -553,6 +553,26 @@ class TestRbacTemplate:
         for cluster_role in cluster_roles:
             assert self._secret_verbs(cluster_role) == []
 
+    def test_roles_let_forge_resize_a_session_pod_in_place_and_nothing_wider(self):
+        """PATCH /sessions/{id}/resources patches pods/resize, and reads the container's use
+        from the metrics API before a decrease: those verbs, in the Role and the ClusterRole."""
+        documents = self._render_rbac()
+        roles = [doc for doc in documents if doc.get("kind") in ("Role", "ClusterRole")]
+        granting = [
+            doc
+            for doc in roles
+            if any(
+                rule["resources"] == ["pods/resize"] and rule["verbs"] == ["patch"]
+                for rule in doc.get("rules", [])
+            )
+        ]
+        assert {doc["kind"] for doc in granting} == {"Role", "ClusterRole"}
+        for doc in granting:
+            metrics = [r for r in doc["rules"] if r.get("apiGroups") == ["metrics.k8s.io"]]
+            assert metrics == [
+                {"apiGroups": ["metrics.k8s.io"], "resources": ["pods"], "verbs": ["get"]}
+            ]
+
     def test_namespaced_role_grants_secret_writes_for_execution_credentials(self):
         documents = self._render_rbac("--set", "workflowExecutionCredentials.enabled=true")
         role = next(

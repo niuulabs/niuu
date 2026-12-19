@@ -430,6 +430,19 @@ _PRESENTED_TOO_LARGE = (
 )
 
 
+#: Seconds past the caller's wait_seconds that the facade waits for the node's answer.
+_RESIZE_ANSWER_MARGIN_SECONDS = 20.0
+
+
+def _resize_timeout(body: bytes) -> float:
+    """How long to wait for a node's resize answer: the caller's wait, plus the margin."""
+    try:
+        wait = float(json.loads(body or b"{}").get("wait_seconds", 10.0))
+    except (ValueError, TypeError, AttributeError):
+        wait = 10.0
+    return max(wait, 0.0) + _RESIZE_ANSWER_MARGIN_SECONDS
+
+
 def _ensure_remote_success(response: httpx.Response) -> None:
     if response.status_code < 400:
         return
@@ -4549,6 +4562,32 @@ def create_volundr_router(
             request,
             method="POST",
             path=f"/sessions/{session_id}/stop",
+            embedded_app=embedded_forge_app,
+        )
+        _ensure_remote_success(response)
+        payload = response.json()
+        return _with_instance(payload, instance) if isinstance(payload, dict) else {}
+
+    @router.patch("/sessions/{session_id}/resources")
+    async def resize_session(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """Resize a session's CPU and memory on the node that runs it (see Forge's route)."""
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        body = await request.body()
+        response = await _request_remote(
+            instance,
+            request,
+            method="PATCH",
+            path=f"/sessions/{session_id}/resources",
+            content_body=body,
+            extra_headers={"content-type": "application/json"},
+            # The kubelet may take as long as the caller's wait_seconds asks for.
+            timeout=_resize_timeout(body),
             embedded_app=embedded_forge_app,
         )
         _ensure_remote_success(response)

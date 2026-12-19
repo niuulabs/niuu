@@ -138,6 +138,20 @@ class _SessionRef(_Args):
         return _uuid_text(value)
 
 
+class _ResizeSessionArgs(_SessionRef):
+    memory: str | None = Field(default=None, min_length=1)
+    cpu: str | None = Field(default=None, min_length=1)
+    allow_decrease: bool = False
+    allow_restart: bool = False
+    wait_seconds: float = Field(default=10.0, ge=0)
+
+    @model_validator(mode="after")
+    def _names_something(self) -> _ResizeSessionArgs:
+        if self.memory is None and self.cpu is None:
+            raise ValueError("name a memory or cpu to change")
+        return self
+
+
 class _NoArgs(_Args):
     pass
 
@@ -1643,6 +1657,49 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         grant=ForgeMcpGrant.LIFECYCLE,
     ),
     ToolSpec(
+        name="resize_session",
+        description=(
+            "Change a running session's memory (and optionally CPU) in place, without "
+            "restarting it: use it when a session runs out of memory. Works on any of your "
+            "sessions, your own included. Give the size with its unit (memory 8Gi, cpu 2 or "
+            "500m); the session keeps it when started again. Returns the pod's own state: "
+            "applied, or in_progress when the kubelet had not finished (read the session "
+            "again). A node that cannot fit the size, a decrease without allow_decrease, a "
+            "restart you did not allow and a runtime with no pod (a Mac-host session) are "
+            "refused with the reason; the session is left as it was."
+        ),
+        input_schema=_object(
+            {
+                "session_id": _SESSION_ID_SCHEMA,
+                "instance_id": _INSTANCE_ID_SCHEMA,
+                "memory": {
+                    "type": "string",
+                    "description": "New memory for the session's container, e.g. 8Gi.",
+                },
+                "cpu": {"type": "string", "description": "New CPU, e.g. 2, 1.5 or 500m."},
+                "allow_decrease": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow a size below the current one (memory: only when "
+                    "its measured use fits the new size).",
+                },
+                "allow_restart": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow a resize that restarts the container.",
+                },
+                "wait_seconds": {
+                    "type": "number",
+                    "default": 10,
+                    "description": "How long to wait for the kubelet; 0 answers at once.",
+                },
+            },
+            required=("session_id",),
+        ),
+        args_model=_ResizeSessionArgs,
+        grant=ForgeMcpGrant.LIFECYCLE,
+    ),
+    ToolSpec(
         name="start_session",
         description="Start (or resume) a stopped Forge session.",
         input_schema=_object(
@@ -1973,6 +2030,7 @@ class ForgeMcpToolbox:
             "create_session": self._create_session,
             "start_session": self._start_session,
             "stop_session": self._stop_session,
+            "resize_session": self._resize_session,
         }
 
     @property
@@ -2844,6 +2902,21 @@ class ForgeMcpToolbox:
     async def _start_session(self, args: _SessionRef) -> ToolResult:
         started = await self._client.start_session(args.session_id, instance_id=args.instance_id)
         return self._ok({"session": _session_summary(started)})
+
+    async def _resize_session(self, args: _ResizeSessionArgs) -> ToolResult:
+        body: dict[str, Any] = {
+            "allow_decrease": args.allow_decrease,
+            "allow_restart": args.allow_restart,
+            "wait_seconds": args.wait_seconds,
+        }
+        for key in ("memory", "cpu"):
+            value = getattr(args, key)
+            if value is not None:
+                body[key] = value
+        resized = await self._client.resize_session(
+            args.session_id, body, instance_id=args.instance_id
+        )
+        return self._ok({"resize": resized})
 
     async def _stop_session(self, args: _SessionRef) -> ToolResult:
         refused = self._refuse_self(args.session_id, "stop_session")

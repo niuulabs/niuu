@@ -75,6 +75,7 @@ class RestForgeClient(ForgeClient):
         *,
         params: dict[str, str] | None = None,
         json: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         client = await self._http_client()
         try:
@@ -84,7 +85,7 @@ class RestForgeClient(ForgeClient):
                 params=params or None,
                 json=json,
                 headers=self._headers or None,
-                timeout=self._timeout_s,
+                timeout=self._timeout_s if timeout_s is None else timeout_s,
             )
         except httpx.RequestError as exc:
             raise ForgeApiError(f"{type(exc).__name__}: {exc}") from exc
@@ -207,6 +208,18 @@ class RestForgeClient(ForgeClient):
             "POST",
             f"/sessions/{quote(session_id)}/stop",
             params=self._instance_params(instance_id),
+        )
+
+    async def resize_session(
+        self, session_id: str, body: dict[str, Any], *, instance_id: str | None
+    ) -> dict[str, Any]:
+        return await self._object(
+            "PATCH",
+            f"/sessions/{quote(session_id)}/resources",
+            params=self._instance_params(instance_id),
+            json=body,
+            # Forge may wait that long for the kubelet; the call waits for its answer.
+            timeout_s=max(self._timeout_s, float(body.get("wait_seconds", 0)) + 15.0),
         )
 
     async def submit_notification(

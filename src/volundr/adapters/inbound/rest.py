@@ -209,6 +209,11 @@ from volundr.domain.session_read_state import (
     SessionReadStateChange,
     SessionReadStateConflictError,
 )
+from volundr.domain.session_resize import (
+    ResizeNotSupportedError,
+    ResizeRefusedError,
+    ResizeRequest,
+)
 from volundr.domain.session_runtimes import SessionRuntimeOffer
 from volundr.domain.session_startup import SessionStartup
 from volundr.domain.team import TEAM_KEY, TEAM_MEMBER_KEY
@@ -626,6 +631,54 @@ class ForgeMcpSessionOptions(BaseModel):
             "and notifying need no grant. They persist across restarts."
         ),
     )
+
+
+class SessionResizeRequest(BaseModel):
+    """Request body for ``PATCH /sessions/{id}/resources``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    memory: str | None = Field(
+        default=None,
+        description="New memory for the session's container, with its unit: 8Gi, 512Mi.",
+    )
+    cpu: str | None = Field(default=None, description="New CPU: cores (2, 1.5) or 500m.")
+    allow_decrease: bool = Field(
+        default=False,
+        description=(
+            "Allow a size below the current one. A memory decrease is still refused unless "
+            "the container's measured use fits the new size."
+        ),
+    )
+    allow_restart: bool = Field(
+        default=False,
+        description="Allow a resize whose container resizePolicy restarts the container.",
+    )
+    wait_seconds: float = Field(
+        default=10.0,
+        ge=0,
+        description="How long to wait for the kubelet to take the change; 0 answers at once.",
+    )
+
+    @model_validator(mode="after")
+    def _names_something(self) -> "SessionResizeRequest":
+        if self.memory is None and self.cpu is None:
+            raise ValueError("name a memory or cpu to change")
+        return self
+
+
+class SessionResizeResponse(BaseModel):
+    """The pod's own answer to a resize."""
+
+    state: str = Field(description="applied, in_progress, or stored (the session is not running)")
+    container: str
+    previous: dict[str, str] = Field(default_factory=dict, description="Size before the resize")
+    requested: dict[str, str] = Field(default_factory=dict, description="Size asked for")
+    allocated: dict[str, str] = Field(
+        default_factory=dict, description="Size the kubelet reports the container has now"
+    )
+    restarted: bool = Field(description="Whether the container restarted during the resize")
+    message: str
 
 
 class ForgeMcpGrantsUpdate(BaseModel):
@@ -4025,6 +4078,71 @@ def create_router(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=str(e),
             )
+
+    @router.patch(
+        "/sessions/{session_id}/resources",
+        dependencies=[Depends(require_scope(FORGE_SESSION_LIFECYCLE_SCOPE))],
+        response_model=SessionResizeResponse,
+        responses={
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+        tags=["Sessions"],
+    )
+    async def resize_session(
+        request: Request,
+        data: SessionResizeRequest,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> SessionResizeResponse:
+        """Change a session's CPU and memory, in place while it runs.
+
+        A running session's container is resized through Kubernetes' pod resize: the pod and
+        the session keep running, and the answer is the pod's own state (``applied``, or
+        ``in_progress`` when the kubelet had not finished). The new size is kept on the
+        session, so a later start has it. A session that is not running only keeps it
+        (``stored``). A node that cannot fit the size (``deferred``, ``infeasible``), a
+        decrease without ``allow_decrease`` and a runtime with no pod to resize are refused
+        with the reason, and the pod is left as it was.
+        """
+        principal = await _optional_principal(request)
+        try:
+            result = await forge.resize_session(
+                session_id,
+                ResizeRequest(
+                    memory=data.memory,
+                    cpu=data.cpu,
+                    allow_decrease=data.allow_decrease,
+                    allow_restart=data.allow_restart,
+                    wait_seconds=data.wait_seconds,
+                ),
+                principal=principal,
+            )
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to session {session_id}",
+            )
+        except SessionNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+        except SessionStateError as e:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+        except ResizeNotSupportedError as e:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
+        except ResizeRefusedError as e:
+            # The pod's own refusals (the node cannot take it) conflict with its state; a
+            # request that cannot be done as sent is unprocessable.
+            code = (
+                status.HTTP_409_CONFLICT
+                if e.state in ("deferred", "infeasible")
+                else status.HTTP_422_UNPROCESSABLE_CONTENT
+            )
+            raise HTTPException(status_code=code, detail=str(e))
+        return SessionResizeResponse(**result.as_dict())
 
     @router.post(
         "/sessions/{session_id}/activity",

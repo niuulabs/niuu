@@ -31,6 +31,7 @@ from volundr.domain.services.session import (
 from volundr.domain.services.session_mcp_servers import MCP_SERVERS_KEY
 from volundr.domain.session_broker import broker_base_url
 from volundr.domain.session_connections import without_resolved_connections
+from volundr.domain.session_resize import ResizeRequest, ResizeResult
 from volundr.domain.workflow_session import (
     PERSONA_DEFINITION_KEY,
     PERSONA_NAME_KEY,
@@ -870,6 +871,15 @@ class ForgeService:
                 await self._end_member(member, principal, unit_running=False)
             return stopped
         return await self._session_service.stop_session(session_id, principal=principal)
+
+    async def resize_session(
+        self,
+        session_id: UUID,
+        request: ResizeRequest,
+        *,
+        principal: Principal | None = None,
+    ) -> ResizeResult:
+        return await self._session_service.resize_session(session_id, request, principal=principal)
 
     async def update_activity(
         self,
