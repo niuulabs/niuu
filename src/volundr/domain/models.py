@@ -139,6 +139,8 @@ class EventType(StrEnum):
     PR_CREATED = "pr_created"
     PR_MERGED = "pr_merged"
     SESSION_READ_STATE = "session_read_state"
+    # A reader added or removed a message bookmark (reader-scoped, like read state).
+    SESSION_BOOKMARK = "session_bookmark"
     SESSION_ACTIVITY = "session_activity"
     SESSION_NEEDS_INPUT = "session_needs_input"
     # A new Forge notification (owner-scoped: only its owner or an admin receives it).

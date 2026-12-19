@@ -591,7 +591,7 @@ subscription like any other session route; with identity configured, an
 unauthenticated subscriber gets `401`. `heartbeat` reaches every subscriber.
 `stats_updated` also reaches every subscriber, but its figures cover only the
 sessions that subscriber may list, the same figures `GET /stats` returns to it.
-`session_read_state` reaches only the reader it names. `pr_merged`
+`session_read_state` and `session_bookmark` reach only the reader they name. `pr_merged`
 names no session, so it is only delivered when the deployment runs without
 identity. Session-scoped payloads carry `owner_id` and `tenant_id`.
 
@@ -613,6 +613,8 @@ Documented session-stream events:
 - `pr_created`
 - `pr_merged`
 - `session_notification` (owner-scoped; see "Session notifications" below)
+- `session_read_state` and `session_bookmark` (reader-scoped; see
+  `docs/forge-session-bookmarks.md` for the bookmark payload)
 
 Important real-world event:
 

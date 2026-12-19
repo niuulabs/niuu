@@ -39,6 +39,7 @@ from niuu.adapters.inbound.attachment_proxy import (
 )
 from niuu.adapters.inbound.auth import extract_principal, presented_session_claims
 from niuu.adapters.inbound.auth_context import presents_scoped_credential
+from niuu.adapters.inbound.forge_bookmark_feed import NodeBookmarks, merge_bookmarks
 from niuu.adapters.inbound.forge_notification_feed import (
     FEEDLESS_INSTANCES_HEADER,
     CursorError,
@@ -2911,6 +2912,83 @@ def create_volundr_router(
             "instances": states,
         }
 
+    @router.get("/bookmarks")
+    async def list_bookmarks(
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """The caller's message bookmarks, newest first (LEX-3516).
+
+        One node's list, or with ``all_instances=true`` every visible node's merged
+        newest first. Paged with ``limit`` and the opaque ``before`` cursor from
+        ``next_before``. A node that does not answer is listed in ``unavailable``
+        (and kept in the cursor, so the next page asks it again); a node without the
+        bookmark routes (an older Forge) is listed in ``unsupported``.
+
+        ```
+        curl -H "Authorization: Bearer $TOKEN" \\
+          "$NIUU/api/v1/forge/bookmarks?all_instances=true&limit=50"
+        ```
+        """
+        query = request.query_params
+        limit = _optional_limit(query.get("limit"))
+        if not _fleet_request(request):
+            instance = await _notification_target(request, principal)
+            remote = await _proxy_to(instance, request, method="GET", path="/bookmarks")
+            payload = _remote_json(remote)
+            if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY, "Unexpected Forge bookmark response"
+                )
+            return {
+                **payload,
+                "items": [_with_instance(item, instance) for item in payload["items"]],
+                "instance_id": instance.id,
+            }
+        try:
+            before = decode_cursor(query["before"]) if "before" in query else None
+        except CursorError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        visible = await _visible_instances(service, principal)
+        # A node missing from a before-cursor has no older bookmarks left.
+        instances = [i for i in visible if i.id in before] if before is not None else visible
+        previous = before or {}
+        base = _forward_params(request, drop=_FLEET_SELECTORS | {"before"})
+
+        def params_for(instance: RegisteredInstance) -> list[tuple[str, str]]:
+            position = previous.get(instance.id)
+            return base if position is None else [*base, ("before", str(position))]
+
+        responses, unavailable = await _fan_out(
+            instances, request, method="GET", path="/bookmarks", params_for=params_for
+        )
+        pages: dict[str, NodeBookmarks] = {}
+        unsupported: set[str] = set()
+        by_id = {instance.id: instance for instance in instances}
+        for instance_id, result in responses.items():
+            if _is_client_error(result):
+                _ensure_remote_success(result)
+            if _route_is_missing(result):
+                unsupported.add(instance_id)
+                continue
+            payload = _remote_json(result) if result.status_code < 400 else None
+            if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+                unavailable.add(instance_id)
+                continue
+            pages[instance_id] = NodeBookmarks(
+                items=[_with_instance(item, by_id[instance_id]) for item in payload["items"]],
+                has_more=payload.get("next_before") is not None,
+            )
+        _set_unavailable(response, unavailable)
+        items, positions = merge_bookmarks(pages, previous=previous, retry=unavailable, limit=limit)
+        return {
+            "items": items,
+            "next_before": encode_cursor(positions) if positions else None,
+            "unavailable": sorted(unavailable),
+            "unsupported": sorted(unsupported),
+        }
+
     # -- artifact publications (F1/F1n) and host identity (F7): one node at a time --------
 
     async def _artifact_read(request: Request, principal: Principal, path: str) -> dict[str, Any]:
@@ -3937,6 +4015,71 @@ def create_volundr_router(
         )
         _ensure_remote_success(response)
         return response.json()
+
+    # -- Message bookmarks (LEX-3516): per reader, on the Forge that owns the session ----
+
+    async def _bookmark_owner_call(
+        request: Request, principal: Principal, session_id: str, *, method: str, path: str
+    ) -> tuple[RegisteredInstance, Any]:
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        response = await _request_remote(
+            instance, request, method=method, path=path, embedded_app=embedded_forge_app
+        )
+        _ensure_remote_success(response)
+        return instance, _remote_json(response)
+
+    @router.put("/sessions/{session_id}/bookmarks/{turn_id}")
+    async def put_session_bookmark(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        turn_id: str = Path(description="The message's conversation row id"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """Bookmark a message for the caller, on the session's own Forge (idempotent)."""
+        instance, payload = await _bookmark_owner_call(
+            request,
+            principal,
+            session_id,
+            method="PUT",
+            path=f"/sessions/{session_id}/bookmarks/{quote(turn_id, safe='')}",
+        )
+        return _with_instance(payload, instance)
+
+    @router.delete("/sessions/{session_id}/bookmarks/{turn_id}")
+    async def delete_session_bookmark(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        turn_id: str = Path(description="The bookmark's turn_id"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """Remove the caller's bookmark on a message (idempotent; ``removed`` says if any)."""
+        instance, payload = await _bookmark_owner_call(
+            request,
+            principal,
+            session_id,
+            method="DELETE",
+            path=f"/sessions/{session_id}/bookmarks/{quote(turn_id, safe='')}",
+        )
+        return _with_instance(payload, instance)
+
+    @router.get("/sessions/{session_id}/bookmarks")
+    async def list_session_bookmarks(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """The caller's bookmarks in one session, newest first."""
+        instance, payload = await _bookmark_owner_call(
+            request, principal, session_id, method="GET", path=f"/sessions/{session_id}/bookmarks"
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Unexpected Forge bookmark response")
+        return {
+            **_with_instance(payload, instance),
+            "items": [_with_instance(item, instance) for item in payload["items"]],
+        }
 
     @router.patch("/sessions/{session_id}/archive")
     async def archive_session(

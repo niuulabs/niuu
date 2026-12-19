@@ -50,6 +50,7 @@ EVENT_AUDIENCE: dict[EventType, EventAudience] = {
     EventType.CHRONICLE_EVENT: EventAudience.SESSION,
     EventType.PR_CREATED: EventAudience.SESSION,
     EventType.SESSION_READ_STATE: EventAudience.READER,
+    EventType.SESSION_BOOKMARK: EventAudience.READER,
     EventType.PR_MERGED: EventAudience.UNATTRIBUTED,
     EventType.SESSION_NOTIFICATION: EventAudience.NOTIFICATION,
 }

@@ -98,6 +98,11 @@ from volundr.domain.models import (  # noqa: F401
 )
 from volundr.domain.projects import SessionCoordination
 from volundr.domain.push import PushTokenKind
+from volundr.domain.session_bookmarks import (
+    BookmarkTarget,
+    SessionBookmark,
+    SessionBookmarkListing,
+)
 from volundr.domain.session_icons import SessionIconImages
 from volundr.domain.session_participants import ParticipantRole, SessionParticipant
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
@@ -1327,6 +1332,39 @@ class SessionEventRepository(ABC):
     @abstractmethod
     async def delete_by_session(self, session_id: UUID) -> int:
         """Delete all events for a session. Returns count deleted."""
+
+
+class SessionBookmarkRepository(ABC):
+    """One reader's bookmarks on session messages (LEX-3516); a session's go with it."""
+
+    @abstractmethod
+    async def add(
+        self, session_id: UUID, user_id: str, target: BookmarkTarget
+    ) -> tuple[SessionBookmark, bool]:
+        """Bookmark a message; an existing bookmark is kept unchanged.
+
+        ``seq`` is read from the session's durable log: the first ``conversation.turn``
+        row whose turn id is ``target.source_turn_id`` (none when the log has no such
+        row). Returns the stored bookmark and whether this call created it.
+        """
+
+    @abstractmethod
+    async def remove(self, session_id: UUID, user_id: str, turn_id: str) -> bool:
+        """Remove a bookmark; returns whether one existed."""
+
+    @abstractmethod
+    async def list_for_session(self, session_id: UUID, user_id: str) -> list[SessionBookmark]:
+        """This reader's bookmarks in one session, newest first."""
+
+    @abstractmethod
+    async def list_for_user(
+        self, user_id: str, *, before: int | None, limit: int | None
+    ) -> list[SessionBookmarkListing]:
+        """This reader's bookmarks across the instance, newest first.
+
+        ``before`` keeps only bookmarks older than that ``id``; ``limit`` bounds the
+        page (``None`` returns every remaining bookmark).
+        """
 
 
 class SessionEventLogRepository(ABC):

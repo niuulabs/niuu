@@ -140,6 +140,19 @@ class TestSessionEventStream:
         assert await _received(stream, T1_ADMIN) == [hint]
         assert await _received(stream, ALICE) == []
 
+    async def test_bookmark_change_goes_only_to_its_reader(self, sessions):
+        change = _event(
+            EventType.SESSION_BOOKMARK,
+            session_id="alice-s",
+            owner_id="root",
+            turn_id="t-1",
+            bookmarked=False,
+            bookmark=None,
+        )
+        stream = _stream(_FiniteBroadcaster([change]), sessions)
+        assert await _received(stream, T1_ADMIN) == [change]
+        assert await _received(stream, ALICE) == []
+
     async def test_notification_goes_to_its_owner_and_tenant_admin_only(self, sessions):
         session_bound = _event(
             EventType.SESSION_NOTIFICATION,

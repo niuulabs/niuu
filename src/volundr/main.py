@@ -126,6 +126,9 @@ from volundr.adapters.outbound.postgres_questions import PostgresQuestionReposit
 from volundr.adapters.outbound.postgres_resident_runtimes import (
     PostgresResidentRuntimeRepository,
 )
+from volundr.adapters.outbound.postgres_session_bookmarks import (
+    PostgresSessionBookmarkRepository,
+)
 from volundr.adapters.outbound.postgres_session_participants import (
     PostgresSessionParticipantRepository,
 )
@@ -203,6 +206,7 @@ from volundr.domain.services.resident_runtime import (
     ResidentRuntimeNotFoundError,
     ResidentRuntimeService,
 )
+from volundr.domain.services.session_bookmarks import SessionBookmarkService
 from volundr.domain.services.session_events import SessionEventStream
 from volundr.domain.services.session_participants import SessionParticipantService
 from volundr.domain.services.telegram_ingress import TelegramIngressService
@@ -1711,6 +1715,11 @@ def create_app(
                 history_max_bytes=settings.conversation_recent_max_bytes,
                 session_participant_service=session_participant_service,
                 presented_file_store=presented_file_store,
+                bookmark_service=SessionBookmarkService(
+                    PostgresSessionBookmarkRepository(pool),
+                    broadcaster=broadcaster,
+                    excerpt_chars=settings.bookmark_excerpt_chars,
+                ),
             )
             app.include_router(forge_router)
             app.include_router(

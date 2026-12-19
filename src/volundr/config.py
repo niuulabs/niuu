@@ -4270,6 +4270,15 @@ class Settings(BaseSettings):
         ),
     )
     conversation_recent_max_turns: int = Field(default=15, gt=0)
+    bookmark_excerpt_chars: int = Field(
+        default=280,
+        gt=0,
+        description=(
+            "Characters of a bookmarked message kept in its snapshot, for bookmark lists "
+            "that render without the transcript (LEX-3516). A longer message is cut and "
+            "marked `excerpt_truncated`; its full text stays in the transcript."
+        ),
+    )
     conversation_recent_max_bytes: int = Field(default=256 * 1024, ge=4096)
     conversation_tail_initial_frames: int = Field(
         default=2000,
