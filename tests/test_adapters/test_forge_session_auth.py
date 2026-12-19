@@ -93,6 +93,7 @@ class TestPolicyTable:
             ),
             ("POST", "/sessions/S/start", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
             ("POST", "/sessions/S/stop", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
+            ("PATCH", "/sessions/S/resources", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.OWNED),
             ("POST", "/sessions/S/log", FORGE_NOTIFY_SCOPE, Binding.OWN),
             ("POST", "/sessions/S/activity", FORGE_NOTIFY_SCOPE, Binding.OWN),
             ("POST", "/sessions/S/usage", FORGE_NOTIFY_SCOPE, Binding.OWN),
@@ -546,6 +547,46 @@ class TestRouteFamilies:
         assert child.owner_id == OWNER  # acts as the owner
         own_stop = forge.client.post(f"{PREFIX}/sessions/{own.id}/stop", headers=bearer(token))
         assert own_stop.status_code == 403 and "itself" in own_stop.json()["detail"]
+
+    async def test_resize_needs_the_lifecycle_grant_and_the_same_owner(self, forge) -> None:
+        from unittest.mock import AsyncMock
+
+        from volundr.domain.session_resize import ResizeResult, ResizeState
+
+        forge.pod_manager.resize = AsyncMock(
+            return_value=ResizeResult(state=ResizeState.APPLIED, container="skuld")
+        )
+        body = {"memory": "8Gi"}
+        own, peer, plain = await self._pair(forge)
+        await forge.set_status(peer.id, SessionStatus.RUNNING)
+        refused = forge.client.patch(
+            f"{PREFIX}/sessions/{peer.id}/resources", json=body, headers=bearer(plain)
+        )
+        assert refused.status_code == 403
+        assert "lifecycle" in refused.json()["detail"]
+
+        own, peer, token = await self._pair(forge, "lifecycle")
+        await forge.set_status(peer.id, SessionStatus.RUNNING)
+        await forge.set_status(own.id, SessionStatus.RUNNING)
+        resized = forge.client.patch(
+            f"{PREFIX}/sessions/{peer.id}/resources", json=body, headers=bearer(token)
+        )
+        assert resized.status_code == 200 and resized.json()["state"] == "applied"
+        # Unlike stop, a session may resize itself: the container is not restarted.
+        itself = forge.client.patch(
+            f"{PREFIX}/sessions/{own.id}/resources", json=body, headers=bearer(token)
+        )
+        assert itself.status_code == 200
+        stranger = await forge.session("stranger", owner="someone-else")
+        await forge.set_status(stranger.id, SessionStatus.RUNNING)
+        foreign = forge.client.patch(
+            f"{PREFIX}/sessions/{stranger.id}/resources", json=body, headers=bearer(token)
+        )
+        assert foreign.status_code in (403, 404)
+        assert [call.args[0].id for call in forge.pod_manager.resize.await_args_list] == [
+            peer.id,
+            own.id,
+        ]
 
     async def test_delete_archive_and_admin_are_denied_even_with_every_grant(self, forge) -> None:
         own, peer, token = await self._pair(forge, "lifecycle", "message")

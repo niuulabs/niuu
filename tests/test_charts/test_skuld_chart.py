@@ -2293,3 +2293,16 @@ class TestPresentedFileLimitRendering:
     def test_a_cap_set_on_purpose_renders_as_an_integer(self, tmp_path):
         rendered = _render_skuld_chart(tmp_path, {"broker": {"maxPresentedFileBytes": 1073741824}})
         assert self._broker_cfg(rendered)["max_presented_file_bytes"] == 1073741824
+
+
+def test_the_agent_container_is_resized_in_place_without_a_restart(tmp_path):
+    """Forge resizes the `skuld` container through the pod's resize subresource: the chart
+    says outright that neither cpu nor memory restarts it."""
+    rendered = _render_skuld_chart(tmp_path, {})
+    deployment = _deployment_from_rendered(rendered)
+    containers = deployment["spec"]["template"]["spec"]["containers"]
+    skuld = next(container for container in containers if container["name"] == "skuld")
+    assert skuld["resizePolicy"] == [
+        {"resourceName": "cpu", "restartPolicy": "NotRequired"},
+        {"resourceName": "memory", "restartPolicy": "NotRequired"},
+    ]

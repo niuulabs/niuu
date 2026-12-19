@@ -107,6 +107,7 @@ from volundr.domain.session_participants import (
     SessionParticipant,
 )
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
+from volundr.domain.session_resize import ResizeNotSupportedError, ResizeRequest, ResizeResult
 from volundr.domain.session_runtimes import SessionRuntimeOffer
 from volundr.domain.session_startup import SessionStartup, StartupStage
 from volundr.domain.tool_frames import names_tool
@@ -871,6 +872,18 @@ class PodManager(ABC):
         Returns:
             PodStartResult containing chat_endpoint, code_endpoint, and pod_name.
         """
+
+    async def resize(self, session: Session, request: ResizeRequest) -> ResizeResult:
+        """Change a running session's CPU and memory in place, without restarting it.
+
+        Only a runtime with a pod to resize implements this; every other one answers with
+        :class:`ResizeNotSupportedError`, naming itself, so a caller is never left guessing.
+        Raises :class:`ResizeRefusedError` when the request, the cluster or the node refuses
+        it. The result reports the pod's real state."""
+        raise ResizeNotSupportedError(
+            f"{type(self).__name__} cannot resize a running session: only a session in a "
+            "Kubernetes pod can change its CPU and memory in place"
+        )
 
     @abstractmethod
     async def stop(self, session: Session) -> bool:

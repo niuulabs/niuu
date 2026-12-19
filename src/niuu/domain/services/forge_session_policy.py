@@ -131,6 +131,9 @@ ROUTE_POLICIES: tuple[RoutePolicy, ...] = (
     RoutePolicy("POST", f"{_S}/start", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
     RoutePolicy("POST", f"{_S}/resume", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
     RoutePolicy("POST", f"{_S}/stop", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
+    # Raise or lower a running session's CPU and memory in place: any session of the same
+    # owner, its own included (the container is resized without a restart).
+    RoutePolicy("PATCH", f"{_S}/resources", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.OWNED),
     # Session-bound writes: the session's own record only.
     RoutePolicy("POST", f"{_S}/log", FORGE_NOTIFY_SCOPE, Binding.OWN),
     RoutePolicy("POST", f"{_S}/activity", FORGE_NOTIFY_SCOPE, Binding.OWN),

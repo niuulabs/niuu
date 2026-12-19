@@ -272,7 +272,7 @@ Broker loopback routes, guarded by `Authorization: Bearer <launch secret>`:
 | `list_sessions`, `get_session` | default (read) | Forge REST. Qualify each session with its instance id. |
 | `session_transcript` | default (read) | The tail of a session's conversation (bounded turns and characters). |
 | `send_message`, `message_status` | grant `message` | `POST /sessions/{id}/messages` with a stable `request_id`, and the delivery status. |
-| `create_session`, `start_session`, `stop_session` | grant `lifecycle` | Existing lifecycle routes. No delete. `create_session` also takes `spec`: the REST create body, validated by that route (see [Forge MCP](../operator/forge-mcp.md)). |
+| `create_session`, `start_session`, `stop_session`, `resize_session` | grant `lifecycle` | Existing lifecycle routes. No delete. `create_session` also takes `spec`: the REST create body, validated by that route (see [Forge MCP](../operator/forge-mcp.md)). |
 
 Grants come from the scoped session token (§9). Without a grant the tool returns
 `isError` with an explanation and is still listed, so the model learns why.

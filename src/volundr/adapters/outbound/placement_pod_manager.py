@@ -17,6 +17,7 @@ from niuu.ports.session_proxy import SessionProxyTarget
 from volundr.domain.execution_catalog import ResolvedExecutionPlan
 from volundr.domain.models import Session, SessionSpec, SessionStatus
 from volundr.domain.ports import HostedMemberSource, PodManager, PodStartResult, SessionCapacity
+from volundr.domain.session_resize import ResizeRequest, ResizeResult
 from volundr.domain.session_runtimes import (
     HOST_SELECTOR_KEY,
     RUNTIME_GRANTS_KEY,
@@ -193,6 +194,9 @@ class PlacementPodManager(PodManager):
 
     async def destroy(self, session: Session) -> bool:
         return await self._for(session).destroy(session)
+
+    async def resize(self, session: Session, request: ResizeRequest) -> ResizeResult:
+        return await self._for(session).resize(session, request)
 
     async def restart_hosted_member(self, member: Session) -> bool:
         return await self._for(member).restart_hosted_member(member)

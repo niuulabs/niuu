@@ -106,6 +106,12 @@ class ForgeClient(ABC):
         """``POST /sessions/{id}/stop``."""
 
     @abstractmethod
+    async def resize_session(
+        self, session_id: str, body: dict[str, Any], *, instance_id: str | None
+    ) -> dict[str, Any]:
+        """``PATCH /sessions/{id}/resources``: change a session's CPU and memory in place."""
+
+    @abstractmethod
     async def submit_notification(
         self,
         session_id: str,

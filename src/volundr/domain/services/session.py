@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
@@ -118,6 +119,14 @@ from volundr.domain.session_initial_prompt import (
 )
 from volundr.domain.session_launch_facts import LAUNCH_FACTS_KEY, without_launch_facts
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
+from volundr.domain.session_resize import (
+    RESOURCE_CONFIG_KEY,
+    SESSION_CONTAINER,
+    ResizeRequest,
+    ResizeResult,
+    ResizeState,
+    validate_request,
+)
 from volundr.domain.session_runtimes import SessionRuntimeOffer, requested_grants
 from volundr.ports.workflow_execution_credentials import ExecutionCredentialProjectionPort
 
@@ -1470,6 +1479,14 @@ class SessionService:
         initial_prompt = initial_prompt or initial_prompt_of(session.workload_config)
         workload_config = with_initial_prompt(workload_config, initial_prompt)
 
+        # The session's CPU and memory are kept with it: a start that names none runs at the
+        # size the session last had, including one it was resized to while running.
+        resource_config = resource_config or dict(
+            session.workload_config.get(RESOURCE_CONFIG_KEY) or {}
+        )
+        if resource_config:
+            workload_config = {**workload_config, RESOURCE_CONFIG_KEY: dict(resource_config)}
+
         # Set chat_endpoint eagerly — Flux/Gateway sessions know their public
         # route before the pod is ready; local mode falls back to the root proxy.
         # Refuse here, before the session flips to STARTING, so the caller
@@ -2684,6 +2701,60 @@ class SessionService:
                     f"{target.platform.value}:{target.conversation_id}/{target.thread_id}: "
                     f"saving it failed ({type(exc).__name__}: {exc})",
                 )
+
+    async def resize_session(
+        self,
+        session_id: UUID,
+        request: ResizeRequest,
+        principal: Principal | None = None,
+    ) -> ResizeResult:
+        """Change a session's CPU and memory, in place while it runs.
+
+        A running session's pod is resized without a restart and the new size is kept on the
+        session, so a later start has it. A session that is not running has no pod: the size
+        is kept for its next start and the answer says ``stored``. A session between states
+        (starting, stopping) is refused: its pod is not there to change, or is going.
+
+        Raises :class:`ResizeRefusedError` and :class:`ResizeNotSupportedError` (see
+        ``volundr.domain.session_resize``): nothing is kept when the resize is refused.
+        """
+        session = await self._repository.get(session_id)
+        if session is None:
+            raise SessionNotFoundError(session_id)
+        await self._check_access(session, principal, "update")
+        validate_request(request)
+        if session.status is SessionStatus.RUNNING:
+            result = await self._pod_manager.resize(session, request)
+            kept = "The session keeps this size when it is started again"
+            message = f"{result.message}. {kept}" if result.message else kept
+            result = dataclasses.replace(result, message=message)
+        elif session.status in (
+            SessionStatus.CREATED,
+            SessionStatus.STOPPED,
+            SessionStatus.FAILED,
+        ):
+            result = ResizeResult(
+                state=ResizeState.STORED,
+                container=SESSION_CONTAINER,
+                requested={
+                    key: value
+                    for key, value in (("memory", request.memory), ("cpu", request.cpu))
+                    if value is not None
+                },
+                message="The session is not running: it has this size the next time it starts",
+            )
+        else:
+            raise SessionStateError(session_id, "resize", session.status)
+        # Read again: the pod's answer can take a while, and the session may have moved on.
+        current = await self._repository.get(session_id) or session
+        stored = dict(current.workload_config.get(RESOURCE_CONFIG_KEY) or {})
+        stored.update(result.requested)
+        await self._repository.update(
+            current.model_copy(
+                update={"workload_config": {**current.workload_config, RESOURCE_CONFIG_KEY: stored}}
+            )
+        )
+        return result
 
     async def stop_session(
         self,

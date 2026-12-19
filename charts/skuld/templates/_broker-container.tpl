@@ -82,6 +82,13 @@ set on the context.
     {{- end }}
   resources:
     {{- toYaml .Values.resources | nindent 4 }}
+  {{- /* Resized in place by Forge (PATCH /sessions/{id}/resources): neither restarts the
+  container. NotRequired is Kubernetes' default; it is written so it stays so. */}}
+  resizePolicy:
+    - resourceName: cpu
+      restartPolicy: NotRequired
+    - resourceName: memory
+      restartPolicy: NotRequired
   volumeMounts:
     {{- include "skuld.scratchMounts" (dict "root" . "container" (.containerName | default "skuld")) | nindent 4 }}
     - name: {{ .configVolume | default "skuld-config" }}

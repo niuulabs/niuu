@@ -119,6 +119,9 @@ class FakeSecretClient(ForgeClient):
     async def stop_session(self, session_id, *, instance_id):
         raise AssertionError("not exercised")
 
+    async def resize_session(self, session_id, body, *, instance_id):
+        raise AssertionError("not exercised")
+
     async def submit_notification(self, session_id, draft, *, idempotency_key, instance_id):
         raise AssertionError("not exercised")
 

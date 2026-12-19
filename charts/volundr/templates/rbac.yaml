@@ -34,6 +34,14 @@ rules:
   - apiGroups: [""]
     resources: ["pods", "pods/log", "pods/status"]
     verbs: ["get", "list", "watch"]
+  # Resize a running session's container in place (PATCH /sessions/{id}/resources).
+  - apiGroups: [""]
+    resources: ["pods/resize"]
+    verbs: ["patch"]
+  # The container's current memory, read before a decrease is allowed.
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get"]
   {{- if and $hasDirectK8s (not .Values.rbac.clusterWide) }}
   # The direct pod manager gives a session whose mesh lists pods a Role (get, list, watch on
   # pods) and a binding to its ServiceAccount. It may grant only what it holds: pods above.
@@ -157,6 +165,14 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list", "watch"]
+  # Resize a running session's container in place, in any session namespace
+  # (PATCH /sessions/{id}/resources), and the use it reads before a decrease.
+  - apiGroups: [""]
+    resources: ["pods/resize"]
+    verbs: ["patch"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get"]
   {{- /*
   No secrets rule here, deliberately. workflowExecutionCredentials writes
   per-session bearer Secrets into the release namespace, which the namespaced

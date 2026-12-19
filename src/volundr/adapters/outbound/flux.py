@@ -38,6 +38,13 @@ from volundr.domain.models import (
 )
 from volundr.domain.ports import HostedMemberLaunch, PodManager, PodStartResult
 from volundr.domain.services.forge_session_launch import launch_id_of
+from volundr.domain.session_resize import (
+    SESSION_CONTAINER,
+    ResizeNotSupportedError,
+    ResizeRefusedError,
+    ResizeRequest,
+    ResizeResult,
+)
 from volundr.domain.session_startup import StartupStage
 
 logger = logging.getLogger(__name__)
@@ -464,6 +471,30 @@ class FluxPodManager(
             return False
         release_name = self._release_name(session)
         return await self._delete_helmrelease(release_name)
+
+    async def resize(self, session: Session, request: ResizeRequest) -> ResizeResult:
+        """Change the session container's CPU and memory in its running pod, in place.
+
+        The pod, not the HelmRelease, is resized: the release's values are untouched, so Flux
+        sees no drift and rolls nothing. The size is kept on the session for its next start."""
+        from volundr.adapters.outbound.k8s_pod_resize import K8sPodResizer
+
+        if session.hosted_by is not None:
+            raise ResizeNotSupportedError(
+                "This session is a member of a unit and shares its unit's pod: resize is not "
+                "supported for a member yet"
+            )
+        core = await self._get_core_api()
+        pods = await core.list_namespaced_pod(
+            namespace=self._namespace,
+            label_selector=f"app.kubernetes.io/instance={self._release_name(session)}",
+        )
+        live = [pod for pod in pods.items or [] if not pod.metadata.deletion_timestamp]
+        if not live:
+            raise ResizeRefusedError(f"Session {session.id} has no running pod to resize")
+        return await K8sPodResizer(self._api_client, self._namespace).resize(
+            live[0].metadata.name, SESSION_CONTAINER, request
+        )
 
     async def status(self, session: Session) -> SessionStatus:
         """Read HelmRelease status conditions and map to SessionStatus.

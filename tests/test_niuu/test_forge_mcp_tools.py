@@ -150,6 +150,10 @@ class FakeClient(ForgeClient):
         self._record("stop_session", (session_id, instance_id))
         return _session(session_id, status="stopped")
 
+    async def resize_session(self, session_id, body, *, instance_id):
+        self._record("resize_session", (session_id, body, instance_id))
+        return {"state": "applied", "container": "skuld", "requested": {"memory": "8Gi"}}
+
     async def submit_notification(self, session_id, draft, *, idempotency_key, instance_id):
         self._record("submit_notification", (session_id, draft, idempotency_key, instance_id))
         return {"id": "nid-feed", "seq": 12, "session_id": session_id, "source": "agent"}
@@ -362,6 +366,7 @@ class TestToolList:
             "create_session",
             "start_session",
             "stop_session",
+            "resize_session",
         }
         for tool in tools:
             assert tool["inputSchema"]["type"] == "object"
@@ -539,6 +544,7 @@ class TestGrants:
             ("create_session", {"name": "x"}, "lifecycle"),
             ("start_session", {"session_id": PEER}, "lifecycle"),
             ("stop_session", {"session_id": PEER}, "lifecycle"),
+            ("resize_session", {"session_id": PEER, "memory": "8Gi"}, "lifecycle"),
         ],
     )
     async def test_missing_grant_is_an_explained_error(self, tool, arguments, grant) -> None:
@@ -690,6 +696,56 @@ class TestGrants:
         refused = await toolbox.call("create_session", {"name": "w", "spec": "not-an-object"})
         assert refused.is_error
         assert not [name for name, _ in client.calls if name == "create_session"]
+
+    async def test_resize_session_sends_the_size_to_the_route(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call(
+            "resize_session", {"session_id": PEER, "memory": "8Gi", "wait_seconds": 30}
+        )
+        assert not result.is_error
+        assert result.structured["resize"]["state"] == "applied"
+        name, (session_id, body, instance_id) = client.calls[-1]
+        assert (name, session_id, instance_id) == ("resize_session", PEER, None)
+        assert body == {
+            "memory": "8Gi",
+            "allow_decrease": False,
+            "allow_restart": False,
+            "wait_seconds": 30,
+        }
+
+    async def test_resize_session_may_resize_its_own_session(self) -> None:
+        # A container resized in place keeps running, so an agent can grow itself.
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call("resize_session", {"session_id": SELF, "cpu": "2"})
+        assert not result.is_error
+        assert client.calls[-1][1][1] == {
+            "cpu": "2",
+            "allow_decrease": False,
+            "allow_restart": False,
+            "wait_seconds": 10.0,
+        }
+
+    async def test_resize_session_needs_a_size_and_passes_the_flags(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        nothing = await toolbox.call("resize_session", {"session_id": PEER})
+        assert nothing.is_error and "memory or cpu" in nothing.text
+        negative = await toolbox.call(
+            "resize_session", {"session_id": PEER, "memory": "1Gi", "wait_seconds": -1}
+        )
+        assert negative.is_error
+        assert client.calls == []
+        await toolbox.call(
+            "resize_session",
+            {"session_id": PEER, "memory": "1Gi", "allow_decrease": True, "allow_restart": True},
+        )
+        assert client.calls[-1][1][1]["allow_decrease"] is True
+        assert client.calls[-1][1][1]["allow_restart"] is True
+
+    async def test_resize_session_shows_the_refusal_with_its_reason(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        client.fail = ForgeApiError("Kubernetes reports the resize Infeasible", status=409)
+        result = await toolbox.call("resize_session", {"session_id": PEER, "memory": "900Gi"})
+        assert result.is_error and "Infeasible" in result.text
 
     async def test_create_session_project_membership_choices(self) -> None:
         toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)

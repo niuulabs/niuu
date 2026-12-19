@@ -54,6 +54,12 @@ from volundr.domain.ports import (
     PodStartResult,
 )
 from volundr.domain.services.forge_session_launch import launch_id_of
+from volundr.domain.session_resize import (
+    SESSION_CONTAINER,
+    ResizeRefusedError,
+    ResizeRequest,
+    ResizeResult,
+)
 from volundr.domain.workflow_session import workflow_session_environment
 
 logger = logging.getLogger(__name__)
@@ -1104,6 +1110,12 @@ git -C "$WORKSPACE" remote set-url origin "$REPO_URL"
                     },
                     "volumeMounts": workload_mounts + broker_only_mounts + mesh_mount,
                     "resources": skuld_res,
+                    # The agent container is resized in place (PATCH /sessions/{id}/resources):
+                    # no restart for either, said here rather than left to the default.
+                    "resizePolicy": [
+                        {"resourceName": "cpu", "restartPolicy": "NotRequired"},
+                        {"resourceName": "memory", "restartPolicy": "NotRequired"},
+                    ],
                 },
                 *member_containers,
                 {
@@ -1884,6 +1896,24 @@ git -C "$WORKSPACE" remote set-url origin "$REPO_URL"
         if pod is None:
             return self._map_deployment_status(deployment)
         return _container_status(pod, self._member_container_name(int(member.hosted_port)))
+
+    async def resize(self, session: Session, request: ResizeRequest) -> ResizeResult:
+        """Change the session container's CPU and memory in its running pod, in place."""
+        from volundr.adapters.outbound.k8s_pod_resize import K8sPodResizer
+        from volundr.domain.session_resize import ResizeNotSupportedError
+
+        if session.hosted_by is not None:
+            raise ResizeNotSupportedError(
+                "This session is a member of a unit and shares its unit's pod: resize is not "
+                "supported for a member yet"
+            )
+        await self._ensure_client()
+        pod = await self._unit_pod(self._release_name(session))
+        if pod is None:
+            raise ResizeRefusedError(f"Session {session.id} has no running pod to resize")
+        return await K8sPodResizer(self._api_client, self._namespace).resize(
+            pod.metadata.name, SESSION_CONTAINER, request
+        )
 
     async def status_detail(self, session: Session) -> str | None:
         """Why a member is failed or not yet running, from the cluster's own record."""
