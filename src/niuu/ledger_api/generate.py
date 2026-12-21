@@ -154,8 +154,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check", action="store_true", help="fail when the generated files are out of date"
     )
+    parser.add_argument(
+        "--dir", type=Path, help="where the generated files live (default: the contract folder)"
+    )
     args = parser.parse_args(argv)
-    folder = contract.contract_dir()
+    folder = args.dir or contract.contract_dir()
     if args.check:
         stale = stale_files(folder)
         if stale:

@@ -15,6 +15,7 @@ from niuu.ledger_api.conformance.harness import (
     Harness,
     build_harness,
     load_credentials,
+    load_evidence_fixture,
 )
 
 READ_ONLY_MARK = "readonly"
@@ -32,6 +33,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--ledger-concurrency", type=int, default=8, help="parallel calls in the race checks"
     )
     group.addoption("--ledger-report", help="write a JSON report here")
+    group.addoption(
+        "--ledger-max-send-bytes",
+        type=int,
+        default=16 * 1024 * 1024,
+        help="the largest body a check sends; a check needing more is skipped, and says so",
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -67,41 +74,62 @@ def ledger(request: pytest.FixtureRequest) -> Iterator[Harness]:
         concurrency=config.getoption("--ledger-concurrency"),
         require=() if read_only else FULL_PARTIES,
     )
+    harness.evidence_fixture = load_evidence_fixture(Path(creds_path))
+    harness.max_send_bytes = config.getoption("--ledger-max-send-bytes")
     try:
         if not read_only and harness.other_owner is None:
             raise pytest.UsageError("[other_owner] principal is required for a full run")
+        if harness.owner_principal is None:
+            raise pytest.UsageError("[owner] (a token, or at least principal = ...) is required")
+        found = harness.violations()
+        if found:
+            raise AssertionError("whoami answers outside the contract:\n" + "\n".join(found))
         yield harness
     finally:
         harness.close()
 
 
 @pytest.fixture(autouse=True)
-def _contract_shapes(request: pytest.FixtureRequest) -> Any:
-    """Every answer a test received must match the contract's schemas and error table."""
-    if "ledger" not in request.fixturenames:
-        yield
-        return
-    harness: Harness = request.getfixturevalue("ledger")
-    harness.clear_violations()
-    yield
-    found = harness.violations()
-    harness.clear_violations()
-    if found:
-        pytest.fail("answers outside the contract:\n" + "\n".join(found[:20]), pytrace=False)
+def _contract_shapes(request: pytest.FixtureRequest) -> None:
+    """Each check starts with no recorded violations (they are judged in its call phase)."""
+    if "ledger" in request.fixturenames:
+        request.getfixturevalue("ledger").clear_violations()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> Any:
+    """Every answer a check received must match the contract's schemas and error table.
+
+    Judged as part of the check itself, so a check whose own assertions passed still fails
+    (in the report too) when the Ledger answered outside the contract.
+    """
+    result = yield
+    harness = getattr(item, "funcargs", {}).get("ledger")
+    if isinstance(harness, Harness):
+        found = harness.violations()
+        harness.clear_violations()
+        if found:
+            raise AssertionError("answers outside the contract:\n" + "\n".join(found))
+    return result
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     if report.when == "call" or report.outcome != "passed":
         # One row per check: its call, or the setup/teardown that failed or skipped it.
         results = _RESULTS
-        if report.when != "call" and any(r["id"] == report.nodeid for r in results):
+        known = next((r for r in results if r["id"] == report.nodeid), None)
+        if known is not None:
+            # A teardown that failed after the call passed: the check did not pass.
+            if report.outcome == "failed" and known["outcome"] == "passed":
+                known["outcome"] = _outcome(report)
+                known["detail"] = _detail(report)
             return
         detail = _detail(report) if report.outcome != "passed" else ""
         results.append(
             {
                 "id": report.nodeid,
                 "outcome": _outcome(report),
-                "detail": detail[:500],
+                "detail": detail,
             }
         )
 

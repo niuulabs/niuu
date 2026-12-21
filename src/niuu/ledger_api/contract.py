@@ -84,17 +84,54 @@ def call(name: str) -> CallDef:
     raise KeyError(f"no ledger-api call named {name!r}")
 
 
+def _open(node: Any) -> Any:
+    """The schema with every ``additionalProperties: false`` lifted (how a reader takes outputs)."""
+    if isinstance(node, dict):
+        return {
+            k: _open(v) for k, v in node.items() if not (k == "additionalProperties" and v is False)
+        }
+    if isinstance(node, list):
+        return [_open(v) for v in node]
+    return node
+
+
 @cache
-def validator(definition: str) -> Draft202012Validator:
-    """A validator for one ``$defs`` entry, resolving references within the schema file."""
+def validator(definition: str, *, lenient: bool = False) -> Draft202012Validator:
+    """A validator for one ``$defs`` entry, resolving references within the schema file.
+
+    ``lenient`` accepts members the schema does not name: outputs may gain fields in 1.x
+    (docs/ledger-api/versioning.md), so a reader checks outputs leniently and inputs strictly.
+    """
     document = schema_document()
     if definition not in document["$defs"]:
         raise KeyError(f"no schema definition {definition!r}")
-    schema = {"$ref": f"#/$defs/{definition}", "$defs": document["$defs"]}
+    defs = _open(document["$defs"]) if lenient else document["$defs"]
+    schema = {"$ref": f"#/$defs/{definition}", "$defs": defs}
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
 
-def schema_errors(definition: str, value: Any) -> list[str]:
+#: Codes any call may answer besides its own list: refusals before the call is reached
+#: (unauthenticated, validation_failed) and the service's own state.
+UNIVERSAL_ERRORS = (
+    "unauthenticated",
+    "validation_failed",
+    "rate_limited",
+    "internal",
+    "unavailable",
+)
+
+
+def allowed_errors(name: str) -> set[str]:
+    """The codes a call may answer: its own, the universal ones, forbidden for writes."""
+    definition = call(name)
+    codes = set(definition.errors) | set(UNIVERSAL_ERRORS)
+    if definition.write:
+        codes.add("forbidden")
+    return codes
+
+
+def schema_errors(definition: str, value: Any, *, lenient: bool = False) -> list[str]:
     """Every way ``value`` fails the definition, as ``path: message`` lines (empty when valid)."""
-    found = sorted(validator(definition).iter_errors(value), key=lambda e: list(e.absolute_path))
+    checker = validator(definition, lenient=lenient)
+    found = sorted(checker.iter_errors(value), key=lambda e: list(e.absolute_path))
     return [f"{'/'.join(str(p) for p in e.absolute_path) or '(root)'}: {e.message}" for e in found]

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from niuu.ledger_api.client import Reply
-from niuu.ledger_api.conformance.harness import Harness, race
+from niuu.ledger_api.conformance.harness import Harness, race, race_calls
 
 
 def _answered(ledger: Harness) -> tuple[dict, dict]:
@@ -38,10 +38,13 @@ def _ack(
     )
 
 
-def _record(ledger: Harness, receipt: dict, event: str, by: str = "dispatcher") -> Reply:
+def _record(
+    ledger: Harness, receipt: dict, event: str, by: str = "dispatcher", **extra: str
+) -> Reply:
     return ledger.party(by).client.call(
         "delivery_record",
-        {"request_id": ledger.rid("rec"), "receipt_id": receipt["receipt_id"], "event": event},
+        {"request_id": ledger.rid("rec"), "receipt_id": receipt["receipt_id"], "event": event}
+        | extra,
     )
 
 
@@ -130,7 +133,9 @@ def test_unknown_then_reconciled_release(ledger: Harness) -> None:
     assert _record(ledger, receipt, "unknown").result["receipt"]["state"] == "unknown"
     s1, s2 = _session(ledger, "1"), _session(ledger, "2")
     assert _claim(ledger, receipt, s1).ok
-    released = _record(ledger, receipt, "released").result["receipt"]
+    wrong = _record(ledger, receipt, "released", claim_session=s2)
+    assert wrong.code == "receipt_state", wrong.describe()
+    released = _record(ledger, receipt, "released", claim_session=s1).result["receipt"]
     assert released["state"] == "sent" and "claim" not in released
     assert _claim(ledger, receipt, s2).result["receipt"]["claim"]["session"] == s2
     late = _ack(ledger, receipt, s1)
@@ -190,3 +195,81 @@ def test_agents_see_only_their_receipts(ledger: Harness) -> None:
     assert theirs == []
     mine = ledger.agent.client.call("delivery_list", {"ask_id": ask["ask_id"]}).result["receipts"]
     assert [r["receipt_id"] for r in mine] == [receipt["receipt_id"]]
+
+
+def _revise(ledger: Harness, ask: dict, question: str = "Changed my mind?") -> dict:
+    current = ledger.get_ask(ask["ask_id"])
+    return ledger.owner.client.call(
+        "ask_revise",
+        {
+            "request_id": ledger.rid("rev"),
+            "ask_id": ask["ask_id"],
+            "if_revision": current["revision"],
+            "terms": ledger.terms(question=question),
+        },
+    ).result
+
+
+def test_replayed_claim_is_rechecked(ledger: Harness) -> None:
+    """A retried claim never authorises acting on a superseded or lost claim."""
+    ask, receipt = _answered(ledger)
+    body = {
+        "request_id": ledger.rid("claim"),
+        "receipt_id": receipt["receipt_id"],
+        "session": _session(ledger, "1"),
+    }
+    assert ledger.agent.client.call("delivery_claim", body).ok
+    _revise(ledger, ask)
+    again = ledger.agent.client.call("delivery_claim", body)
+    assert again.code == "receipt_superseded", again.describe()
+    ask2, receipt2 = _answered(ledger)
+    s1, s2 = _session(ledger, "1"), _session(ledger, "2")
+    body2 = {"request_id": ledger.rid("claim"), "receipt_id": receipt2["receipt_id"], "session": s1}
+    assert ledger.agent.client.call("delivery_claim", body2).ok
+    _record(ledger, receipt2, "released", claim_session=s1).result
+    assert _claim(ledger, receipt2, s2).ok
+    lost = ledger.agent.client.call("delivery_claim", body2)
+    assert lost.code == "receipt_claimed", lost.describe()
+
+
+def test_every_outstanding_state_is_superseded(ledger: Harness) -> None:
+    """pending, sent, unknown and claimed receipts are all superseded by a new revision."""
+    states = {}
+    for state in ("pending", "sent", "unknown", "claimed"):
+        ask, receipt = _answered(ledger)
+        if state in ("sent", "unknown"):
+            _record(ledger, receipt, state).result
+        if state == "claimed":
+            _claim(ledger, receipt, _session(ledger, "1")).result
+        revised = _revise(ledger, ask)
+        states[state] = receipt["receipt_id"] in revised["superseded_receipts"]
+        listed = ledger.dispatcher.client.call("delivery_list", {"ask_id": ask["ask_id"]}).result
+        assert {r["receipt_id"]: r["state"] for r in listed["receipts"]}[
+            receipt["receipt_id"]
+        ] == "superseded"
+    assert all(states.values()), states
+
+
+def test_claim_racing_a_revision(ledger: Harness) -> None:
+    """A claim and a revision sent together end with the receipt superseded either way."""
+    ask, receipt = _answered(ledger)
+    claim = {
+        "request_id": ledger.rid("claim"),
+        "receipt_id": receipt["receipt_id"],
+        "session": _session(ledger, "1"),
+    }
+    revise = {
+        "request_id": ledger.rid("rev"),
+        "ask_id": ask["ask_id"],
+        "if_revision": 1,
+        "terms": ledger.terms(question="Raced?"),
+    }
+    claimed, revised = race_calls(
+        ledger, [("agent", "delivery_claim", claim), ("owner", "ask_revise", revise)]
+    )
+    assert revised.ok, revised.describe()
+    assert claimed.ok or claimed.code == "receipt_superseded", claimed.describe()
+    listed = ledger.dispatcher.client.call("delivery_list", {"ask_id": ask["ask_id"]}).result[
+        "receipts"
+    ]
+    assert {r["receipt_id"]: r["state"] for r in listed}[receipt["receipt_id"]] == "superseded"

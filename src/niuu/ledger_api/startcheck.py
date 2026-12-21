@@ -1,0 +1,77 @@
+"""Forge's start check of a configured Ledger, without pytest (docs/ledger-api/discovery.md).
+
+The same reads as the suite's ``--read-only`` profile, cut to what a service runs on every
+start: discovery (a ledger-api/1 document whose rest_base is on the configured origin),
+``whoami`` for its credential, every view for the owner, and one feed page, each answer
+checked against the contract. It writes nothing. Any failure raises: a Ledger that fails it
+is a configuration error, never a silent fallback.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+from niuu.ledger_api import contract
+from niuu.ledger_api.client import LedgerClient, discover, rest_base_of
+
+VIEWS = ("ready", "needs_review", "waiting", "awaiting_owner")
+
+
+class LedgerStartCheckError(RuntimeError):
+    """The configured Ledger is not usable as ledger-api/1."""
+
+
+@dataclass(frozen=True)
+class StartCheckResult:
+    discovery_url: str
+    rest_base: str
+    version: str
+    principal: str
+    roles: tuple[str, ...]
+    capabilities: tuple[str, ...] = field(default_factory=tuple)
+
+
+def check_ledger(*, url: str, token: str, owner: str, timeout_s: float) -> StartCheckResult:
+    """Run the start check against ``url`` with ``token``, reading ``owner``'s views."""
+    response, document = discover(url, timeout_s)
+    if response.status_code != 200 or not isinstance(document, dict):
+        raise LedgerStartCheckError(
+            f"no ledger-api discovery document at {response.request.url} "
+            f"(HTTP {response.status_code})"
+        )
+    problems = contract.schema_errors("Discovery", document, lenient=True)
+    if problems:
+        raise LedgerStartCheckError(f"the discovery document is not ledger-api/1: {problems}")
+    discovery_url = str(response.request.url)
+    rest_base = rest_base_of(discovery_url, document)
+    if urlsplit(rest_base)[:2] != urlsplit(discovery_url)[:2]:
+        raise LedgerStartCheckError(f"rest_base {rest_base} is not on {discovery_url}'s origin")
+    client = LedgerClient(rest_base, token, timeout_s)
+    try:
+        who = client.call("whoami", {})
+        if not who.ok:
+            raise LedgerStartCheckError(f"whoami refused the credential: {who.describe()}")
+        page = min(50, document["limits"]["max_page"])
+        for view in VIEWS:
+            reply = client.call("view", {"name": view, "owner": owner, "limit": page})
+            if not reply.ok:
+                raise LedgerStartCheckError(f"view {view} failed: {reply.describe()}")
+        feed = client.call("feed", {"limit": page})
+        if not feed.ok:
+            raise LedgerStartCheckError(f"feed failed: {feed.describe()}")
+        if client.violations:
+            raise LedgerStartCheckError(
+                "answers outside the contract: " + "; ".join(client.violations)
+            )
+        result = who.result
+        return StartCheckResult(
+            discovery_url=discovery_url,
+            rest_base=rest_base,
+            version=document["version"],
+            principal=result["principal"],
+            roles=tuple(result["roles"]),
+            capabilities=tuple(document["capabilities"]),
+        )
+    finally:
+        client.close()

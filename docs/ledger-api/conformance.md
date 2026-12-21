@@ -34,30 +34,44 @@ token_file = "dispatcher.token"
 principal = "person:someone-else"
 [read_only]      # optional: a read-only credential (one more check)
 token_file = "reader.token"
+[evidence]       # optional: a pointer target the test instance can verify (else the pointer check is skipped)
+pointer_uri = "artifact:conformance/report"
+pointer_version = "v3"
+pointer_sha256 = "<the target's sha256, hex>"
 ```
 
-All parties must be in one tenant. `niuu.ledger_api.statement.public_key_b64url` gives the public key to list for the
+All parties must be in one tenant, and the `agent` parties must not also hold `answer_authority` or `dispatcher`.
+The suite reads discovery first and sends no credential unless the document is `ledger-api/1` and its `rest_base` is on
+the origin given with `--url`. `niuu.ledger_api.statement.public_key_b64url` gives the public key to list for the
 authority.
 
 ## `--read-only`: Forge's start checks
 
-Only the checks marked read-only run: discovery, `whoami` for every credential given, unauthenticated refusals, unknown
-fields and calls, every view for the owner and the feed. They write nothing, so Forge runs them at start against the
-configured Ledger (a live one included) with its own credential; give `[owner] principal = …` for the views.
+Only the checks marked read-only run: discovery, `whoami` for every credential given, unauthenticated refusals, an
+unknown field on `whoami`, every view for the owner and the feed. They make no write call, so they may run against a
+live Ledger with one credential; `[owner]` must give at least `principal = …` (for the views). Forge's own start check
+is the pytest-free `niuu.ledger_api.startcheck` ([discovery.md](discovery.md)).
+
+`--ledger-max-send-bytes` (CLI: through `run_conformance(max_send_bytes=…)`; default 16 MiB) bounds the largest body a
+check sends; the oversized-evidence check is skipped, and says why, when `max_evidence_bytes` needs more.
 
 ## What the checks cover
 
 | Module | Promise | Checks |
 |---|---|---|
-| `check_discovery` | discovery, identity, read profile | document and schema, no credential needed, roles, 401s, closed inputs, unknown call, views, feed order |
-| `check_items` | 1 items | scoped producer keys (same, conflict, per producer), request-id replay and reuse (key order ignored, per caller), item revision, not found, closed items, read-only writes |
-| `check_asks` | 2 asks | fields, asking agent from the credential, recipient, recomputed digest, one ask per item, invalid terms write nothing, revisions and their digest, who may revise or withdraw, withdrawal is final |
-| `check_answers` | 3 answers | acceptance and receipt together, agents and owners never answer, foreign authority, wrong key, tampering, mismatched request id, other owner, tenant or item, first answer stands, outcome-unknown retry replays, retry with another answer refused, stale taps (revision and digest), withdrawn, Ready only, answers that do not fit, declared text and many options, one acceptance under concurrency, concurrent retries agree |
-| `check_protection` | 4 conditional edges | protected close with an open ask, conditional edge required (both orders), condition names the ask and its options, protected while pending, released by a permitting answer and not recalled, blocked by rejection and by withdrawal with every bypass protected, a revision reopens a blocked edge, cycles, plain edges stay free |
-| `check_defaults` | 3 defaults and timers | permission needed, only authorities permit, not due, exact default, due and permitted, stale timer after a revision (permission reset), default racing an explicit answer, after withdrawal |
-| `check_delivery` | 5 delivery | dispatcher lists and records, recipient-only claims, exclusive claim and single outcome, the claim carries the acceptance, ack needs a claim, concurrent claims, unknown then released, supersession on revision, settled receipts kept, agents see their own |
-| `check_views_feed` | 6, 7 views and feed | ready, waiting, awaiting_owner, needs_review, owner scoping, paging, every change once and in order, foreign cursors |
-| `check_evidence` | 8 evidence | copies kept byte for byte and digested, pointers pinned, unkept pointers and oversized copies refuse the write |
+| `check_discovery` | discovery, identity, read profile | document and schema, no credential needed, roles (agents hold no authority or dispatcher role), 401s, closed inputs, views, feed order |
+| `check_items` | 1 items | scoped producer keys (same, conflict, per producer), request-id replay and reuse (key order ignored, per caller, bound to its call), item revision, not found, closed items, read-only writes, owners act on their own items only, unknown calls |
+| `check_asks` | 2 asks | fields, asking agent from the credential, recipient, recomputed digest, one ask per item, invalid terms write nothing (a default where text is required included), revisions and their digest, who may revise or withdraw, withdrawal is final, consequences (a new dependent, a new title) make a new revision, options named by dependents keep their meaning |
+| `check_answers` | 3 answers | acceptance and receipt together, agents and owners never answer, foreign authority, wrong key, tampering, mismatched request id, unsorted options, other owner, tenant or item, first answer stands, outcome-unknown retry replays, retry with another answer refused, stale taps (revision and digest), withdrawn, Ready only, answers that do not fit, declared text and many options, one acceptance under concurrency, concurrent retries agree |
+| `check_protection` | 4 conditional edges | protected close with an open ask, conditional edge required (both orders, and after an answer or a withdrawal), condition names the ask and its options, protected while pending, released by a permitting answer and not recalled, blocked by rejection and by withdrawal with every bypass protected, only the owner or an authority reopens an answer, a revision reopens a blocked edge, edges added after an answer follow it, cycles, plain edges stay free |
+| `check_defaults` | 3 defaults and timers | permission needed, only authorities permit, permission bound to the revision and digest seen, not due, exact default, due and permitted, stale timer after a revision (permission reset), a default racing an explicit answer and a withdrawal, after withdrawal |
+| `check_delivery` | 5 delivery | dispatcher lists and records, recipient-only claims, exclusive claim and single outcome, the claim carries the acceptance, ack needs a claim, concurrent claims, unknown then released (naming the claim), retried claims re-checked, supersession of every outstanding state, a claim racing a revision, settled receipts kept, agents see their own |
+| `check_views_feed` | 6, 7 views and feed | ready, waiting, awaiting_owner, needs_review, owner scoping, paging, every change exactly once and in order, foreign cursors |
+| `check_evidence` | 8 evidence | copies kept byte for byte and digested, verifiable pointers pinned and wrong hashes refused, unkept pointers and oversized copies refuse the write |
+
+Every answer of every check is also checked against the contract: its output schema (read leniently: outputs may gain
+fields in 1.x), and for a refusal the Error schema, the code's HTTP status and whether the call may answer that code.
+A race is judged on every request's answer: a request that got none fails the check.
 
 The default timer checks wait for a two-second default to fall due; a full run takes about half a minute against a
 local instance.
@@ -66,4 +80,6 @@ local instance.
 
 `tests/test_niuu/ledger_api/` runs the suite against a test-only, in-memory reference Ledger (green), and against
 deliberately broken variants of it: agents allowed to answer, no stale check, a race window between check and write,
-withdrawal lifting protection, no request-id replay, unchecked defaults. Each must turn the named checks red.
+withdrawal lifting protection, no request-id replay, unchecked defaults, plain edges allowed after an answer,
+permissions for any revision, consequences not bound to the revision, stale claims replayed. Each must turn the named
+checks red.

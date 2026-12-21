@@ -87,7 +87,7 @@ def test_default_at_a_time_and_none() -> None:
         },
     )
     x, y = map_notification_ask(ask, notification_id="n", owner="person:alex")
-    assert x.terms["default"]["at"] == "2026-12-24T10:00:00+00:00"
+    assert x.terms["default"]["at"] == "2026-12-24T10:00:00Z"
     assert "default" not in y.terms
 
 
@@ -96,6 +96,7 @@ def test_action_items() -> None:
     [m] = map_notification_ask(ask, notification_id="n", owner="person:alex")
     assert m.item["kind"] == "task"
     assert [o["id"] for o in m.terms["options"]] == ["done"] and m.terms["text"] == "optional"
+    assert m.option_ids == {"Done": "done"}
     _valid(m)
 
 
@@ -121,3 +122,38 @@ def test_option_ids_are_unique_and_valid() -> None:
     assert len(ids[4]) == 64
     for i in ids:
         assert contract.schema_errors("OptionId", i) == []
+
+
+def test_forge_times_and_durations_become_contract_values() -> None:
+    ask = _ask(
+        {
+            "id": "t",
+            "kind": "question",
+            "text": "When?",
+            "options": [{"label": "Now"}, {"label": "Later"}],
+            "default": {"option": "Now", "after": "PT1.5S"},
+            "deadline": "2026-12-24 12:00+02:00",
+        },
+        {
+            "id": "u",
+            "kind": "question",
+            "text": "When?",
+            "options": [{"label": "Now"}, {"label": "Later"}],
+            "default": {"option": "Later", "after": "2026-12-24T12:00:00.250+01:00"},
+        },
+    )
+    t, u = map_notification_ask(ask, notification_id="n", owner="person:alex")
+    assert t.terms["default"]["after"] == "PT1.5S"
+    assert t.terms["needed_by"] == "2026-12-24T10:00:00Z"
+    assert u.terms["default"]["at"] == "2026-12-24T11:00:00.250000Z"
+    for m in (t, u):
+        _valid(m)
+
+
+def test_rfc3339_needs_a_zone() -> None:
+    import pytest
+
+    from niuu.ledger_api.forge_mapping import rfc3339
+
+    with pytest.raises(ValueError):
+        rfc3339("2026-12-24T12:00:00")

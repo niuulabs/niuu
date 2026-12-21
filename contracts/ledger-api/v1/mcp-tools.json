@@ -126,7 +126,7 @@
     {
       "name": "ledger_ask_revise",
       "call": "ask_revise",
-      "description": "A new ask revision (new terms, new digest), by the asking agent, the owner or an answer authority. An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
+      "description": "A new ask revision (new terms, new digest), by the asking agent, the owner or an answer authority. Options named by a conditional edge that is not yet met keep their id, label, description and next step (option_in_use). An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/ask_revise.input"
       },

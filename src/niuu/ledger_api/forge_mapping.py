@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from niuu.domain.notifications import (
@@ -60,6 +61,14 @@ def option_id_for(label: str, taken: set[str]) -> str:
     return candidate
 
 
+def rfc3339(value: str) -> str:
+    """A timestamp Forge accepted (``fromisoformat``, with a zone) as RFC 3339 UTC."""
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError(f"{value!r} has no timezone")
+    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
 def _title(item: AskItem) -> tuple[str, bool]:
     source = (item.header or item.text).strip()
     first_line = source.splitlines()[0].strip() if source else source
@@ -97,6 +106,7 @@ def map_item(item: AskItem, *, notification_id: str, owner: str) -> MappedAsk:
         options.append(mapped)
     if item.kind == "action" and not options:
         options.append(dict(ACTION_DONE_OPTION))
+        option_ids[ACTION_DONE_OPTION["label"]] = ACTION_DONE_OPTION["id"]
     terms: dict[str, Any] = {
         "question": item.text,
         "options": options,
@@ -112,10 +122,10 @@ def map_item(item: AskItem, *, notification_id: str, owner: str) -> MappedAsk:
         if ISO_DURATION_PATTERN.match(item.default.after):
             default["after"] = item.default.after
         else:
-            default["at"] = item.default.after
+            default["at"] = rfc3339(item.default.after)
         terms["default"] = default
     if item.deadline is not None:
-        terms["needed_by"] = item.deadline
+        terms["needed_by"] = rfc3339(item.deadline)
     title, shortened = _title(item)
     body = {
         "producer_key": f"forge/{notification_id}/{item.id}",

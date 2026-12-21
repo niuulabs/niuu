@@ -40,8 +40,8 @@ a listed authority, only with a valid signature, and only for the exact terms th
 }
 ```
 
-- `answer` is the **complete** answer: the chosen option ids, **sorted** ascending (by code point) with no repeats,
-  and the free text if any. Nothing the owner chose is outside the signature.
+- `answer` is the **complete** answer: the chosen option ids, **sorted** ascending (by code point) with no repeats
+  (unsorted is `statement_invalid`), and the free text if any. Nothing the owner chose is outside the signature.
 - `basis` is `explicit` (the owner chose) or `default` (a permitted default fell due; signed by the authority that runs
   the timer).
 - `request_id` is the id the authority uses for this answer at the Ledger; the `answer` call's `request_id` must equal
@@ -52,13 +52,20 @@ a listed authority, only with a valid signature, and only for the exact terms th
 
 ### Signature
 
-`signature = base64url_nopad(Ed25519_sign(private_key, canonical(statement)))` — 86 characters.
+`signature = base64url_nopad(Ed25519_sign(private_key, canonical(statement)))` — exactly 86 characters of the
+base64url alphabet. Decoding is strict: a signature whose characters are not the canonical encoding of its 64 bytes
+(spare bits set, padding, extra characters) does not verify.
+
+Known-answer vectors (a fixed seed, statement, canonical text and signature; an ask, its digest input and digest) are
+in [`contracts/ledger-api/v1/vectors.json`](../../contracts/ledger-api/v1/vectors.json). Every implementation, in any
+language, must reproduce them exactly.
 
 ### Canonical JSON
 
 The bytes signed, digested and compared are the JSON text produced by RFC 8785 (JSON Canonicalization Scheme), applied
-to values that contain **no floating-point numbers** (the contract carries none in these objects; an integer is written
-in decimal without exponent):
+to values that contain **no floating-point numbers** (the contract carries none in these objects) and only integers
+with an absolute value of at most 2^53 − 1, written in decimal without exponent. Strings must be well-formed Unicode
+(a lone surrogate has no canonical form):
 
 - object members sorted by their names' UTF-16 code units; no whitespace;
 - strings with only the escapes JSON requires: `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\u00XX` (lowercase hex)
@@ -70,12 +77,14 @@ and verifies (`sign_statement`, `verify_statement`).
 
 ## What the Ledger checks
 
-In the order given in [the answer rules](README.md#answers): authority and caller, signature and identity fields,
-request id, ask state, revision and digest, one acceptance per revision, Ready, the answer's fit, and for defaults
-permission, due time and the exact default option — the last six inside one transaction serialised per ask.
+In the order given in [the answer rules](README.md#answers): authority and caller; request id match, signature and
+sorted options; the ask and the identity fields; request-id replay and withdrawal; revision and digest; one acceptance
+per revision; Ready; the answer's fit; and for defaults permission, due time and the exact default option — from the
+withdrawal check on, inside one transaction serialised per ask.
 
 ## Defaults
 
-`default_permit {ask_id, permitted}` is also an authority call: the owner's permission to let the current revision's
-default apply, recorded only from an owner act the authority verified (an explicit setting in the app, for example).
-A new revision resets it. Agents cannot permit defaults.
+`default_permit {ask_id, ask_revision, digest, permitted}` is also an authority call: the owner's permission to let
+that revision's default apply, recorded only from an owner act the authority verified (an explicit setting in the app,
+for example) and bound to the revision and digest the owner saw: a permission for terms that are no longer current is
+`ask_stale` and permits nothing. A new revision resets it. Agents cannot permit defaults.

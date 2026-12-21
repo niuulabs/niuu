@@ -23,7 +23,7 @@ EXPECTED_ROLE = {
 
 def test_discovery_document_matches_the_contract(ledger: Harness) -> None:
     """GET /.well-known/ledger-api: the Discovery schema, major version 1, the core kinds."""
-    assert contract.schema_errors("Discovery", ledger.discovery) == []
+    assert contract.schema_errors("Discovery", ledger.discovery, lenient=True) == []
     assert ledger.discovery["version"].split(".")[0] == "1"
     assert CORE_KINDS <= set(ledger.discovery["kinds"])
     if "mcp" in ledger.discovery["capabilities"]:
@@ -46,6 +46,10 @@ def test_every_credential_resolves_to_its_role(ledger: Harness) -> None:
         role = EXPECTED_ROLE.get(name)
         if role is not None:
             assert role in party.roles, f"[{name}] ({party.principal}) lacks role {role}"
+        if role == "agent":
+            # An agent credential never also answers, permits or dispatches.
+            extra = set(party.roles) & {"answer_authority", "dispatcher"}
+            assert not extra, f"[{name}] ({party.principal}) is an agent with {sorted(extra)}"
 
 
 def test_no_credential_is_unauthenticated(ledger: Harness) -> None:
@@ -67,18 +71,9 @@ def test_unknown_input_field_is_refused(ledger: Harness) -> None:
     assert reply.code == "validation_failed", reply.describe()
 
 
-def test_unknown_call_is_not_found(ledger: Harness) -> None:
-    """A call the contract does not name answers not_found."""
-    party = next(iter(ledger.parties.values()))
-    reply = party.client.call("conformance_no_such_call", {})
-    assert reply.status == 404 and reply.code == "not_found", reply.describe()
-
-
 @pytest.mark.parametrize("view", ["ready", "needs_review", "waiting", "awaiting_owner"])
 def test_views_read(ledger: Harness, view: str) -> None:
     """Each neutral view answers for the owner, with open items of that owner only."""
-    if ledger.owner_principal is None:
-        pytest.skip("no [owner] principal in the credentials file")
     party = ledger.parties.get("owner") or next(iter(ledger.parties.values()))
     result = party.client.call("view", {"name": view, "owner": ledger.owner_principal}).result
     assert result["name"] == view and result["owner"] == ledger.owner_principal
@@ -90,10 +85,11 @@ def test_views_read(ledger: Harness, view: str) -> None:
 def test_feed_reads_in_order(ledger: Harness) -> None:
     """The feed pages forward with strictly increasing seq; next is always given."""
     party = next(iter(ledger.parties.values()))
-    first = party.client.call("feed", {"limit": 50}).result
+    page = min(50, ledger.discovery["limits"]["max_page"])
+    first = party.client.call("feed", {"limit": page}).result
     seqs = [e["seq"] for e in first["events"]]
     assert seqs == sorted(set(seqs))
-    second = party.client.call("feed", {"after": first["next"], "limit": 50}).result
+    second = party.client.call("feed", {"after": first["next"], "limit": page}).result
     assert second["generation"] == first["generation"]
     if seqs and second["events"]:
         assert second["events"][0]["seq"] > seqs[-1]

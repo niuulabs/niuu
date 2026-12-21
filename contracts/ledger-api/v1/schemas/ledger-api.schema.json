@@ -42,7 +42,7 @@
     "Duration": {
       "description": "An ISO-8601 duration (PT4H, P1D, PT30M, PT1S).",
       "type": "string",
-      "pattern": "^P(?!$)(\\d+W)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+S)?)?$",
+      "pattern": "^P(?!$)(\\d+W)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+(\\.\\d+)?S)?)?$",
       "maxLength": 64
     },
     "Digest": {
@@ -216,10 +216,21 @@
     "Ask": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["ask_id", "item_id", "owner", "tenant", "revision", "state", "asking_agent", "recipient", "terms", "digest", "evidence", "opened_at", "revised_at", "default_permitted", "acceptances"],
+      "required": ["ask_id", "item_id", "item_title", "owner", "tenant", "revision", "state", "asking_agent", "recipient", "terms", "digest", "dependents", "evidence", "opened_at", "revised_at", "default_permitted", "acceptances"],
       "properties": {
         "ask_id": {"$ref": "#/$defs/Id"},
         "item_id": {"$ref": "#/$defs/Id"},
+        "item_title": {"description": "The asked item's title, as the digest covers it.", "$ref": "#/$defs/Title"},
+        "dependents": {
+          "description": "Every conditional edge on this ask: what each option releases. Sorted by item_id. Covered by the digest, so the owner's answer is bound to the consequences shown.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["item_id", "options"],
+            "properties": {"item_id": {"$ref": "#/$defs/Id"}, "options": {"type": "array", "items": {"$ref": "#/$defs/OptionId"}}}
+          }
+        },
         "owner": {"description": "Who answers; immutable, the item's owner.", "$ref": "#/$defs/Principal"},
         "tenant": {"$ref": "#/$defs/Tenant"},
         "revision": {"type": "integer", "minimum": 1},
@@ -545,10 +556,12 @@
       }
     },
     "default_permit.input": {
-      "type": "object", "additionalProperties": false, "required": ["request_id", "ask_id", "permitted"],
+      "type": "object", "additionalProperties": false, "required": ["request_id", "ask_id", "ask_revision", "digest", "permitted"],
       "properties": {
         "request_id": {"$ref": "#/$defs/RequestId"},
         "ask_id": {"$ref": "#/$defs/Id"},
+        "ask_revision": {"description": "The revision the owner permitted (ask_stale otherwise).", "type": "integer", "minimum": 1},
+        "digest": {"description": "The terms the owner permitted (ask_stale otherwise).", "$ref": "#/$defs/Digest"},
         "permitted": {"type": "boolean"}
       }
     },
@@ -567,6 +580,7 @@
           "type": "string", "enum": ["sent", "unknown", "released"]
         },
         "message_ref": {"$ref": "#/$defs/Id"},
+        "claim_session": {"description": "released: the session whose claim is released (receipt_state when it is not the current claim).", "$ref": "#/$defs/Id"},
         "note": {"type": "string", "maxLength": 2000}
       }
     },
@@ -579,7 +593,7 @@
       "properties": {
         "request_id": {"$ref": "#/$defs/RequestId"},
         "receipt_id": {"$ref": "#/$defs/Id"},
-        "session": {"description": "The claiming session; one session holds a claim.", "$ref": "#/$defs/Id"}
+        "session": {"description": "The claiming session; one session holds a claim. When the credential is bound to a session (whoami.session), it must be that one (forbidden otherwise).", "$ref": "#/$defs/Id"}
       }
     },
     "delivery_claim.output": {

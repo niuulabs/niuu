@@ -8,6 +8,7 @@ the conformance suite and test Ledgers use, so the signing rule exists once.
 from __future__ import annotations
 
 import base64
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -18,6 +19,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from niuu.ledger_api.canonical import canonical_bytes
 
 STATEMENT_VERSION = 1
+#: An Ed25519 signature (64 bytes) in base64url without padding: exactly 86 characters.
+SIGNATURE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{86}$")
 BASES = ("explicit", "default")
 
 
@@ -78,10 +81,11 @@ def sign_statement(statement: dict[str, Any], key: Ed25519PrivateKey) -> str:
 
 def verify_statement(statement: dict[str, Any], signature: str, key: Ed25519PublicKey) -> bool:
     """True when ``signature`` is ``key``'s signature over the statement's canonical bytes."""
-    try:
-        raw = b64url_decode(signature)
-    except ValueError:
+    if not SIGNATURE_PATTERN.match(signature):
         return False
+    raw = b64url_decode(signature)
+    if len(raw) != 64 or b64url(raw) != signature:
+        return False  # a non-canonical encoding of the same bytes
     try:
         key.verify(raw, canonical_bytes(statement))
     except InvalidSignature:

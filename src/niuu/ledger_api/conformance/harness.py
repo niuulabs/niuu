@@ -13,9 +13,11 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from niuu.ledger_api import contract
 from niuu.ledger_api.canonical import terms_digest
 from niuu.ledger_api.client import LedgerClient, Reply, discover, rest_base_of
 from niuu.ledger_api.statement import build_statement, private_key_from_seed, sign_statement
@@ -23,6 +25,8 @@ from niuu.ledger_api.statement import build_statement, private_key_from_seed, si
 #: The parties a full run needs, by section of the credentials file.
 FULL_PARTIES = ("owner", "agent", "other_agent", "authority", "dispatcher")
 CREDENTIAL_KEYS = {"token", "token_file", "principal", "signing_key", "signing_key_file"}
+#: The [evidence] section: a pointer target the test instance can verify durably.
+EVIDENCE_KEYS = {"pointer_uri", "pointer_version", "pointer_sha256"}
 
 
 class CredentialsError(ValueError):
@@ -41,9 +45,9 @@ def _secret(section: dict[str, Any], name: str, base: Path, where: str) -> str |
 @dataclass(frozen=True)
 class PartyCredentials:
     section: str
-    token: str | None
+    token: str | None = field(repr=False)
     principal: str | None
-    signing_key: Ed25519PrivateKey | None
+    signing_key: Ed25519PrivateKey | None = field(repr=False)
 
 
 def load_credentials(path: Path) -> dict[str, PartyCredentials]:
@@ -54,6 +58,8 @@ def load_credentials(path: Path) -> dict[str, PartyCredentials]:
     for section, values in document.items():
         if not isinstance(values, dict):
             raise CredentialsError(f"{section} must be a [section]")
+        if section == "evidence":
+            continue
         unknown = set(values) - CREDENTIAL_KEYS
         if unknown:
             raise CredentialsError(f"[{section}] has unknown keys: {', '.join(sorted(unknown))}")
@@ -67,6 +73,16 @@ def load_credentials(path: Path) -> dict[str, PartyCredentials]:
     return out
 
 
+def load_evidence_fixture(path: Path) -> dict[str, str] | None:
+    """The [evidence] section: a pointer target provisioned on the test instance, or None."""
+    section = tomllib.loads(path.read_text(encoding="utf-8")).get("evidence")
+    if section is None:
+        return None
+    if set(section) != EVIDENCE_KEYS:
+        raise CredentialsError(f"[evidence] needs exactly {', '.join(sorted(EVIDENCE_KEYS))}")
+    return {k: str(v) for k, v in section.items()}
+
+
 @dataclass
 class Party:
     """One credential, resolved through whoami."""
@@ -76,7 +92,7 @@ class Party:
     principal: str
     tenant: str
     roles: tuple[str, ...]
-    signing_key: Ed25519PrivateKey | None = None
+    signing_key: Ed25519PrivateKey | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -91,6 +107,8 @@ class Harness:
     parties: dict[str, Party]
     other_owner: str | None
     owner_principal: str | None
+    evidence_fixture: dict[str, str] | None = None
+    max_send_bytes: int = 16 * 1024 * 1024
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     _counter: itertools.count = field(default_factory=lambda: itertools.count(1))
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -233,6 +251,17 @@ class Harness:
             "signature": sign_statement(statement, key),
         }
 
+    def permit(self, ask: dict[str, Any], by: str = "authority", permitted: bool = True) -> Reply:
+        """default_permit for the revision and digest of ``ask`` (what the owner saw)."""
+        body = {
+            "request_id": self.rid("permit"),
+            "ask_id": ask["ask_id"],
+            "ask_revision": ask["revision"],
+            "digest": ask["digest"],
+            "permitted": permitted,
+        }
+        return self.party(by).client.call("default_permit", body)
+
     def answer(
         self, ask: dict[str, Any], options: list[str], by: str = "authority", **kw: Any
     ) -> Reply:
@@ -258,7 +287,19 @@ def build_harness(
             f"no ledger-api discovery document at {response.request.url} "
             f"(HTTP {response.status_code})"
         )
-    rest_base = rest_base_of(str(response.request.url), document)
+    # No credential leaves before the document is a ledger-api/1 one and its rest_base is on
+    # the very origin the operator named (scheme, host and port): a hostile or downgraded
+    # discovery answer must not collect the suite's tokens.
+    problems = contract.schema_errors("Discovery", document, lenient=True)
+    if problems:
+        raise ConnectionError(f"the discovery document is not ledger-api/1: {problems[0]}")
+    discovery_url = str(response.request.url)
+    rest_base = rest_base_of(discovery_url, document)
+    if urlsplit(rest_base)[:2] != urlsplit(discovery_url)[:2]:
+        raise ConnectionError(
+            f"rest_base {rest_base} is not on the discovery origin {discovery_url}: refusing to "
+            "send credentials there"
+        )
     missing = [
         name for name in require if name not in credentials or credentials[name].token is None
     ]
@@ -304,20 +345,36 @@ def build_harness(
 def race(
     ledger: Harness, bodies: list[dict], party: str = "authority", call: str = "answer"
 ) -> list[Reply]:
-    """Send every body at once, one connection each (the suite's race checks)."""
-    clients = [ledger.fresh_client(party) for _ in bodies]
-    barrier = threading.Barrier(len(bodies))
-    replies: list[Reply | None] = [None] * len(bodies)
+    """Send every body to one call at once, one connection each (the suite's race checks)."""
+    return race_calls(ledger, [(party, call, body) for body in bodies])
+
+
+def race_calls(ledger: Harness, requests: list[tuple[str, str, dict]]) -> list[Reply]:
+    """Send ``(party, call, body)`` requests at once; one reply per request, in order.
+
+    A request that raised (a timeout, a dropped connection) fails the check: a race is
+    judged on every request's answer, never on the ones that happened to come back.
+    """
+    clients = [ledger.fresh_client(party) for party, _, _ in requests]
+    barrier = threading.Barrier(len(requests))
+    replies: list[Reply | None] = [None] * len(requests)
+    failures: list[str] = []
 
     def send(i: int) -> None:
-        barrier.wait()
-        replies[i] = clients[i].call(call, bodies[i])
+        _, call, body = requests[i]
+        try:
+            barrier.wait()
+            replies[i] = clients[i].call(call, body)
+        except Exception as exc:  # noqa: BLE001 - reported below, the race fails
+            failures.append(f"request {i} ({call}): {type(exc).__name__}: {exc}")
 
-    threads = [threading.Thread(target=send, args=(i,)) for i in range(len(bodies))]
+    threads = [threading.Thread(target=send, args=(i,)) for i in range(len(requests))]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
     for c in clients:
         c.close()
+    if failures:
+        raise AssertionError("a raced request got no answer: " + "; ".join(failures))
     return [r for r in replies if r is not None]

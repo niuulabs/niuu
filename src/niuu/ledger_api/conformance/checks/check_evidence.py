@@ -33,24 +33,36 @@ def test_copy_is_kept(ledger: Harness) -> None:
 
 
 def test_pointer_is_kept_pinned(ledger: Harness) -> None:
-    """A pointer with a kept scheme comes back pinned to its version and hash."""
-    schemes = ledger.discovery["evidence"]["pointer_schemes"]
-    if not schemes:
-        pytest.skip(
-            "this Ledger keeps no pointer schemes (discovery evidence.pointer_schemes is empty)"
-        )
+    """A verifiable pointer is kept pinned; a wrong hash refuses the write."""
+    fixture = ledger.evidence_fixture
+    if fixture is None:
+        pytest.skip("no [evidence] pointer target in the credentials file: pointers not checked")
     pointer = {
         "kind": "pointer",
-        "uri": f"{schemes[0]}:conformance/{ledger.run_id}",
-        "version": "v1",
-        "sha256": hashlib.sha256(BYTES).hexdigest(),
+        "uri": fixture["pointer_uri"],
+        "version": fixture["pointer_version"],
+        "sha256": fixture["pointer_sha256"],
     }
     item = ledger.create_item(evidence=[pointer])
     [ref] = item["evidence"]
-    got = ledger.owner.client.call("evidence_get", {"evidence_id": ref["evidence_id"]}).result[
-        "evidence"
-    ]
-    assert (got["uri"], got["version"], got["sha256"]) == (pointer["uri"], "v1", pointer["sha256"])
+    got = ledger.owner.client.call("evidence_get", {"evidence_id": ref["evidence_id"]}).result
+    kept = got["evidence"]
+    assert (kept["uri"], kept["version"], kept["sha256"]) == (
+        pointer["uri"],
+        pointer["version"],
+        pointer["sha256"],
+    )
+    wrong = {**pointer, "sha256": "0" * 64 if pointer["sha256"] != "0" * 64 else "1" * 64}
+    body = {
+        "request_id": ledger.rid("item"),
+        "producer_key": ledger.rid("key"),
+        "owner": ledger.owner.principal,
+        "kind": "task",
+        "title": "wrong pointer",
+        "evidence": [wrong],
+    }
+    reply = ledger.agent.client.call("item_create", body)
+    assert reply.code == "evidence_not_kept", reply.describe()
 
 
 def test_unkept_pointer_refuses_the_write(ledger: Harness) -> None:
@@ -76,8 +88,11 @@ def test_unkept_pointer_refuses_the_write(ledger: Harness) -> None:
 def test_oversized_copy_refuses_the_ask(ledger: Harness) -> None:
     """A copy above max_evidence_bytes is evidence_not_kept and the ask is not opened."""
     limit = ledger.discovery["limits"]["max_evidence_bytes"]
-    if limit > 16 * 1024 * 1024:
-        pytest.skip(f"max_evidence_bytes {limit} is too large to send in a check")
+    if limit * 4 // 3 + 4096 > ledger.max_send_bytes:
+        pytest.skip(
+            f"max_evidence_bytes {limit} needs a larger body than --ledger-max-send-bytes "
+            f"{ledger.max_send_bytes}: the limit was not checked"
+        )
     item = ledger.create_item()
     reply = ledger.agent.client.call(
         "ask_open",

@@ -19,9 +19,9 @@ addition or, where it would break a reader, by `2`.
 6. **One ask per item, immutable owner.** Re-asking is a new revision of the same ask; a withdrawn ask is final (a new
    question is a new item).
 7. **Conditional edges.** A dependency on any item that carries an ask must be conditional; a met edge is never
-   recalled; a blocked edge (withdrawn, or rejected) is cleared only by the owner or an authority removing it; a new
-   revision turns a blocked edge back to pending. Protection covers **both ends** of a conditional edge and items with
-   an open ask, whatever the ask's state.
+   recalled; an edge blocked by a withdrawal is cleared only by the owner or an authority removing it; one blocked by
+   a rejection also returns to pending when the owner or an authority revises the ask. Protection covers **both ends**
+   of a conditional edge and items with an open ask, whatever the ask's state.
 8. **Edges only by `edge_add`.** `item_create` takes no dependencies, so "conditional at capture too" is one rule in
    one call.
 9. **Defaults permitted per revision.** `default_permit` is an authority call recorded from an owner act; a revision
@@ -40,6 +40,16 @@ addition or, where it would break a reader, by `2`.
     client can redraw without another read.
 16. **Not in 1.0:** adoption of orphaned asks (declared capability `adoption`, not tested), agent-wide defaults,
     multiple tenants per credential, uploads, MCP transport details beyond the tool list.
-17. **The suite needs five credentials and one owner name** (owner, two agents, an authority with its signing key, a
+17. **Consequences bound to the revision.** The digest covers the item title and the conditional dependents; while an
+    ask is open, changing either writes a new revision. Options a pending dependent names keep their meaning across
+    revisions (`option_in_use`). Only the owner or an authority reopens an answered ask.
+18. **Permissions bound to terms.** `default_permit` names the revision and digest the owner saw.
+19. **Request ids bound to their call; retried claims re-checked.** A replay never authorises acting on a claim that
+    is no longer held.
+20. **Sessions.** A claim's session is checked against the credential when the credential is bound to a session;
+    otherwise it is the caller's own name for it. Lexi binds agent credentials to sessions through Forge.
+21. **Every path.** The safeguards bind an implementation's native calls too; the suite tests `ledger-api/1` only.
+22. **Forge's start check without pytest** (`niuu.ledger_api.startcheck`); pytest is needed only for the full suite.
+23. **The suite needs five credentials and one owner name** (owner, two agents, an authority with its signing key, a
     dispatcher; `other_owner`). A Ledger's test instance provisions them; the suite never needs the Ledger's own
     secrets.

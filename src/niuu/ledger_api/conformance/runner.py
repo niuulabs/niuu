@@ -20,6 +20,7 @@ def run_conformance(
     report: Path | None = None,
     timeout_s: float = 30.0,
     concurrency: int = 8,
+    max_send_bytes: int = 16 * 1024 * 1024,
     select: str | None = None,
     extra_args: list[str] | None = None,
 ) -> int:
@@ -46,6 +47,8 @@ def run_conformance(
         str(timeout_s),
         "--ledger-concurrency",
         str(concurrency),
+        "--ledger-max-send-bytes",
+        str(max_send_bytes),
         "-q",
         "-rfE",
     ]

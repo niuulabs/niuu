@@ -38,6 +38,10 @@ MUTATIONS = frozenset(
         "withdraw_unprotects",
         "no_replay",
         "default_unchecked",
+        "plain_edge_after_answer",
+        "permit_any_revision",
+        "unbound_consequences",
+        "replay_stale_claim",
     }
 )
 OPEN_RECEIPT_STATES = {"pending", "sent", "unknown", "claimed"}
@@ -104,6 +108,7 @@ class ReferenceLedger:
         mutations: frozenset[str] = frozenset(),
         max_evidence_bytes: int = 64 * 1024,
         pointer_schemes: tuple[str, ...] = ("artifact",),
+        pointer_targets: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         unknown = mutations - MUTATIONS
         if unknown:
@@ -114,6 +119,8 @@ class ReferenceLedger:
         self.mutations = mutations
         self.max_evidence_bytes = max_evidence_bytes
         self.pointer_schemes = pointer_schemes
+        #: The pointer targets this Ledger can verify durably: uri -> (version, sha256).
+        self.pointer_targets = pointer_targets or {}
         self.generation = uuid.uuid4().hex[:8]
         self.s = State()
         self.max_page = 200
@@ -174,34 +181,48 @@ class ReferenceLedger:
             if definition.write and cred.read_only:
                 raise Refusal("forbidden", "this credential is read-only")
             handler = getattr(self, f"c_{name}")
-            if not definition.write or name == "answer":
+            if not definition.write:
+                result = await handler(cred, body)
+            elif name == "answer":
                 result = await handler(cred, body)
             else:
-                result = await self._write(cred, body, handler)
+                result = await self._write(cred, name, body, handler)
             return JSONResponse({"ok": True, "result": result})
         except Refusal as r:
             return self._error(r)
 
-    def _replay(self, cred: Credential, body: dict) -> dict | None:
+    @staticmethod
+    def _request_key(call: str, body: dict) -> bytes:
+        return canonical_bytes({"call": call, "body": body})
+
+    def _replay(self, cred: Credential, call: str, body: dict) -> dict | None:
         if "no_replay" in self.mutations:
             return None
         stored = self.s.requests.get((cred.principal, body["request_id"]))
         if stored is None:
             return None
-        if stored[0] != canonical_bytes(body):
-            raise Refusal("request_id_reused", "this request id was used for another body")
+        if stored[0] != self._request_key(call, body):
+            raise Refusal("request_id_reused", "this request id was used for another call or body")
+        if call == "delivery_claim" and "replay_stale_claim" not in self.mutations:
+            # A replayed claim authorises acting: only while this session still holds it.
+            r = self._recipient_receipt(cred, body["receipt_id"])
+            if r["state"] != "claimed" or r["claim"]["session"] != body["session"]:
+                raise Refusal("receipt_claimed", "this session no longer holds the claim")
         return {**stored[1], "replayed": True}
 
-    def _store(self, cred: Credential, body: dict, result: dict) -> dict:
-        self.s.requests[(cred.principal, body["request_id"])] = (canonical_bytes(body), result)
+    def _store(self, cred: Credential, call: str, body: dict, result: dict) -> dict:
+        self.s.requests[(cred.principal, body["request_id"])] = (
+            self._request_key(call, body),
+            result,
+        )
         return result
 
-    async def _write(self, cred: Credential, body: dict, handler: Any) -> dict:
-        replay = self._replay(cred, body)
+    async def _write(self, cred: Credential, call: str, body: dict, handler: Any) -> dict:
+        replay = self._replay(cred, call, body)
         if replay is not None:
             return replay
         result = await handler(cred, body)
-        return self._store(cred, body, {**result, "replayed": False})
+        return self._store(cred, call, body, {**result, "replayed": False})
 
     def _event(self, type_: str, item_id: str, by: str, **extra: Any) -> None:
         self.s.events.append(
@@ -302,6 +323,8 @@ class ReferenceLedger:
             scheme = e["uri"].split(":", 1)[0]
             if scheme not in self.pointer_schemes:
                 raise Refusal("evidence_not_kept", f"pointers with scheme {scheme} are not kept")
+            if self.pointer_targets.get(e["uri"]) != (e["version"], e["sha256"]):
+                raise Refusal("evidence_not_kept", "the pointer's version and hash do not verify")
             ref = {
                 "evidence_id": eid,
                 "kind": "pointer",
@@ -329,6 +352,20 @@ class ReferenceLedger:
         if not set(roles) & set(cred.roles):
             raise Refusal(code, f"needs one of the roles {roles}")
 
+    def _owner_scope(self, cred: Credential, owner: str) -> None:
+        """A credential that is only an owner acts on its own items only."""
+        only_owner = "owner" in cred.roles and not set(cred.roles) & {
+            "agent",
+            "answer_authority",
+            "dispatcher",
+        }
+        if only_owner and owner != cred.principal:
+            raise Refusal("forbidden", "an owner acts on its own items only")
+
+    def _current_acceptance(self, ask: dict) -> dict | None:
+        current = [a for a in ask["_acceptances"] if a["ask_revision"] == ask["revision"]]
+        return current[0] if current else None
+
     def _may_protect(self, cred: Credential, owner: str) -> bool:
         if "answer_authority" in cred.roles:
             return True
@@ -336,6 +373,7 @@ class ReferenceLedger:
 
     async def c_item_create(self, cred: Credential, b: dict) -> dict:
         self._need(cred, "owner", "agent")
+        self._owner_scope(cred, b["owner"])
         if b["kind"] not in self.kinds:
             raise Refusal("validation_failed", "unknown kind")
         content = canonical_bytes(
@@ -386,15 +424,19 @@ class ReferenceLedger:
     async def c_item_update(self, cred: Credential, b: dict) -> dict:
         self._need(cred, "owner", "agent")
         item = self._item(b["item_id"])
+        self._owner_scope(cred, item["owner"])
         if item["state"] != "open":
             raise Refusal("item_closed", "the item is closed")
         if b["if_revision"] != item["revision"]:
             raise Refusal("revision_conflict", "the item changed")
+        retitled = "title" in b and b["title"] != item["title"]
         for k in ("title", "body"):
             if k in b:
                 item[k] = b[k]
         self._touch(item)
         self._event("item.updated", item["item_id"], cred.principal)
+        if retitled:
+            self._consequences_changed(item.get("_ask"), cred.principal)
         return {"item": self._render_item(item)}
 
     def _protected_item(self, item: dict) -> bool:
@@ -415,6 +457,7 @@ class ReferenceLedger:
     async def c_item_close(self, cred: Credential, b: dict) -> dict:
         self._need(cred, "owner", "agent", "answer_authority")
         item = self._item(b["item_id"])
+        self._owner_scope(cred, item["owner"])
         if item["state"] != "open":
             raise Refusal("item_closed", "the item is closed")
         if self._protected_item(item) and not self._may_protect(cred, item["owner"]):
@@ -441,9 +484,15 @@ class ReferenceLedger:
         src, dst = self._item(b["from"]), self._item(b["to"])
         if src["state"] != "open":
             raise Refusal("item_closed", "the dependent item is closed")
+        self._owner_scope(cred, src["owner"])
         condition = b.get("condition")
         ask_id = dst.get("_ask")
-        if ask_id is not None and condition is None:
+        lax = (
+            "plain_edge_after_answer" in self.mutations
+            and ask_id is not None
+            and self.s.asks[ask_id]["state"] != "open"
+        )
+        if ask_id is not None and condition is None and not lax:
             raise Refusal("conditional_edge_required", "the prerequisite carries an ask")
         if condition is not None:
             if condition["ask_id"] != ask_id:
@@ -461,9 +510,18 @@ class ReferenceLedger:
                 raise Refusal("validation_failed", "the edge exists with another condition")
             return {"edge": self._render_edge(self.s.edges[key])}
         edge = Edge(b["from"], b["to"], condition)
+        if condition is not None:
+            # Added after an accepted answer: it follows that acceptance (met if it permits).
+            current = self._current_acceptance(self.s.asks[ask_id])
+            if current is not None and set(condition["options"]) & set(
+                current["answer"]["options"]
+            ):
+                edge.released = True
         self.s.edges[key] = edge
         self._touch(src)
         self._event("edge.added", b["from"], cred.principal)
+        if condition is not None:
+            self._consequences_changed(ask_id, cred.principal)
         return {"edge": self._render_edge(edge)}
 
     async def c_edge_remove(self, cred: Credential, b: dict) -> dict:
@@ -484,6 +542,8 @@ class ReferenceLedger:
         del self.s.edges[key]
         self._touch(self.s.items[edge.src])
         self._event("edge.removed", edge.src, cred.principal)
+        if edge.condition is not None:
+            self._consequences_changed(edge.condition["ask_id"], cred.principal)
         return {"removed": rendered}
 
     def _check_terms(self, terms: dict) -> None:
@@ -497,6 +557,8 @@ class ReferenceLedger:
         if sum(1 for o in options if o.get("recommended")) > 1:
             raise Refusal("validation_failed", "at most one option is recommended")
         default = terms.get("default")
+        if default is not None and terms["text"] == "required":
+            raise Refusal("validation_failed", "a default cannot apply where text is required")
         if default is not None and default["option"] not in {o["id"] for o in options}:
             raise Refusal("validation_failed", "default.option is not an option")
 
@@ -515,11 +577,39 @@ class ReferenceLedger:
                 else datetime.fromisoformat(default["at"].replace("Z", "+00:00"))
             )
             ask["default_due_at"] = _ts(due)
+        self._bind(ask)
+
+    def _dependents(self, ask_id: str) -> list[dict]:
+        found = [
+            {"item_id": e.src, "options": e.condition["options"]}
+            for e in self.s.edges.values()
+            if e.condition is not None and e.condition["ask_id"] == ask_id
+        ]
+        return sorted(found, key=lambda d: d["item_id"])
+
+    def _bind(self, ask: dict) -> None:
+        """Freeze what this revision shows (title, consequences) and digest it."""
+        ask["item_title"] = self.s.items[ask["item_id"]]["title"]
+        ask["dependents"] = self._dependents(ask["ask_id"])
         ask["digest"] = terms_digest(ask)
+
+    def _consequences_changed(self, ask_id: str | None, by: str) -> None:
+        """An open ask whose title or consequences changed gets a new revision (a stale tap)."""
+        if ask_id is None or "unbound_consequences" in self.mutations:
+            return
+        ask = self.s.asks[ask_id]
+        if ask["state"] != "open":
+            return
+        ask["revision"] += 1
+        ask["revised_at"] = _ts(_now())
+        ask["default_permitted"] = False
+        self._bind(ask)
+        self._event("ask.revised", ask["item_id"], by, ask_id=ask_id, ask_revision=ask["revision"])
 
     async def c_ask_open(self, cred: Credential, b: dict) -> dict:
         self._need(cred, "owner", "agent")
         item = self._item(b["item_id"])
+        self._owner_scope(cred, item["owner"])
         if item["state"] != "open":
             raise Refusal("item_closed", "the item is closed")
         if item.get("_ask"):
@@ -540,6 +630,7 @@ class ReferenceLedger:
         ask = {
             "ask_id": ask_id,
             "item_id": item["item_id"],
+            "dependents": [],
             "owner": item["owner"],
             "tenant": self.tenant,
             "revision": 1,
@@ -555,6 +646,19 @@ class ReferenceLedger:
         self._event("ask.opened", item["item_id"], cred.principal, ask_id=ask_id, ask_revision=1)
         return {"ask": self._render_ask(ask)}
 
+    def _check_options_kept(self, ask: dict, terms: dict) -> None:
+        """Options a not-yet-met conditional edge names keep their meaning across revisions."""
+        old = {o["id"]: o for o in ask["terms"]["options"]}
+        new = {o["id"]: o for o in terms["options"]}
+        keys = ("label", "description", "next_step")
+        for e in self.s.edges.values():
+            if e.condition is None or e.condition["ask_id"] != ask["ask_id"] or e.released:
+                continue
+            for option_id in e.condition["options"]:
+                before, after = old.get(option_id, {}), new.get(option_id)
+                if after is None or any(before.get(k) != after.get(k) for k in keys):
+                    raise Refusal("option_in_use", f"option {option_id} is named by a dependency")
+
     def _may_steer(self, cred: Credential, ask: dict) -> bool:
         return cred.principal == ask["asking_agent"] or self._may_protect(cred, ask["owner"])
 
@@ -565,11 +669,14 @@ class ReferenceLedger:
             raise Refusal("forbidden", "not the asking agent, the owner or an authority")
         if ask["state"] == "withdrawn":
             raise Refusal("ask_closed", "the ask is withdrawn")
+        if ask["state"] == "answered" and not self._may_protect(cred, ask["owner"]):
+            raise Refusal("forbidden", "only the owner or an answer authority reopens an answer")
         if b["if_revision"] != ask["revision"]:
             raise Refusal("ask_stale", "another revision is current", current=self._render_ask(ask))
         if self.s.items[ask["item_id"]]["state"] != "open":
             raise Refusal("item_closed", "the item is closed")
         self._check_terms(b["terms"])
+        self._check_options_kept(ask, b["terms"])
         evidence = self._keep_evidence(b.get("evidence", []))
         ask["revision"] += 1
         ask["state"] = "open"
@@ -644,6 +751,8 @@ class ReferenceLedger:
             raise Refusal("statement_invalid", "the statement does not verify")
         if key is None and "agent_answers" not in self.mutations:
             raise Refusal("statement_invalid", "no key for this authority")
+        if st["answer"]["options"] != sorted(st["answer"]["options"]):
+            raise Refusal("statement_invalid", "a signed answer lists its options sorted")
         ask = self._ask(st["ask_id"])
         if (st["tenant"], st["owner"], st["item_id"]) != (
             ask["tenant"],
@@ -651,7 +760,7 @@ class ReferenceLedger:
             ask["item_id"],
         ):
             raise Refusal("statement_invalid", "the statement is for another ask")
-        replay = self._replay(cred, b)
+        replay = self._replay(cred, "answer", b)
         if replay is not None:
             return replay
         if ask["state"] == "withdrawn":
@@ -725,9 +834,8 @@ class ReferenceLedger:
             ask_revision=st["ask_revision"],
             receipt_id=receipt_id,
         )
-        return self._store(
-            cred, b, {"acceptance": dict(acceptance), "receipt": dict(receipt), "replayed": False}
-        )
+        result = {"acceptance": dict(acceptance), "receipt": dict(receipt), "replayed": False}
+        return self._store(cred, "answer", b, result)
 
     async def c_default_permit(self, cred: Credential, b: dict) -> dict:
         self._need(cred, "answer_authority", code="not_answer_authority")
@@ -736,6 +844,13 @@ class ReferenceLedger:
             raise Refusal("ask_closed", "the ask is not open")
         if "default" not in ask["terms"]:
             raise Refusal("default_not_permitted", "the ask has no default")
+        if "permit_any_revision" not in self.mutations and (b["ask_revision"], b["digest"]) != (
+            ask["revision"],
+            ask["digest"],
+        ):
+            raise Refusal(
+                "ask_stale", "the owner permitted other terms", current=self._render_ask(ask)
+            )
         ask["default_permitted"] = b["permitted"]
         self._event(
             "ask.default_permitted",
@@ -764,6 +879,9 @@ class ReferenceLedger:
         }
         if r["state"] not in allowed[b["event"]]:
             raise Refusal("receipt_state", f"{b['event']} is not possible from {r['state']}")
+        if b["event"] == "released" and r["state"] == "claimed":
+            if b.get("claim_session") != r["claim"]["session"]:
+                raise Refusal("receipt_state", "claim_session is not the current claim")
         r["state"] = "sent" if b["event"] == "released" else b["event"]
         r.pop("claim", None)
         if "message_ref" in b:

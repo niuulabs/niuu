@@ -39,7 +39,8 @@ def _setup(ledger: Harness) -> tuple[dict, dict, dict]:
         {"ask_id": ask["ask_id"], "options": ["approve"]},
     )
     assert edge.result["edge"]["state"] == "pending", edge.describe()
-    return decision, ask, task
+    # The new dependent is a consequence the owner must see: the ask has a new revision.
+    return decision, ledger.get_ask(ask["ask_id"]), task
 
 
 def _edge_state(ledger: Harness, task_id: str, decision_id: str) -> str | None:
@@ -128,7 +129,7 @@ def test_permitting_answer_releases(ledger: Harness) -> None:
         {
             "request_id": ledger.rid("rev"),
             "ask_id": ask["ask_id"],
-            "if_revision": 1,
+            "if_revision": ask["revision"],
             "terms": ledger.terms(question="Again?"),
         },
     ).result
@@ -170,7 +171,7 @@ def test_revision_after_rejection_reopens_the_edge(ledger: Harness) -> None:
         {
             "request_id": ledger.rid("rev"),
             "ask_id": ask["ask_id"],
-            "if_revision": 1,
+            "if_revision": ask["revision"],
             "terms": ledger.terms(),
         },
     ).result["ask"]
@@ -198,3 +199,52 @@ def test_plain_edges_are_not_protected(ledger: Harness) -> None:
     assert ledger.get_item(a["item_id"])["item"]["ready"] is False
     assert _remove(ledger, "agent", a["item_id"], b["item_id"]).ok
     assert ledger.get_item(a["item_id"])["item"]["ready"] is True
+
+
+def test_plain_edge_refused_after_answer_or_withdrawal(ledger: Harness) -> None:
+    """A plain dependency onto an answered or withdrawn ask's item is refused as well."""
+    rejected, ask = ledger.item_with_ask()
+    assert ledger.answer(ask, ["reject"]).ok
+    withdrawn, other = ledger.item_with_ask()
+    ledger.agent.client.call(
+        "ask_withdraw", {"request_id": ledger.rid("wd"), "ask_id": other["ask_id"]}
+    ).result
+    for decision in (rejected, withdrawn):
+        task = ledger.create_item(kind="task")
+        reply = _edge(ledger, "agent", task["item_id"], decision["item_id"])
+        assert reply.code == "conditional_edge_required", reply.describe()
+
+
+def test_edge_added_after_the_answer_follows_it(ledger: Harness) -> None:
+    """A conditional edge added after an acceptance is met if it permits, blocked if not."""
+    decision, ask = ledger.item_with_ask()
+    assert ledger.answer(ask, ["approve"]).ok
+    permitted = ledger.create_item(kind="task")
+    refused = ledger.create_item(kind="task")
+    cond = {"ask_id": ask["ask_id"]}
+    met = _edge(
+        ledger, "agent", permitted["item_id"], decision["item_id"], {**cond, "options": ["approve"]}
+    )
+    assert met.result["edge"]["state"] == "met"
+    blocked = _edge(
+        ledger, "agent", refused["item_id"], decision["item_id"], {**cond, "options": ["reject"]}
+    )
+    assert blocked.result["edge"]["state"] == "blocked"
+    assert ledger.get_item(permitted["item_id"])["item"]["ready"] is True
+    assert ledger.get_item(refused["item_id"])["item"]["ready"] is False
+
+
+def test_only_owner_or_authority_reopens_an_answer(ledger: Harness) -> None:
+    """The asking agent cannot revise an answered ask (it would supersede the owner's answer)."""
+    _, ask = ledger.item_with_ask()
+    assert ledger.answer(ask, ["reject"]).ok
+    reply = ledger.agent.client.call(
+        "ask_revise",
+        {
+            "request_id": ledger.rid("rev"),
+            "ask_id": ask["ask_id"],
+            "if_revision": 1,
+            "terms": ledger.terms(),
+        },
+    )
+    assert reply.code == "forbidden", reply.describe()

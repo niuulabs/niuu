@@ -125,7 +125,7 @@ def test_feed_carries_every_change_in_order(ledger: Harness) -> None:
     mine = [e for e in events if e["item_id"] == item["item_id"]]
     types = [e["type"] for e in mine]
     for expected in ("item.created", "ask.opened", "ask.answered"):
-        assert expected in types, types
+        assert types.count(expected) == 1, types
     assert types.index("item.created") < types.index("ask.opened") < types.index("ask.answered")
     answered = next(e for e in mine if e["type"] == "ask.answered")
     assert (

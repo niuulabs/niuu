@@ -26,6 +26,8 @@ from niuu.ledger_api.statement import (
 ASK = {
     "ask_id": "A-1",
     "item_id": "I-1",
+    "item_title": "Ship the change",
+    "dependents": [{"item_id": "I-2", "options": ["yes"]}],
     "owner": "person:alex",
     "tenant": "home",
     "revision": 2,
@@ -98,3 +100,49 @@ def test_key_from_seed() -> None:
     assert public_key_b64url(key) == public_key_b64url(key.public_key())
     with pytest.raises(ValueError):
         private_key_from_seed(b64url(b"short"))
+
+
+def _vectors() -> dict:
+    import json
+
+    from niuu.ledger_api import contract
+
+    return json.loads((contract.contract_dir() / "vectors.json").read_text(encoding="utf-8"))
+
+
+def test_known_answer_vectors() -> None:
+    vectors = _vectors()
+    for case in vectors["canonical"]:
+        assert canonical_text(case["value"]) == case["text"]
+    d = vectors["digest"]
+    assert canonical_text(digest_input(d["ask"])) == d["digest_input_text"]
+    assert terms_digest(d["ask"]) == d["digest"]
+    s = vectors["statement"]
+    key = private_key_from_seed(s["seed_b64url"])
+    assert public_key_b64url(key) == s["public_key_b64url"]
+    assert canonical_text(s["statement"]) == s["canonical_text"]
+    assert sign_statement(s["statement"], key) == s["signature"]
+    assert verify_statement(s["statement"], s["signature"], key.public_key())
+
+
+def test_integers_and_unicode_are_bounded() -> None:
+    assert canonical_text(2**53 - 1) == "9007199254740991"
+    with pytest.raises(CanonicalError):
+        canonical_text(2**53)
+    with pytest.raises(CanonicalError):
+        canonical_text({"k": "\ud800"})
+
+
+def test_signature_encoding_is_strict() -> None:
+    s = _vectors()["statement"]
+    key = private_key_from_seed(s["seed_b64url"]).public_key()
+    sig = s["signature"]
+    assert verify_statement(s["statement"], sig, key)
+    # The last character carries 2 spare bits: a different character decoding to the same
+    # bytes is a non-canonical encoding and is refused.
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    last = alphabet.index(sig[-1])
+    twin = alphabet[(last & ~0b11) | ((last + 1) & 0b11)]
+    assert not verify_statement(s["statement"], sig[:-1] + twin, key)
+    assert not verify_statement(s["statement"], sig + "A", key)
+    assert not verify_statement(s["statement"], sig[:-2] + "==", key)

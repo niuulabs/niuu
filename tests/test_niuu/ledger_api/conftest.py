@@ -27,6 +27,10 @@ TOKENS = {
 }
 
 
+#: The pointer target the reference Ledger can verify (a provisioned fixture).
+POINTER_TARGETS = {"artifact:conformance/report": ("v3", "ab" * 32)}
+
+
 @dataclass
 class Served:
     url: str
@@ -50,6 +54,14 @@ def _write_credentials(path: Path, key: Ed25519PrivateKey, sections: tuple[str, 
             lines.append(f'signing_key = "{b64url(seed)}"')
         lines.append("")
     lines += ["[other_owner]", 'principal = "person:blake"', ""]
+    uri, (version, sha) = next(iter(POINTER_TARGETS.items()))
+    lines += [
+        "[evidence]",
+        f'pointer_uri = "{uri}"',
+        f'pointer_version = "{version}"',
+        f'pointer_sha256 = "{sha}"',
+        "",
+    ]
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
@@ -66,6 +78,7 @@ def serve_ledger(tmp_path: Path) -> Iterator[Callable[..., Served]]:
             credentials={tok: cred for tok, cred in TOKENS.values()},
             authorities={"authority:forge": public_key_b64url(key)},
             mutations=mutations,
+            pointer_targets=POINTER_TARGETS,
         )
         port = _free_port()
         server = uvicorn.Server(

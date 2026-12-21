@@ -100,6 +100,16 @@
               }
             }
           },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
           "401": {
             "description": "unauthenticated",
             "content": {
@@ -1052,7 +1062,7 @@
     "/ask_revise": {
       "post": {
         "operationId": "ask_revise",
-        "summary": "A new ask revision (new terms, new digest), by the asking agent, the owner or an answer authority. An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
+        "summary": "A new ask revision (new terms, new digest), by the asking agent, the owner or an answer authority. Options named by a conditional edge that is not yet met keep their id, label, description and next step (option_in_use). An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
         "x-ledger-roles": [
           "owner",
           "agent",
@@ -1134,7 +1144,7 @@
             }
           },
           "409": {
-            "description": "ask_closed | ask_stale | request_id_reused",
+            "description": "ask_closed | ask_stale | option_in_use | request_id_reused",
             "content": {
               "application/json": {
                 "schema": {
@@ -1559,7 +1569,7 @@
     "/default_permit": {
       "post": {
         "operationId": "default_permit",
-        "summary": "Permit (or revoke) the current revision's default, from the owner's act. Without it a default answer is refused and the ask waits.",
+        "summary": "Permit (or revoke) the default of the exact revision and digest the owner saw, from the owner's act. Without it a default answer is refused and the ask waits.",
         "x-ledger-roles": [
           "answer_authority"
         ],
@@ -1639,7 +1649,7 @@
             }
           },
           "409": {
-            "description": "ask_closed | default_not_permitted | request_id_reused",
+            "description": "ask_closed | ask_stale | default_not_permitted | request_id_reused",
             "content": {
               "application/json": {
                 "schema": {

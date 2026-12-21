@@ -5,6 +5,7 @@ from __future__ import annotations
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from niuu.ledger_api.conformance.harness import Harness, race
+from niuu.ledger_api.statement import sign_statement
 
 
 def test_accepted_answer_writes_acceptance_and_receipt(ledger: Harness) -> None:
@@ -224,3 +225,13 @@ def test_concurrent_retries_of_one_answer_agree(ledger: Harness) -> None:
     assert all(r.ok for r in replies), [r.describe() for r in replies]
     assert len({r.result["acceptance"]["acceptance_id"] for r in replies}) == 1
     assert sum(1 for r in replies if r.result["replayed"] is False) == 1
+
+
+def test_signed_options_are_sorted(ledger: Harness) -> None:
+    """A statement listing its options unsorted is statement_invalid (one canonical answer)."""
+    _, ask = ledger.item_with_ask(select="many")
+    body = ledger.answer_body(ask, ["approve", "reject"])
+    body["statement"]["answer"] = {"options": ["reject", "approve"]}
+    body["signature"] = sign_statement(body["statement"], ledger.authority.signing_key)
+    reply = ledger.authority.client.call("answer", body)
+    assert reply.code == "statement_invalid", reply.describe()

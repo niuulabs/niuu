@@ -76,6 +76,10 @@ def test_one_ask_per_item(ledger: Harness) -> None:
             {"default": {"option": "nope", "after": "PT1H", "terms": "t"}},
         ),
         ("an unknown term", {"colour": "blue"}),
+        (
+            "a default where text is required",
+            {"text": "required", "default": {"option": "approve", "after": "PT1H", "terms": "t"}},
+        ),
     ],
 )
 def test_invalid_terms_are_refused(ledger: Harness, case: str, over: dict) -> None:
@@ -163,3 +167,75 @@ def test_withdrawn_ask_is_final(ledger: Harness) -> None:
         "ask_withdraw", {"request_id": ledger.rid("wd"), "ask_id": ask["ask_id"]}
     )
     assert again.code == "ask_closed", again.describe()
+
+
+def test_consequences_are_bound_to_the_revision(ledger: Harness) -> None:
+    """While an ask is open, a new conditional dependent or a new title is a new revision."""
+    item, ask = ledger.item_with_ask()
+    task = ledger.create_item(kind="task")
+    ledger.agent.client.call(
+        "edge_add",
+        {
+            "request_id": ledger.rid("edge"),
+            "from": task["item_id"],
+            "to": item["item_id"],
+            "condition": {"ask_id": ask["ask_id"], "options": ["approve"]},
+        },
+    ).result
+    bound = ledger.get_ask(ask["ask_id"])
+    assert bound["revision"] == 2 and bound["digest"] == ledger.digest_of(bound)
+    assert bound["dependents"] == [{"item_id": task["item_id"], "options": ["approve"]}]
+    stale = ledger.answer(ask, ["approve"])
+    assert stale.code == "ask_stale", stale.describe()
+    current = ledger.get_item(item["item_id"])["item"]
+    ledger.agent.client.call(
+        "item_update",
+        {
+            "request_id": ledger.rid("upd"),
+            "item_id": item["item_id"],
+            "if_revision": current["revision"],
+            "title": "Renamed while asked",
+        },
+    ).result
+    renamed = ledger.get_ask(ask["ask_id"])
+    assert renamed["revision"] == 3 and renamed["item_title"] == "Renamed while asked"
+    assert ledger.answer(bound, ["approve"]).code == "ask_stale"
+    assert ledger.answer(renamed, ["approve"]).ok
+
+
+def test_options_named_by_dependents_keep_their_meaning(ledger: Harness) -> None:
+    """A revision cannot remove or reword an option a pending edge names (option_in_use)."""
+    item, ask = ledger.item_with_ask()
+    task = ledger.create_item(kind="task")
+    ledger.agent.client.call(
+        "edge_add",
+        {
+            "request_id": ledger.rid("edge"),
+            "from": task["item_id"],
+            "to": item["item_id"],
+            "condition": {"ask_id": ask["ask_id"], "options": ["approve"]},
+        },
+    ).result
+    current = ledger.get_ask(ask["ask_id"])
+    reworded = ledger.terms()
+    reworded["options"][0] = {**reworded["options"][0], "label": "Reject everything"}
+    reply = ledger.agent.client.call(
+        "ask_revise",
+        {
+            "request_id": ledger.rid("rev"),
+            "ask_id": ask["ask_id"],
+            "if_revision": current["revision"],
+            "terms": reworded,
+        },
+    )
+    assert reply.code == "option_in_use", reply.describe()
+    reasked = ledger.terms(question="Ship it on Monday?")
+    assert ledger.agent.client.call(
+        "ask_revise",
+        {
+            "request_id": ledger.rid("rev"),
+            "ask_id": ask["ask_id"],
+            "if_revision": current["revision"],
+            "terms": reasked,
+        },
+    ).ok

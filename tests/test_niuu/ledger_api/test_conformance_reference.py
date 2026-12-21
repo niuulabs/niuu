@@ -39,6 +39,13 @@ MUTANTS = {
         "check_items or retr",
         {"test_request_id_replays_and_reuse_is_refused", "test_outcome_unknown_retry_replays"},
     ),
+    "plain_edge_after_answer": (
+        "check_protection",
+        {"test_plain_edge_refused_after_answer_or_withdrawal"},
+    ),
+    "permit_any_revision": ("check_defaults", {"test_permission_is_bound_to_the_terms_seen"}),
+    "unbound_consequences": ("check_asks", {"test_consequences_are_bound_to_the_revision"}),
+    "replay_stale_claim": ("check_delivery", {"test_replayed_claim_is_rechecked"}),
     "default_unchecked": (
         "check_defaults",
         {
@@ -179,3 +186,52 @@ def test_cli_runs_the_suite(serve_ledger: Callable[..., Served], tmp_path: Path)
         ],
     )
     assert low.exit_code != 0 and "at least 2" in low.output
+
+
+def test_secrets_stay_out_of_reprs(tmp_path: Path) -> None:
+    from niuu.ledger_api.client import LedgerClient
+
+    creds = tmp_path / "c.toml"
+    creds.write_text(
+        '[agent]\ntoken = "SENTINEL-TOKEN"\n[authority]\ntoken = "t"\nsigning_key = "'
+        + "A" * 43
+        + '"\n'
+    )
+    loaded = load_credentials(creds)
+    text = repr(loaded)
+    client = LedgerClient("http://127.0.0.1:9", "SENTINEL-TOKEN", 1.0)
+    try:
+        text += repr(client)
+    finally:
+        client.close()
+    assert "SENTINEL" not in text and "AAAA" not in text
+
+
+def test_no_credential_leaves_for_a_foreign_or_bad_discovery(
+    serve_ledger: Callable[..., Served], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from niuu.ledger_api.conformance import harness as harness_module
+
+    served = serve_ledger()
+    creds = load_credentials(served.credentials)
+    real_response, real_doc = harness_module.discover(served.url, 5)
+    sent: list[str] = []
+    monkeypatch.setattr(
+        harness_module.LedgerClient, "call", lambda self, *a, **k: sent.append(a[0])
+    )
+    for doc, message in (
+        (
+            {**real_doc, "rest_base": "http://127.0.0.2:9/ledger-api/v1"},
+            "not on the discovery origin",
+        ),
+        ({**real_doc, "version": "2.0"}, "not ledger-api/1"),
+    ):
+        monkeypatch.setattr(harness_module, "discover", lambda url, t, d=doc: (real_response, d))
+        with pytest.raises(ConnectionError, match=message):
+            harness_module.build_harness(
+                url=served.url, credentials=creds, timeout_s=5, concurrency=2, require=()
+            )
+    assert sent == []
+    assert isinstance(real_response, httpx.Response)

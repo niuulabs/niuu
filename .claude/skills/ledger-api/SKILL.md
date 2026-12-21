@@ -30,6 +30,8 @@ work around an open question. The contract: `docs/ledger-api/README.md`; tools: 
    as a copy or a durable pointer; if the Ledger cannot keep it, the ask is refused — fix the evidence, do not drop it.
 3. Work that must wait for the answer: `ledger_edge_add {from: <your work item>, to: <decision item>,
    condition: {ask_id, options: [<the ids that permit it>]}}`. A plain dependency on an item with an ask is refused.
+   Add these edges before the owner looks: each one is a consequence the owner must see, so it makes a new ask
+   revision, and a card drawn earlier goes stale.
 4. Stop and wait. Do not close the decision item, remove the edge or record the answer yourself: those steps are
    protected and refused for agents, even after you withdraw the ask.
 
@@ -38,14 +40,17 @@ work around an open question. The contract: `docs/ledger-api/README.md`; tools: 
 The answer reaches your session as a message whose request id is the receipt id. Then:
 
 1. `ledger_delivery_claim {receipt_id, session: <your session id>}` **before acting**. `receipt_claimed`: another
-   session holds it — do not act. `receipt_superseded`: the owner changed the question — do not act on it.
+   session holds it — do not act. `receipt_superseded`: the owner changed the question — do not act on it. If the
+   claim timed out, retry it with the same `request_id`: the Ledger re-checks, so a success means the claim is yours.
 2. Act on exactly the claim's `acceptance.answer` (option ids and any text).
 3. `ledger_delivery_ack {receipt_id, session, outcome: done | failed | declined}`.
 4. Record follow-up work as new items; your conditional dependents become Ready on their own if the option permits.
 
 ## Changing or dropping a question
 
-- `ledger_ask_revise {ask_id, if_revision, terms}`: a new revision (new digest); earlier receipts are superseded.
+- `ledger_ask_revise {ask_id, if_revision, terms}`: a new revision (new digest) while the ask is open; earlier
+  receipts are superseded. Once the owner has answered, only the owner can reopen it. Options your dependencies name
+  keep their wording (`option_in_use`): add a new option instead.
 - `ledger_ask_withdraw`: the question is gone; dependents stay blocked until the owner clears them.
 
 ## Reading

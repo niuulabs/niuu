@@ -22,7 +22,7 @@ data. Schema: `#/$defs/Discovery` in `contracts/ledger-api/v1/schemas/ledger-api
 |---|---|
 | `api`, `version` | Always `ledger-api`; `1.<minor>`, the highest minor implemented in full. A client refuses another major. |
 | `implementation` | Name and version, for reports only; never branched on. |
-| `rest_base` | `POST {rest_base}/{call}`. Absolute, or a path on the discovery URL's origin. |
+| `rest_base` | `POST {rest_base}/{call}`. A path, or an absolute URL, on the discovery URL's own origin (clients refuse any other origin before sending a credential). |
 | `mcp` | Present when the Ledger offers the MCP tools (capability `mcp`). |
 | `sign_in` | Always a Bearer credential in `1`; `docs` says how to obtain one. |
 | `capabilities` | Optional capabilities it implements ([capabilities.md](capabilities.md)). |
@@ -32,8 +32,9 @@ data. Schema: `#/$defs/Discovery` in `contracts/ledger-api/v1/schemas/ledger-api
 
 ## How Forge uses it
 
-Forge's `ledger:` configuration names the discovery URL (and the credentials). At start Forge reads the document,
-refuses a major version other than 1, and runs the suite's **read-only** checks
-(`niuu ledger conformance --read-only`): discovery, `whoami`, the views and the feed, with no write. A Ledger that fails
-them is a fatal configuration error for Forge's Ledger loop, never a silent fallback to today's cards (that is the
-`ledger.enabled` switch's job).
+Forge's `ledger:` configuration names the discovery URL (and the credentials). At start Forge runs
+`niuu.ledger_api.startcheck.check_ledger` (no pytest needed): the document must be `ledger-api/1` and its `rest_base`
+on the configured origin (scheme, host and port: no credential is sent anywhere else), then `whoami`, every view for
+the owner and one feed page, each answer checked against the contract, with no write. A Ledger that fails is a fatal
+configuration error for Forge's Ledger loop, never a silent fallback to today's cards (that is the `ledger.enabled`
+switch's job). `niuu ledger conformance --read-only` runs the same reads with the suite's fuller checks.

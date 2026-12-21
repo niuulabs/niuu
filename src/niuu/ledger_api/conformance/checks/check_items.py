@@ -131,3 +131,45 @@ def test_read_only_credential_cannot_write(ledger: Harness) -> None:
         "item_create", _create_body(ledger, ledger.rid("key"), "ro")
     )
     assert reply.code == "forbidden", reply.describe()
+
+
+def test_unknown_call_is_not_found(ledger: Harness) -> None:
+    """A call the contract does not name answers not_found (outside the read-only profile)."""
+    reply = ledger.agent.client.call("conformance_no_such_call", {})
+    assert reply.status == 404 and reply.code == "not_found", reply.describe()
+
+
+def test_request_id_is_bound_to_its_call(ledger: Harness) -> None:
+    """The same request id on another call is request_id_reused, never that call's replay."""
+    a = ledger.create_item(kind="task")
+    b = ledger.create_item(kind="task")
+    body = {"request_id": ledger.rid("edge"), "from": a["item_id"], "to": b["item_id"]}
+    assert ledger.agent.client.call("edge_add", body).ok
+    reply = ledger.agent.client.call("edge_remove", body)
+    assert reply.code == "request_id_reused", reply.describe()
+    assert ledger.get_item(a["item_id"])["item"]["depends_on"] != []
+
+
+def test_owners_act_on_their_own_items(ledger: Harness) -> None:
+    """An owner credential cannot create, change or close another owner's items (forbidden)."""
+    theirs = ledger.create_item(kind="task", owner=ledger.other_owner)
+    create = ledger.owner.client.call(
+        "item_create", _create_body(ledger, ledger.rid("key"), "x") | {"owner": ledger.other_owner}
+    )
+    assert create.code == "forbidden", create.describe()
+    update = ledger.owner.client.call(
+        "item_update",
+        {
+            "request_id": ledger.rid("upd"),
+            "item_id": theirs["item_id"],
+            "if_revision": 1,
+            "title": "x",
+        },
+    )
+    assert update.code == "forbidden", update.describe()
+    close = ledger.owner.client.call(
+        "item_close",
+        {"request_id": ledger.rid("close"), "item_id": theirs["item_id"], "state": "dropped"},
+    )
+    assert close.code == "forbidden", close.describe()
+    assert ledger.get_item(theirs["item_id"], by="agent")["item"]["state"] == "open"

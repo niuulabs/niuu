@@ -24,6 +24,8 @@ _ESCAPES = {
 #: The members of an ask that its terms digest covers, besides the terms themselves.
 DIGEST_ASK_FIELDS = (
     "item_id",
+    "item_title",
+    "dependents",
     "ask_id",
     "revision",
     "owner",
@@ -35,11 +37,17 @@ DIGEST_ASK_FIELDS = (
 DIGEST_TERM_FIELDS = ("question", "options", "select", "text", "default", "needed_by")
 
 
+#: The integers RFC 8785 (through IEEE 754 doubles) carries exactly: |n| <= 2**53 - 1.
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
 class CanonicalError(ValueError):
     """A value that has no canonical form in the Ledger API (a float, a non-string key)."""
 
 
 def _string(value: str) -> str:
+    if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+        raise CanonicalError("a string holds a lone surrogate: not well-formed Unicode")
     out = ['"']
     for char in value:
         escaped = _ESCAPES.get(char)
@@ -66,6 +74,8 @@ def _text(value: Any) -> str:
     if value is False:
         return "false"
     if isinstance(value, int):
+        if abs(value) > MAX_SAFE_INTEGER:
+            raise CanonicalError("integers beyond 2**53 - 1 have no interoperable canonical form")
         return str(value)
     if isinstance(value, float):
         raise CanonicalError("floating-point numbers have no canonical form in the Ledger API")

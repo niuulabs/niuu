@@ -42,13 +42,15 @@ Everything else is an optional capability a Ledger declares in its discovery doc
 - Success: HTTP 200, `{"ok": true, "result": …}` where `result` follows the call's output schema.
 - Refusal: the code's HTTP status ([errors.json](../../contracts/ledger-api/v1/errors.json)),
   `{"ok": false, "code": …, "error": …, …}`. Clients branch on `code`, never on `error` (a message for people).
-  Every call may also answer `rate_limited`, `internal` or `unavailable`.
+  Besides the codes `calls.json` lists for it, every call may answer `unauthenticated`, `validation_failed`,
+  `rate_limited`, `internal` and `unavailable`, and every write `forbidden` (a read-only credential). An unknown call
+  is `not_found`.
 - MCP: when discovery names an MCP endpoint, the calls marked `mcp` in
   [calls.json](../../contracts/ledger-api/v1/calls.json) are its tools, named `ledger_{call}`, with the same inputs and
   results ([mcp-tools.json](../../contracts/ledger-api/v1/mcp-tools.json)). `answer`, `default_permit` and
   `delivery_record` are never MCP tools: agents never answer, permit defaults or record deliveries.
 - Inputs are closed: an unknown field is `validation_failed`. Outputs may gain fields in `1.x`; readers ignore fields
-  they do not know.
+  they do not know (the suite checks outputs that way).
 
 ## Who calls: credentials and roles
 
@@ -58,26 +60,45 @@ and one or more **roles**; `whoami` shows them. A credential may be read-only: a
 
 | Role | May |
 |---|---|
-| `agent` | create and update items, add edges, open, revise and withdraw its own asks, claim and acknowledge receipts addressed to it, read |
-| `owner` | everything an agent may, on items it owns, plus the protected steps: close protected items, remove conditional edges, withdraw or revise any ask it owns. An owner does **not** call `answer`: its answers reach the Ledger through an answer authority |
+| `agent` | create and update items, add edges, open its asks, revise and withdraw them while open, claim and acknowledge receipts addressed to it, read |
+| `owner` | what an agent may, **on items it owns only** (anything else is `forbidden`), plus the protected steps: close protected items, remove conditional edges, withdraw or revise any ask it owns, answered ones included. An owner does **not** call `answer`: its answers reach the Ledger through an answer authority |
 | `answer_authority` | `answer`, `default_permit`, and the protected steps on behalf of the owner (close, edge removal, revise, withdraw) |
 | `dispatcher` | `delivery_record`, `delivery_list` for every recipient |
 
-All reads are tenant-scoped: an id from another tenant is `not_found`.
+A credential with the `agent` role never also holds `answer_authority` or `dispatcher`.
+
+When a credential is bound to one session (an agent's Forge session credential; `whoami` shows `session`), every
+`session` it sends in a claim or acknowledgement must be that one (`forbidden` otherwise). A credential not bound to a
+session names its session itself, and the Ledger can only hold it to that name: implementations should bind agent
+credentials to sessions (in Lexi, through Forge's launch binding).
+
+Reads (`item_get`, `ask_get`, `evidence_get`, `feed`) are tenant-wide in 1.0; views are owner-scoped. An id from
+another tenant is `not_found`. Private evidence is the implementation's to protect (for example by keeping only a
+pointer).
+
+## Every path, not just these calls
+
+The safeguards are invariants of the Ledger, not of these calls. An implementation that serves other calls besides
+`ledger-api/1` (its own native contract, an admin tool, a UI) must enforce them on every write and read path, whatever
+its feature switches say: no other path may record an answer to an ask, accept an explicit answer from anything but an
+answer authority, close a protected item, remove a conditional edge, add a plain dependency onto an item with an ask,
+or release a dependent otherwise. The suite tests `ledger-api/1` only; an implementation proves its other paths with
+its own adversarial tests.
 
 ## Writes, request ids and unknown outcomes
 
-Every write carries a `request_id`, scoped to the calling principal. The Ledger stores each write's result with its
-request id, in the same transaction as the write:
+Every write carries a `request_id`, scoped to the calling principal and bound to its call. The Ledger stores each
+write's result with its request id, its call and its body, in the same transaction as the write:
 
-- the same request id with the same body returns the stored result with `replayed: true`, whatever has happened since;
-- the same request id with a different body is `request_id_reused`;
+- the same request id on the same call with the same body returns the stored result with `replayed: true`, whatever
+  has happened since — except a claim (see Delivery), whose replay is re-checked;
+- the same request id with a different body, or on another call, is `request_id_reused`;
 - a refused write stores nothing: the same request id may be sent again once the cause is gone;
 - when a write's outcome is unknown (a timeout, a lost response, `internal`, `unavailable`), the caller retries with
   the **same** request id and the same body, and nothing else, until it gets an answer. It never makes a different
   choice for the same thing before the first is reconciled.
 
-Bodies are compared by their canonical form ([answer-authority.md](answer-authority.md#canonical-json)), so key order
+Inputs are compared by their canonical form ([answer-authority.md](answer-authority.md#canonical-json)), so key order
 and whitespace do not matter.
 
 ## Items
@@ -104,16 +125,18 @@ with another condition it is `validation_failed`. Its state:
 - `pending` until the ask has an acceptance;
 - `met` when an acceptance chose at least one of `options`. A met edge stays met: a later revision of the ask does not
   recall released work;
-- `blocked` when the ask was withdrawn, or the latest acceptance chose none of `options`. A blocked edge stays blocked
-  until the owner or an answer authority removes it. Closing `to` never releases it.
+- `blocked` when the ask was withdrawn, or the current revision's acceptance chose none of `options`. Closing `to`
+  never releases it.
 
-A conditional edge's state follows the **latest acceptance** of its ask while it is not yet met: an ask revised after
-a rejecting answer turns the edge back to `pending`.
+While not met, a conditional edge follows the ask: a **withdrawn** ask's edges stay blocked for good (only the owner
+or an answer authority can clear them, by removing the edge); a **rejected** ask's edges stay blocked until the owner
+or an answer authority revises the ask (an agent cannot reopen an answered ask), which turns them back to `pending`.
+An edge added after an acceptance takes its state from that acceptance at once: `met` if it permits, `blocked` if not.
 
 Rules that keep agents from answering for the owner by other means:
 
 - a dependency on an item that carries an ask (open, answered or withdrawn) **must** be conditional: a plain
-  `edge_add` onto it is `conditional_edge_required`;
+  `edge_add` onto it is `conditional_edge_required`, whatever the ask's state;
 - `ask_open` on an item that already has plain dependents (from open items) is `conditional_edge_required`;
 - removing a conditional edge is protected, whatever the ask's state;
 - closing either end of a conditional edge is protected, whatever the ask's state;
@@ -135,13 +158,19 @@ answered because the item is not Ready, and its conditional edges stay pending.
   from the revision's `revised_at`; the ask shows `default_due_at`;
 - `needed_by` (optional).
 
+A `default` on an ask whose text is `required` is `validation_failed` (it could never apply).
+
 The **owner** is the item's owner, fixed for the ask's life. The **asking agent** is the principal of the credential
 that opened it. Evidence cited is kept before the ask exists; if any cannot be kept, nothing is written
-(`evidence_not_kept`).
+(`evidence_not_kept`). The ask returns its terms exactly as written (equal in canonical form), so the digest a client
+recomputes is the digest the Ledger signed off.
 
-`ask_revise {ask_id, if_revision, terms}` (asking agent, owner or answer authority) writes revision `n+1` with a new
-digest. `if_revision` must be the current revision (`ask_stale` otherwise). An `answered` ask goes back to `open` (this
-is how the owner changes their mind); its acceptances stay in history; work already released is not recalled; every
+`ask_revise {ask_id, if_revision, terms}` writes revision `n+1` with a new digest: by the asking agent while the ask is
+open, by the owner or an answer authority at any time (`forbidden` otherwise). `if_revision` must be the current
+revision (`ask_stale` otherwise). Evidence cited on a revision replaces the earlier revision's (which stays kept). An
+option that a conditional edge not yet met names keeps its id, label, description and next step: changing or removing
+it is `option_in_use` (add a new option instead), so a dependent is never released by an option whose meaning
+changed. An `answered` ask goes back to `open` (this is how the owner changes their mind); its acceptances stay in history; work already released is not recalled; every
 outstanding receipt of earlier revisions (`pending`, `sent`, `unknown`, `claimed`) becomes `superseded` **in the same
 commit**, and later claims or acknowledgements on them are refused (`receipt_superseded`). The default permission is
 reset: the owner permits defaults per revision.
@@ -150,17 +179,23 @@ reset: the owner permits defaults per revision.
 conditional edges become `blocked`. A withdrawn ask cannot be revised or reopened. An answered ask cannot be withdrawn
 (`ask_answered`); revise it instead.
 
+**Consequences before the tap.** While an ask is open, anything that changes what the owner is shown — a conditional
+edge added onto it or removed from it, or the asked item's title changed — writes a new ask revision (an `ask.revised`
+event; the default permission resets). A tap on the earlier card is then `ask_stale`. The ask shows `item_title` and
+`dependents` (every conditional edge on it: which item each option releases).
+
 ### The terms digest
 
 `digest = "sha256:" + hex(sha256(canonical(T)))` where `T` is the object
 
 ```
-{ "item_id", "ask_id", "revision", "owner", "tenant", "asking_agent", "recipient",
+{ "item_id", "item_title", "dependents", "ask_id", "revision", "owner", "tenant", "asking_agent", "recipient",
   "question", "options", "select", "text", "default"?, "needed_by"?, "evidence": [evidence_id, …] }
 ```
 
-with `options` in the ask's order, each option exactly as stored (absent fields absent), `recipient` resolved, and
-`evidence` the kept evidence ids in citation order. Canonical JSON is defined in
+with `options` in the ask's order, each option exactly as stored (absent fields absent), `recipient` resolved,
+`dependents` sorted by item id, and `evidence` the kept evidence ids in citation order. Known-answer vectors are in
+[`vectors.json`](../../contracts/ledger-api/v1/vectors.json). Canonical JSON is defined in
 [answer-authority.md](answer-authority.md#canonical-json). Anyone holding the ask can recompute its digest, so a client
 can prove which terms the owner saw.
 
@@ -171,10 +206,12 @@ defined in [answer-authority.md](answer-authority.md). The Ledger checks, in thi
 failing code:
 
 1. the caller is an answer authority whose principal is `statement.authority` — `not_answer_authority`;
-2. `request_id == statement.request_id`, the signature verifies with that authority's key, and the statement's
-   `tenant`, `owner` and `item_id` are the ask's — `statement_invalid`;
-3. the request id: a stored result for it replays; another body is `request_id_reused`;
-4. the ask exists in the tenant — `not_found`; it is not withdrawn — `ask_closed`;
+2. `request_id == statement.request_id`, the signature verifies with that authority's key (strict encoding), and
+   `answer.options` is sorted with no repeats — `statement_invalid`;
+3. the ask `statement.ask_id` exists in the tenant — `not_found`; the statement's `tenant`, `owner` and `item_id` are
+   the ask's — `statement_invalid`;
+4. the request id: a stored result for it replays; another body is `request_id_reused`; the ask is not withdrawn —
+   `ask_closed`;
 5. `ask_revision` and `digest` are the current ones — `ask_stale` (with `current`);
 6. the current revision has no acceptance — `ask_answered` (with the first acceptance, which stands);
 7. the item is Ready — `ask_not_ready`;
@@ -190,12 +227,14 @@ the **acceptance** (with the statement and signature, kept as evidence of the ow
 (a receipt in state `pending` for the recipient), the ask's state `answered`, the conditional edges' new states, and
 feed events, together.
 
-Answer **options are compared as a set** (order does not matter in the signed answer: signers sort them).
+A signed answer lists its options **sorted** (by code point), so one choice has one canonical statement.
 
 ### Defaults and timers
 
 A default is applied only by an answer authority (in niuu, Forge's timer) through `answer` with `basis: default`, and
-only when the owner has permitted it with `default_permit` (sent by an answer authority from the owner's act). The
+only when the owner has permitted it with `default_permit {ask_id, ask_revision, digest, permitted}`, sent by an answer
+authority from the owner's act and bound to the exact revision and digest the owner saw (`ask_stale` otherwise, so a
+permission landing after a revise permits nothing). The
 Ledger re-checks permission, due time, the current revision's default option and the ask's state in the same
 serialised transaction, so a timer racing an explicit answer, a revision or a withdrawal either wins whole or is
 refused. A timer for an earlier revision is `ask_stale`. Without permission the ask simply waits.
@@ -212,10 +251,14 @@ pending ─sent→ sent ─claim→ claimed ─ack→ done | failed | declined
 
 - The **dispatcher** (in niuu, Forge) records `sent` when it has handed the answer to the recipient's session, with the
   receipt id as the message's request id; `unknown` when it cannot tell; `released` to free a claim it has reconciled
-  as abandoned (claimed or unknown back to `sent`). It never resends blind: an `unknown` receipt is reconciled first.
+  as abandoned (claimed or unknown back to `sent`; releasing a claim names it with `claim_session`, `receipt_state`
+  when that is not the current claim). It never resends blind: an `unknown` receipt is reconciled first. `sent` or
+  `unknown` on a claimed or settled receipt is `receipt_state`.
 - The **recipient** claims a receipt for one session (`delivery_claim {receipt_id, session}`) before acting. Only the
   recipient principal may claim (`forbidden`); a second session is `receipt_claimed` until the dispatcher releases;
-  the same session claiming again succeeds and changes nothing. The claim's answer carries the acceptance, so the
+  the same session claiming again succeeds and changes nothing. **A retried claim is re-checked**: replaying a claim's
+  request id answers `receipt_superseded` or `receipt_claimed` when the receipt has since been superseded or claimed
+  by another session, never the stored success, so a recovering recipient never acts on a lost claim. The claim's answer carries the acceptance, so the
   recipient acts on exactly what was accepted. A claim may be taken from `pending`, `sent` or `unknown` (the answer may
   arrive before the dispatcher records it).
 - The claiming session acknowledges its explicit outcome (`delivery_ack`): `done`, `failed` or `declined`. Another
@@ -248,7 +291,8 @@ never an unfiltered read.
 one `generation`, a type, the item and, where it applies, the ask, revision and receipt. Every committed change appears
 exactly once after any cursor that precedes it. `next` is returned on every page, empty or not. When the Ledger is
 restored its generation changes and an older cursor is `cursor_expired`: the reader reads its views again and follows
-the feed from a fresh start.
+the feed from a fresh start. Edge states that an answer, withdrawal or revision changes are derived, not separate
+events, in 1.0 (`edge.changed` is reserved); readers re-read the dependent items.
 
 ## Evidence
 
@@ -256,10 +300,11 @@ Evidence is cited on `item_create`, `ask_open` and `ask_revise`:
 
 - `copy {media_type, content_base64, name?}`: the Ledger keeps the bytes; `evidence_get` returns them;
 - `pointer {uri, version, sha256, name?}`: a durable private pointer pinned to one version; kept only if its URI scheme
-  is in discovery's `evidence.pointer_schemes`.
+  is in discovery's `evidence.pointer_schemes` **and** the Ledger verifies that the target exists at that version with
+  that hash.
 
-A copy larger than `max_evidence_bytes`, or a pointer with another scheme, is `evidence_not_kept` and nothing is
-written. Kept evidence is never changed or deleted while an item or acceptance cites it.
+A copy larger than `max_evidence_bytes`, a pointer with another scheme, or one that does not verify, is
+`evidence_not_kept` and nothing is written. Kept evidence is never changed or deleted while an item or acceptance cites it.
 
 ## What is not in the contract
 

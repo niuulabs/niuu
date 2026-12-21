@@ -22,6 +22,7 @@
     "default_not_permitted": {"status": 409, "meaning": "A default answer on an ask whose default the owner has not permitted, or that has no default."},
     "default_not_due": {"status": 409, "meaning": "A default answer before the current revision's default falls due."},
     "default_mismatch": {"status": 409, "meaning": "A default answer whose options are not exactly the current revision's default option, or that carries text."},
+    "option_in_use": {"status": 409, "meaning": "ask_revise would remove an option, or change its label, description or next step, while a conditional edge that is not yet met names it: add a new option id instead."},
     "receipt_superseded": {"status": 409, "meaning": "The receipt belongs to an ask revision that was replaced; claims and acknowledgements on it are refused."},
     "receipt_claimed": {"status": 409, "meaning": "Another session holds the claim on this receipt."},
     "receipt_state": {"status": 409, "meaning": "The receipt is not in a state that allows this step (an acknowledgement without a claim, a claim on a settled receipt)."},

@@ -46,6 +46,8 @@ dependencies = [
     "pillow-heif>=1.1",
     # Markdown attachment thumbnails (LEX-3062); already installed through typer/rich.
     "markdown-it-py>=4.0.0",
+    # The Ledger API contract's validators (niuu.ledger_api); already installed through mcp.
+    "jsonschema>=4.26.0",
 ]
 
 [project.optional-dependencies]

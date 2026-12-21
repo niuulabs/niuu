@@ -10,7 +10,7 @@ and its tests.
 |---|---|
 | a notification with items `i1 … in` | `n` items, each with its own ask; producer key `forge/{notification_id}/{item_id}` |
 | `kind: question` | item kind `decision` |
-| `kind: action` (the user reports doing something) | item kind `task`; with no options, one option `done` ("Done") |
+| `kind: action` (the user reports doing something) | item kind `task`; with no options, one option `done` ("Done"), mapped back through `option_ids` |
 | `header`, else `text` | item `title`: its first line, at most 200 characters; longer text is cut with "…" and `title_shortened` is set (the ask's `question` always carries the whole text) |
 | `text` | ask `question` |
 | option `label` | option `label`; option `id` from the label: lowercase, runs of other characters as `-`, the legacy "(Recommended)" suffix dropped, at most 64 characters, `-2`, `-3` … on a collision |
@@ -24,6 +24,7 @@ and its tests.
 | `default {option: label, after}` | `default {option: id, after | at, terms}`: a duration stays `after` (counted from the ask's revision, which Forge opens when it records the notification), a timestamp becomes `at`; `terms` reads "If you do not answer, “label” is chosen." |
 | `default.option: "none"` | no default |
 | `deadline` | `needed_by` |
+| timestamps (anything Forge's `fromisoformat` accepts, with a zone) | RFC 3339 in UTC (`…Z`); durations pass as they are (fractional seconds included) |
 | the asking session | the asking agent, from the credential that opens the ask (never from the notification) |
 
 What the mapping does not do: it opens nothing, it does not decide the owner (Forge passes the authenticated owner),

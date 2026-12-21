@@ -47,7 +47,7 @@ class Reply:
 
     def describe(self) -> str:
         text = json.dumps(self.body, ensure_ascii=False)
-        return f"{self.call} -> HTTP {self.status} {text[:600]}"
+        return f"{self.call} -> HTTP {self.status} {text}"
 
 
 class LedgerCallError(AssertionError):
@@ -63,7 +63,7 @@ class LedgerClient:
     """One credential's view of one Ledger."""
 
     rest_base: str
-    token: str | None
+    token: str | None = field(repr=False)
     timeout_s: float
     violations: list[str] = field(default_factory=list)
 
@@ -101,10 +101,11 @@ class LedgerClient:
             known = {c.name for c in contract.calls()}
             if reply.call not in known:
                 return
-            for problem in contract.schema_errors(f"{reply.call}.output", reply.body["result"]):
+            output = f"{reply.call}.output"
+            for problem in contract.schema_errors(output, reply.body["result"], lenient=True):
                 self.violations.append(f"{where}: result {problem}")
             return
-        for problem in contract.schema_errors("Error", reply.body):
+        for problem in contract.schema_errors("Error", reply.body, lenient=True):
             self.violations.append(f"{where}: error body {problem}")
         code = reply.code
         spec = contract.errors().get(code or "")
@@ -115,6 +116,9 @@ class LedgerClient:
             self.violations.append(
                 f"{where}: code {code} must be HTTP {spec['status']}, not {reply.status}"
             )
+        known = {c.name for c in contract.calls()}
+        if reply.call in known and code not in contract.allowed_errors(reply.call):
+            self.violations.append(f"{where}: {reply.call} may not answer {code} (calls.json)")
 
 
 def discover(url: str, timeout_s: float) -> tuple[httpx.Response, Any]:
