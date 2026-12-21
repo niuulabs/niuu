@@ -127,6 +127,11 @@ niuu [OPTIONS] COMMAND [ARGS]...
 | [`context`](#niuu-context) | Manage server contexts. |
 | [`doctor`](#niuu-doctor) | Check this host can run the platform in the configured mode. |
 | [`down`](#niuu-down) | Stop the platform. Same as `niuu platform down`. |
+| [`grok-build`](#niuu-grok-build) | Grok Build (SDK) helpers: the account's model catalogue. |
+| [`guild`](#niuu-guild) | Administer a Guild instance registry. |
+| [`join`](#niuu-join) | Join this machine to a Guild using a pairing code from an operator. |
+| [`leave`](#niuu-leave) | Remove this machine from the Guild it previously joined. |
+| [`ledger`](#niuu-ledger) | The Ledger API: conformance of a Ledger implementation. |
 | [`login`](#niuu-login) | Authenticate with the Niuu platform. |
 | [`logout`](#niuu-logout) | Clear stored credentials. |
 | [`platform`](#niuu-platform) | Manage the platform (up, down, status, init). `niuu up\|down\|status` are shortcuts for these with default flags. |
@@ -139,6 +144,7 @@ niuu [OPTIONS] COMMAND [ARGS]...
 | [`up`](#niuu-up) | Start the platform. |
 | [`version`](#niuu-version) | Print the niuu CLI version. |
 | [`whoami`](#niuu-whoami) | Show the currently authenticated user. |
+| [`workflows`](#niuu-workflows) | Create, validate, and package portable workflow sources. |
 
 #### `niuu config`
 
@@ -255,6 +261,131 @@ Stop the platform. Same as `niuu platform down`.
 ```bash
 niuu down [OPTIONS]
 ```
+
+#### `niuu grok-build`
+
+Grok Build (SDK) helpers: the account's model catalogue.
+
+```bash
+niuu grok-build [OPTIONS] COMMAND [ARGS]...
+```
+
+| Subcommand | Description |
+| --- | --- |
+| [`models`](#niuu-grok-build-models) | List the models a Grok Build account offers. |
+
+##### `niuu grok-build models`
+
+List the models a Grok Build account offers.
+
+```bash
+niuu grok-build models [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--key-file` | STR |  | File holding the account's Grok Build API key (never printed). **Required.** |
+| `--account` | STR | `personal` | Label for the account, shown in descriptions. |
+| `--output` | STR | `table` | table: id and name per line; bifrost: YAML for bifrost.additional_models. |
+
+#### `niuu guild`
+
+Administer a Guild instance registry.
+
+```bash
+niuu guild [OPTIONS] COMMAND [ARGS]...
+```
+
+| Subcommand | Description |
+| --- | --- |
+| [`heartbeat`](#niuu-guild-heartbeat) | Send this host's signed presence heartbeat to the Guild it joined. |
+| [`pair`](#niuu-guild-pair) | Mint a single-use pairing code for `niuu join` on another machine. |
+
+##### `niuu guild heartbeat`
+
+Send this host's signed presence heartbeat to the Guild it joined.
+
+```bash
+niuu guild heartbeat [OPTIONS]
+```
+
+Run under a supervisor for continuous presence; `--once` sends a single heartbeat (e.g. for cron or manual checks).
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--once` | flag |  | Send a single heartbeat and exit instead of looping. |
+
+##### `niuu guild pair`
+
+Mint a single-use pairing code for `niuu join` on another machine.
+
+```bash
+niuu guild pair [OPTIONS] {guild_url}
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `GUILD_URL` | yes | Base URL of the Guild to pair a new machine into. |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--allow-plaintext` | flag |  | Let the joining node register a plaintext (http://) instance URL. |
+| `--allow-untrusted-node-auth` | flag |  | Let a node with host_auth.mode: none join even though this Guild runs host_auth.mode: oidc (Guild would forward real user bearer tokens to it). |
+
+#### `niuu join`
+
+Join this machine to a Guild using a pairing code from an operator.
+
+```bash
+niuu join [OPTIONS] {guild_url}
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `GUILD_URL` | yes | Base URL of the Guild to join. |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--code` | STR |  | Pairing code from 'niuu guild pair'. **Required.** |
+| `--name` | STR |  | Display name for this node (default: this host's hostname). |
+
+#### `niuu leave`
+
+Remove this machine from the Guild it previously joined.
+
+```bash
+niuu leave [OPTIONS]
+```
+
+#### `niuu ledger`
+
+The Ledger API: conformance of a Ledger implementation.
+
+```bash
+niuu ledger [OPTIONS] COMMAND [ARGS]...
+```
+
+| Subcommand | Description |
+| --- | --- |
+| [`conformance`](#niuu-ledger-conformance) | Run the ledger-api/1 conformance suite against a Ledger's test instance. |
+
+##### `niuu ledger conformance`
+
+Run the ledger-api/1 conformance suite against a Ledger's test instance.
+
+```bash
+niuu ledger conformance [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--url` | STR |  | The Ledger's origin or its /.well-known/ledger-api URL. **Required.** |
+| `--token-file` | PATH |  | The suite's credentials file (TOML, one section per party; see docs/ledger-api/conformance.md). **Required.** |
+| `--read-only` | flag |  | Only the checks that write nothing. |
+| `--report` | PATH |  | Write a JSON report here. |
+| `--timeout` | FLOAT | `30.0` | Seconds per HTTP call. |
+| `--concurrency` | INT | `8` | Parallel calls in the race checks. |
+| `-k` | STR |  | Run only checks matching this pytest expression. |
 
 #### `niuu login`
 
@@ -672,3 +803,62 @@ Show the currently authenticated user.
 ```bash
 niuu whoami [OPTIONS]
 ```
+
+#### `niuu workflows`
+
+Create, validate, and package portable workflow sources.
+
+```bash
+niuu workflows [OPTIONS] COMMAND [ARGS]...
+```
+
+| Subcommand | Description |
+| --- | --- |
+| [`build`](#niuu-workflows-build) | Pin dependency content and package it for the existing workflow importer. |
+| [`check`](#niuu-workflows-check) | Validate a workflow and its local persona/child dependencies offline. |
+| [`init`](#niuu-workflows-init) | Create a working author/reviewer workflow with a revision loop. |
+
+##### `niuu workflows build`
+
+Pin dependency content and package it for the existing workflow importer.
+
+```bash
+niuu workflows build [OPTIONS] {source}
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `SOURCE` | yes |  |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--output`, `-o` | PATH |  | New importable .zip bundle. **Required.** |
+
+##### `niuu workflows check`
+
+Validate a workflow and its local persona/child dependencies offline.
+
+```bash
+niuu workflows check [OPTIONS] {source}
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `SOURCE` | yes |  |
+
+##### `niuu workflows init`
+
+Create a working author/reviewer workflow with a revision loop.
+
+```bash
+niuu workflows init [OPTIONS] {directory}
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `DIRECTORY` | yes | New project directory. |
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--name` | STR | `Reviewed artifact` | Workflow display name. |
+| `--model` | STR |  | A model available in your configured gateway. **Required.** |
