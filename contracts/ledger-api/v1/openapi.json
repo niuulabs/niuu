@@ -1,0 +1,2504 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ledger-api",
+    "version": "1.0",
+    "description": "The Ledger API, generated from calls.json, errors.json and schemas/ledger-api.schema.json. Call paths are relative to the discovery document's rest_base."
+  },
+  "servers": [
+    {
+      "url": "{rest_base}",
+      "variables": {
+        "rest_base": {
+          "default": "/ledger-api/v1",
+          "description": "discovery's rest_base"
+        }
+      }
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "paths": {
+    "/.well-known/ledger-api": {
+      "servers": [
+        {
+          "url": "/",
+          "description": "the Ledger's origin"
+        }
+      ],
+      "get": {
+        "operationId": "discovery",
+        "summary": "The discovery document (no credential, no data).",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Discovery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Discovery"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/whoami": {
+      "post": {
+        "operationId": "whoami",
+        "summary": "The calling credential: principal, tenant, roles, read-only.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority",
+          "dispatcher"
+        ],
+        "x-ledger-write": false,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/whoami.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/whoami.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/item_create": {
+      "post": {
+        "operationId": "item_create",
+        "summary": "Create an item of any kind under the caller's scoped producer key. The same key with the same content returns the item (created false); with other content it is refused.",
+        "x-ledger-roles": [
+          "owner",
+          "agent"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/item_create.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/item_create.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "producer_key_conflict | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "evidence_not_kept",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/item_get": {
+      "post": {
+        "operationId": "item_get",
+        "summary": "One item, with its ask when it carries one.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority",
+          "dispatcher"
+        ],
+        "x-ledger-write": false,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/item_get.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/item_get.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/item_update": {
+      "post": {
+        "operationId": "item_update",
+        "summary": "Change an open item's title or body, based on its current item revision.",
+        "x-ledger-roles": [
+          "owner",
+          "agent"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/item_update.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/item_update.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "request_id_reused | revision_conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "item_closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/item_close": {
+      "post": {
+        "operationId": "item_close",
+        "summary": "Close an item done or dropped. Protected (owner or answer authority only) when it carries an open ask or is either end of a conditional edge, whatever the ask's state.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/item_close.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/item_close.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden | protected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "item_closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/edge_add": {
+      "post": {
+        "operationId": "edge_add",
+        "summary": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options.",
+        "x-ledger-roles": [
+          "owner",
+          "agent"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/edge_add.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/edge_add.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conditional_edge_required | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "dependency_cycle | item_closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/edge_remove": {
+      "post": {
+        "operationId": "edge_remove",
+        "summary": "Remove a dependency. Removing a conditional edge is protected (owner or answer authority only), whatever the ask's state.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/edge_remove.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/edge_remove.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden | protected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ask_open": {
+      "post": {
+        "operationId": "ask_open",
+        "summary": "Open the one ask of an item: question, options with stable ids and next steps, select, declared free text, recipient, optional default. Revision 1; the Ledger computes the digest and keeps the evidence.",
+        "x-ledger-roles": [
+          "owner",
+          "agent"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/ask_open.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/ask_open.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ask_exists | conditional_edge_required | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "evidence_not_kept | item_closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ask_revise": {
+      "post": {
+        "operationId": "ask_revise",
+        "summary": "A new ask revision (new terms, new digest), by the asking agent, the owner or an answer authority. An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/ask_revise.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/ask_revise.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ask_closed | ask_stale | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "evidence_not_kept | item_closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ask_withdraw": {
+      "post": {
+        "operationId": "ask_withdraw",
+        "summary": "Withdraw an open ask (asking agent, owner or answer authority). Later answers are refused; conditional dependents become blocked, never released.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/ask_withdraw.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/ask_withdraw.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ask_answered | ask_closed | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ask_get": {
+      "post": {
+        "operationId": "ask_get",
+        "summary": "One ask, with its terms, digest, readiness, default state and every acceptance.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority",
+          "dispatcher"
+        ],
+        "x-ledger-write": false,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/ask_get.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/ask_get.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/answer": {
+      "post": {
+        "operationId": "answer",
+        "summary": "Record the owner's answer from a signed statement. Accepted only while the ask is open, current (revision and digest) and Ready; one acceptance per ask revision, written in one transaction with its delivery obligation.",
+        "x-ledger-roles": [
+          "answer_authority"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": false,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/answer.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/answer.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_answer_authority | statement_invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ask_answered | ask_closed | ask_not_ready | ask_stale | default_mismatch | default_not_due | default_not_permitted | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "answer_invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/default_permit": {
+      "post": {
+        "operationId": "default_permit",
+        "summary": "Permit (or revoke) the current revision's default, from the owner's act. Without it a default answer is refused and the ask waits.",
+        "x-ledger-roles": [
+          "answer_authority"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": false,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/default_permit.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/default_permit.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "not_answer_authority",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ask_closed | default_not_permitted | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/delivery_record": {
+      "post": {
+        "operationId": "delivery_record",
+        "summary": "The dispatcher's step on a receipt: sent, unknown, or released after reconciliation.",
+        "x-ledger-roles": [
+          "dispatcher"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": false,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_record.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_record.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "receipt_state | receipt_superseded | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/delivery_claim": {
+      "post": {
+        "operationId": "delivery_claim",
+        "summary": "The recipient claims a receipt for one session before acting. Exclusive: another session is refused until the dispatcher releases the claim.",
+        "x-ledger-roles": [
+          "agent",
+          "owner"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_claim.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_claim.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "receipt_claimed | receipt_state | receipt_superseded | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/delivery_ack": {
+      "post": {
+        "operationId": "delivery_ack",
+        "summary": "The claiming session reports its explicit outcome: done, failed or declined.",
+        "x-ledger-roles": [
+          "agent",
+          "owner"
+        ],
+        "x-ledger-write": true,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_ack.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_ack.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "receipt_claimed | receipt_state | receipt_superseded | request_id_reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/delivery_list": {
+      "post": {
+        "operationId": "delivery_list",
+        "summary": "Receipts by state, ask or recipient, for the dispatcher's recovery and reconciliation (an agent sees only its own).",
+        "x-ledger-roles": [
+          "dispatcher",
+          "owner",
+          "agent",
+          "answer_authority"
+        ],
+        "x-ledger-write": false,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_list.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_list.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/view": {
+      "post": {
+        "operationId": "view",
+        "summary": "An owner-scoped neutral view: ready, needs_review, waiting, awaiting_owner.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority",
+          "dispatcher"
+        ],
+        "x-ledger-write": false,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/view.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/view.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "cursor_expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/feed": {
+      "post": {
+        "operationId": "feed",
+        "summary": "The tenant's ordered feed of changes, from a cursor.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority",
+          "dispatcher"
+        ],
+        "x-ledger-write": false,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/feed.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/feed.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "cursor_expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/evidence_get": {
+      "post": {
+        "operationId": "evidence_get",
+        "summary": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash.",
+        "x-ledger-roles": [
+          "owner",
+          "agent",
+          "answer_authority",
+          "dispatcher"
+        ],
+        "x-ledger-write": false,
+        "x-ledger-mcp": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/ledger-api.schema.json#/$defs/evidence_get.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "result"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "result": {
+                      "$ref": "schemas/ledger-api.schema.json#/$defs/evidence_get.output"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "validation_failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

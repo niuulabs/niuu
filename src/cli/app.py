@@ -366,6 +366,10 @@ def build_app(
 
     app.add_typer(create_grok_build_commands(), name="grok-build")
 
+    from cli.commands.ledger import create_ledger_commands
+
+    app.add_typer(create_ledger_commands(), name="ledger")
+
     platform_app = create_platform_commands(registry, settings, manager)
     app.add_typer(platform_app, name="platform")
     _register_lifecycle_aliases(app, platform_app, settings)

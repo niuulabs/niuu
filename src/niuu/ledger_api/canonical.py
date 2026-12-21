@@ -1,0 +1,112 @@
+"""Canonical JSON for the Ledger API (RFC 8785 over float-free values) and the terms digest.
+
+The bytes an answer authority signs, the bytes the terms digest hashes and the bytes a
+Ledger compares to tell a replay from a reused request id are all this canonical form
+(docs/ledger-api/answer-authority.md). The contract carries no floating-point numbers in
+these objects, so a float is refused rather than formatted.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+
+_ESCAPES = {
+    '"': '\\"',
+    "\\": "\\\\",
+    "\b": "\\b",
+    "\f": "\\f",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+}
+
+#: The members of an ask that its terms digest covers, besides the terms themselves.
+DIGEST_ASK_FIELDS = (
+    "item_id",
+    "ask_id",
+    "revision",
+    "owner",
+    "tenant",
+    "asking_agent",
+    "recipient",
+)
+#: The members of the terms the digest covers (``recipient`` comes resolved from the ask).
+DIGEST_TERM_FIELDS = ("question", "options", "select", "text", "default", "needed_by")
+
+
+class CanonicalError(ValueError):
+    """A value that has no canonical form in the Ledger API (a float, a non-string key)."""
+
+
+def _string(value: str) -> str:
+    out = ['"']
+    for char in value:
+        escaped = _ESCAPES.get(char)
+        if escaped is not None:
+            out.append(escaped)
+        elif ord(char) < 0x20:
+            out.append(f"\\u{ord(char):04x}")
+        else:
+            out.append(char)
+    out.append('"')
+    return "".join(out)
+
+
+def _utf16_key(name: str) -> list[int]:
+    encoded = name.encode("utf-16-be")
+    return [int.from_bytes(encoded[i : i + 2], "big") for i in range(0, len(encoded), 2)]
+
+
+def _text(value: Any) -> str:
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        raise CanonicalError("floating-point numbers have no canonical form in the Ledger API")
+    if isinstance(value, str):
+        return _string(value)
+    if isinstance(value, list | tuple):
+        return "[" + ",".join(_text(item) for item in value) + "]"
+    if isinstance(value, dict):
+        for key in value:
+            if not isinstance(key, str):
+                raise CanonicalError("object member names must be strings")
+        members = sorted(value.items(), key=lambda kv: _utf16_key(kv[0]))
+        return "{" + ",".join(f"{_string(k)}:{_text(v)}" for k, v in members) + "}"
+    raise CanonicalError(f"{type(value).__name__} has no canonical JSON form")
+
+
+def canonical_text(value: Any) -> str:
+    """The RFC 8785 text of a float-free JSON value."""
+    return _text(value)
+
+
+def canonical_bytes(value: Any) -> bytes:
+    """The RFC 8785 bytes of a float-free JSON value (UTF-8)."""
+    return _text(value).encode("utf-8")
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def digest_input(ask: dict[str, Any]) -> dict[str, Any]:
+    """The object an ask's terms digest covers, built from an ask as the contract returns it."""
+    terms = ask["terms"]
+    out: dict[str, Any] = {field: ask[field] for field in DIGEST_ASK_FIELDS}
+    for field in DIGEST_TERM_FIELDS:
+        if field in terms:
+            out[field] = terms[field]
+    out["evidence"] = [ref["evidence_id"] for ref in ask.get("evidence", [])]
+    return out
+
+
+def terms_digest(ask: dict[str, Any]) -> str:
+    """``sha256:<hex>`` over the canonical digest input of an ask (docs/ledger-api/README.md)."""
+    return "sha256:" + sha256_hex(canonical_bytes(digest_input(ask)))

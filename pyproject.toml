@@ -193,6 +193,10 @@ packages = ["src/audit", "src/cli", "src/credentials", "src/features", "src/guil
 # container image — can run them; see cli.resources.migration_dir.
 [tool.hatch.build.targets.wheel.force-include]
 "migrations" = "cli/migrations"
+# The Ledger API contract lives only in contracts/ledger-api/; the wheel carries it inside
+# niuu.ledger_api so an installed `niuu ledger conformance` reads the same files
+# (niuu.ledger_api.contract).
+"contracts/ledger-api/v1" = "niuu/ledger_api/_contract/v1"
 
 [tool.hatch.metadata]
 allow-direct-references = true

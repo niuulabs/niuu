@@ -1,0 +1,136 @@
+"""A small synchronous client for a Ledger API endpoint, checking every answer against the contract.
+
+It is what the conformance suite drives a Ledger with: each call is ``POST {rest_base}/{call}``
+with a Bearer credential, and each answer is checked against the call's output schema (or
+the Error schema and errors.json for a refusal). Violations are collected, never raised
+mid-call, so a test can make its own assertion first and the suite still fails on them.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urljoin
+
+import httpx
+
+from niuu.ledger_api import contract
+
+DISCOVERY_PATH = "/.well-known/ledger-api"
+
+
+@dataclass
+class Reply:
+    """One HTTP answer from a Ledger, parsed."""
+
+    call: str
+    status: int
+    body: Any
+
+    @property
+    def ok(self) -> bool:
+        return self.status == 200 and isinstance(self.body, dict) and self.body.get("ok") is True
+
+    @property
+    def code(self) -> str | None:
+        if isinstance(self.body, dict) and self.body.get("ok") is False:
+            code = self.body.get("code")
+            return code if isinstance(code, str) else None
+        return None
+
+    @property
+    def result(self) -> Any:
+        if not self.ok:
+            raise LedgerCallError(self)
+        return self.body["result"]
+
+    def describe(self) -> str:
+        text = json.dumps(self.body, ensure_ascii=False)
+        return f"{self.call} -> HTTP {self.status} {text[:600]}"
+
+
+class LedgerCallError(AssertionError):
+    """A call expected to succeed was refused (or answered malformed)."""
+
+    def __init__(self, reply: Reply) -> None:
+        super().__init__(f"expected success: {reply.describe()}")
+        self.reply = reply
+
+
+@dataclass
+class LedgerClient:
+    """One credential's view of one Ledger."""
+
+    rest_base: str
+    token: str | None
+    timeout_s: float
+    violations: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        headers = {"accept": "application/json"}
+        if self.token is not None:
+            headers["authorization"] = f"Bearer {self.token}"
+        self._http = httpx.Client(headers=headers, timeout=self.timeout_s)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def raw(self, name: str, body: Any, headers: dict[str, str] | None = None) -> httpx.Response:
+        url = self.rest_base.rstrip("/") + "/" + name
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        merged = {"content-type": "application/json", **(headers or {})}
+        return self._http.post(url, content=payload, headers=merged)
+
+    def call(self, name: str, body: dict[str, Any] | None = None) -> Reply:
+        response = self.raw(name, {} if body is None else body)
+        try:
+            parsed: Any = response.json()
+        except ValueError:
+            parsed = None
+        reply = Reply(call=name, status=response.status_code, body=parsed)
+        self._check(reply)
+        return reply
+
+    def _check(self, reply: Reply) -> None:
+        where = f"{reply.call} (HTTP {reply.status})"
+        if not isinstance(reply.body, dict):
+            self.violations.append(f"{where}: the answer is not a JSON object")
+            return
+        if reply.ok:
+            known = {c.name for c in contract.calls()}
+            if reply.call not in known:
+                return
+            for problem in contract.schema_errors(f"{reply.call}.output", reply.body["result"]):
+                self.violations.append(f"{where}: result {problem}")
+            return
+        for problem in contract.schema_errors("Error", reply.body):
+            self.violations.append(f"{where}: error body {problem}")
+        code = reply.code
+        spec = contract.errors().get(code or "")
+        if spec is None:
+            self.violations.append(f"{where}: unknown error code {code!r}")
+            return
+        if spec["status"] != reply.status:
+            self.violations.append(
+                f"{where}: code {code} must be HTTP {spec['status']}, not {reply.status}"
+            )
+
+
+def discover(url: str, timeout_s: float) -> tuple[httpx.Response, Any]:
+    """GET the discovery document at ``url`` (an origin, or the document's own URL)."""
+    target = url if url.rstrip("/").endswith(DISCOVERY_PATH) else url.rstrip("/") + DISCOVERY_PATH
+    with httpx.Client(timeout=timeout_s, headers={"accept": "application/json"}) as http:
+        response = http.get(target)
+    try:
+        return response, response.json()
+    except ValueError:
+        return response, None
+
+
+def rest_base_of(discovery_url: str, document: dict[str, Any]) -> str:
+    """The absolute REST base a discovery document names (relative to the discovery origin)."""
+    return urljoin(
+        discovery_url if "://" in discovery_url else f"http://{discovery_url}",
+        document["rest_base"],
+    )

@@ -1,0 +1,663 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://niuu.dev/contracts/ledger-api/v1/ledger-api.schema.json",
+  "title": "ledger-api/1",
+  "description": "Every value the Ledger API carries: shared definitions, then one input and one output per call. The calls themselves (names, roles, errors) are listed in calls.json. A field a definition does not name is refused (additionalProperties false), so a 1.x addition is always a new optional field a reader may ignore only on outputs.",
+  "$defs": {
+    "RequestId": {
+      "description": "The caller's id for one write. The same id with the same body replays the stored result; with another body it is refused (request_id_reused). Scoped to the calling principal.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,200}$"
+    },
+    "Id": {
+      "description": "An opaque id the Ledger assigns (item, ask, acceptance, receipt, evidence).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+    },
+    "Principal": {
+      "description": "Who: a namespace, a colon, a name. person:… for owners, agent:… for agents, authority:… for answer authorities; implementations may use other namespaces.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._@-]{1,128}$"
+    },
+    "Tenant": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "OptionId": {
+      "description": "A stable option id within one ask.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Kind": {
+      "description": "An item kind. The core kinds are task, decision, approval and waiting; discovery lists any others.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 with an offset.",
+      "type": "string",
+      "format": "date-time",
+      "maxLength": 64
+    },
+    "Duration": {
+      "description": "An ISO-8601 duration (PT4H, P1D, PT30M, PT1S).",
+      "type": "string",
+      "pattern": "^P(?!$)(\\d+W)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+S)?)?$",
+      "maxLength": 64
+    },
+    "Digest": {
+      "description": "sha256 of the canonical ask terms (docs/ledger-api/README.md, 'The terms digest').",
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "Title": {"type": "string", "minLength": 1, "maxLength": 200},
+    "Body": {"type": "string", "maxLength": 20000},
+    "ItemState": {"type": "string", "enum": ["open", "done", "dropped"]},
+    "Role": {"type": "string", "enum": ["owner", "agent", "answer_authority", "dispatcher"]},
+
+    "Option": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "next_step"],
+      "properties": {
+        "id": {"$ref": "#/$defs/OptionId"},
+        "label": {"type": "string", "minLength": 1, "maxLength": 120},
+        "description": {"type": "string", "minLength": 1, "maxLength": 500},
+        "next_step": {
+          "description": "What happens if this option is accepted, in one sentence the owner reads before answering.",
+          "type": "string", "minLength": 1, "maxLength": 500
+        },
+        "recommended": {"type": "boolean"}
+      }
+    },
+    "Default": {
+      "description": "What an unanswered ask resolves to, and when. Applied only by an answer authority's signed default answer, and only once the owner has permitted it (default_permit). Exactly one of after or at.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["option", "terms"],
+      "properties": {
+        "option": {"$ref": "#/$defs/OptionId"},
+        "after": {"$ref": "#/$defs/Duration"},
+        "at": {"$ref": "#/$defs/Timestamp"},
+        "terms": {"description": "The default's terms as the owner reads them.", "type": "string", "minLength": 1, "maxLength": 500}
+      },
+      "oneOf": [{"required": ["after"]}, {"required": ["at"]}]
+    },
+    "AskTerms": {
+      "description": "What an asking agent writes when it opens or revises an ask.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question", "options", "select", "text"],
+      "properties": {
+        "question": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "options": {"type": "array", "items": {"$ref": "#/$defs/Option"}, "maxItems": 16},
+        "select": {"description": "one: exactly one option; many: one or more.", "type": "string", "enum": ["one", "many"]},
+        "text": {"description": "Free text in the answer: none (refused), optional, or required. Free text only where declared.", "type": "string", "enum": ["none", "optional", "required"]},
+        "recipient": {"description": "Who receives the accepted answer. Absent: the asking agent.", "$ref": "#/$defs/Principal"},
+        "default": {"$ref": "#/$defs/Default"},
+        "needed_by": {"$ref": "#/$defs/Timestamp"}
+      }
+    },
+    "Answer": {
+      "description": "The complete answer: the chosen option ids (sorted, no repeats) and any free text.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["options"],
+      "properties": {
+        "options": {"type": "array", "items": {"$ref": "#/$defs/OptionId"}, "uniqueItems": true, "maxItems": 16},
+        "text": {"type": "string", "minLength": 1, "maxLength": 4000}
+      }
+    },
+    "Statement": {
+      "description": "The signed answer statement (docs/ledger-api/answer-authority.md). Signed over its canonical form.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "authority", "owner", "tenant", "item_id", "ask_id", "ask_revision", "digest", "answer", "basis", "request_id", "signed_at"],
+      "properties": {
+        "v": {"const": 1},
+        "authority": {"$ref": "#/$defs/Principal"},
+        "owner": {"$ref": "#/$defs/Principal"},
+        "tenant": {"$ref": "#/$defs/Tenant"},
+        "item_id": {"$ref": "#/$defs/Id"},
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "ask_revision": {"type": "integer", "minimum": 1},
+        "digest": {"$ref": "#/$defs/Digest"},
+        "answer": {"$ref": "#/$defs/Answer"},
+        "basis": {"type": "string", "enum": ["explicit", "default"]},
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "signed_at": {"$ref": "#/$defs/Timestamp"}
+      }
+    },
+    "EvidenceInput": {
+      "description": "Evidence cited when an item or ask is written: a copy the Ledger keeps, or a durable pointer pinned to one version. Evidence the Ledger cannot keep refuses the whole write (evidence_not_kept).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "media_type", "content_base64"],
+          "properties": {
+            "kind": {"const": "copy"},
+            "name": {"type": "string", "minLength": 1, "maxLength": 200},
+            "media_type": {"type": "string", "pattern": "^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$", "maxLength": 127},
+            "content_base64": {"type": "string", "contentEncoding": "base64"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "uri", "version", "sha256"],
+          "properties": {
+            "kind": {"const": "pointer"},
+            "name": {"type": "string", "minLength": 1, "maxLength": 200},
+            "uri": {"type": "string", "minLength": 1, "maxLength": 2048},
+            "version": {"type": "string", "minLength": 1, "maxLength": 200},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        }
+      ]
+    },
+    "EvidenceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["evidence_id", "kind", "sha256"],
+      "properties": {
+        "evidence_id": {"$ref": "#/$defs/Id"},
+        "kind": {"type": "string", "enum": ["copy", "pointer"]},
+        "name": {"type": "string"},
+        "media_type": {"type": "string"},
+        "size": {"type": "integer", "minimum": 0},
+        "uri": {"type": "string"},
+        "version": {"type": "string"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "Condition": {
+      "description": "A conditional edge: met only when the ask on the prerequisite item has an accepted answer that chose one of these options.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ask_id", "options"],
+      "properties": {
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "options": {"type": "array", "items": {"$ref": "#/$defs/OptionId"}, "minItems": 1, "uniqueItems": true, "maxItems": 16}
+      }
+    },
+    "Edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to", "type", "state"],
+      "properties": {
+        "from": {"description": "The dependent item.", "$ref": "#/$defs/Id"},
+        "to": {"description": "The prerequisite item.", "$ref": "#/$defs/Id"},
+        "type": {"const": "depends_on"},
+        "condition": {"$ref": "#/$defs/Condition"},
+        "state": {
+          "description": "pending: not met yet; met: released (a released conditional edge is never recalled); blocked: a conditional edge whose ask was withdrawn or answered with an option that does not permit (stays blocked until the owner or an answer authority removes it).",
+          "type": "string", "enum": ["pending", "met", "blocked"]
+        }
+      }
+    },
+    "Acceptance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["acceptance_id", "ask_id", "ask_revision", "digest", "answer", "basis", "authority", "request_id", "accepted_at", "receipt_id"],
+      "properties": {
+        "acceptance_id": {"$ref": "#/$defs/Id"},
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "ask_revision": {"type": "integer", "minimum": 1},
+        "digest": {"$ref": "#/$defs/Digest"},
+        "answer": {"$ref": "#/$defs/Answer"},
+        "basis": {"type": "string", "enum": ["explicit", "default"]},
+        "authority": {"$ref": "#/$defs/Principal"},
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "accepted_at": {"$ref": "#/$defs/Timestamp"},
+        "receipt_id": {"description": "The delivery obligation written in the same transaction.", "$ref": "#/$defs/Id"}
+      }
+    },
+    "Ask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ask_id", "item_id", "owner", "tenant", "revision", "state", "asking_agent", "recipient", "terms", "digest", "evidence", "opened_at", "revised_at", "default_permitted", "acceptances"],
+      "properties": {
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "item_id": {"$ref": "#/$defs/Id"},
+        "owner": {"description": "Who answers; immutable, the item's owner.", "$ref": "#/$defs/Principal"},
+        "tenant": {"$ref": "#/$defs/Tenant"},
+        "revision": {"type": "integer", "minimum": 1},
+        "state": {"type": "string", "enum": ["open", "answered", "withdrawn"]},
+        "asking_agent": {"description": "From the asking credential, never from input.", "$ref": "#/$defs/Principal"},
+        "recipient": {"$ref": "#/$defs/Principal"},
+        "terms": {"$ref": "#/$defs/AskTerms"},
+        "digest": {"$ref": "#/$defs/Digest"},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/EvidenceRef"}},
+        "opened_at": {"$ref": "#/$defs/Timestamp"},
+        "revised_at": {"$ref": "#/$defs/Timestamp"},
+        "default_due_at": {"description": "When the current revision's default falls due (from revised_at plus after, or at).", "$ref": "#/$defs/Timestamp"},
+        "default_permitted": {"type": "boolean"},
+        "ready": {"description": "The item is open and every dependency is met: the only state in which an answer is accepted.", "type": "boolean"},
+        "acceptances": {"description": "Every acceptance, oldest first; at most one per revision. The current one is the last whose ask_revision equals revision.", "type": "array", "items": {"$ref": "#/$defs/Acceptance"}}
+      }
+    },
+    "Item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item_id", "tenant", "owner", "kind", "title", "state", "revision", "producer", "created_by", "created_at", "updated_at", "ready", "depends_on", "evidence"],
+      "properties": {
+        "item_id": {"$ref": "#/$defs/Id"},
+        "tenant": {"$ref": "#/$defs/Tenant"},
+        "owner": {"$ref": "#/$defs/Principal"},
+        "kind": {"$ref": "#/$defs/Kind"},
+        "title": {"$ref": "#/$defs/Title"},
+        "body": {"$ref": "#/$defs/Body"},
+        "state": {"$ref": "#/$defs/ItemState"},
+        "revision": {"description": "The item's own revision: any change bumps it. Not the ask revision.", "type": "integer", "minimum": 1},
+        "producer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["principal", "key"],
+          "properties": {"principal": {"$ref": "#/$defs/Principal"}, "key": {"type": "string"}}
+        },
+        "created_by": {"$ref": "#/$defs/Principal"},
+        "created_at": {"$ref": "#/$defs/Timestamp"},
+        "updated_at": {"$ref": "#/$defs/Timestamp"},
+        "ready": {"type": "boolean"},
+        "depends_on": {"type": "array", "items": {"$ref": "#/$defs/Edge"}},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/EvidenceRef"}},
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "ask_state": {"type": "string", "enum": ["open", "answered", "withdrawn"]}
+      }
+    },
+    "Receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["receipt_id", "ask_id", "ask_revision", "acceptance_id", "recipient", "state", "updated_at"],
+      "properties": {
+        "receipt_id": {"$ref": "#/$defs/Id"},
+        "item_id": {"$ref": "#/$defs/Id"},
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "ask_revision": {"type": "integer", "minimum": 1},
+        "acceptance_id": {"$ref": "#/$defs/Id"},
+        "recipient": {"$ref": "#/$defs/Principal"},
+        "state": {
+          "description": "pending: written with the acceptance; sent: the dispatcher handed it over; unknown: the dispatcher cannot tell whether it arrived (reconcile, never resend blind); claimed: the recipient holds it; done, failed, declined: the recipient's explicit outcome; superseded: a new ask revision replaced it.",
+          "type": "string", "enum": ["pending", "sent", "unknown", "claimed", "done", "failed", "declined", "superseded"]
+        },
+        "claim": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["principal", "session", "claimed_at"],
+          "properties": {"principal": {"$ref": "#/$defs/Principal"}, "session": {"$ref": "#/$defs/Id"}, "claimed_at": {"$ref": "#/$defs/Timestamp"}}
+        },
+        "message_ref": {"$ref": "#/$defs/Id"},
+        "note": {"type": "string", "maxLength": 2000},
+        "updated_at": {"$ref": "#/$defs/Timestamp"}
+      }
+    },
+    "Event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "at", "type", "item_id"],
+      "properties": {
+        "seq": {"description": "Strictly increasing within one generation.", "type": "integer", "minimum": 1},
+        "at": {"$ref": "#/$defs/Timestamp"},
+        "type": {
+          "type": "string",
+          "enum": ["item.created", "item.updated", "item.closed", "edge.added", "edge.removed", "edge.changed", "ask.opened", "ask.revised", "ask.withdrawn", "ask.answered", "ask.default_permitted", "delivery.changed"]
+        },
+        "item_id": {"$ref": "#/$defs/Id"},
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "ask_revision": {"type": "integer", "minimum": 1},
+        "receipt_id": {"$ref": "#/$defs/Id"},
+        "by": {"$ref": "#/$defs/Principal"}
+      }
+    },
+    "Error": {
+      "description": "Every refusal. code is one of errors.json; the HTTP status is the code's.",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["ok", "code", "error"],
+      "properties": {
+        "ok": {"const": false},
+        "code": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,63}$"},
+        "error": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "hint": {"type": "string", "maxLength": 500},
+        "retry_after_ms": {"type": "integer", "minimum": 0},
+        "current": {"description": "ask_stale, ask_answered, ask_closed: the ask as it is now.", "$ref": "#/$defs/Ask"},
+        "acceptance": {"description": "ask_answered: the first acceptance of this revision, which stands.", "$ref": "#/$defs/Acceptance"},
+        "item_id": {"description": "producer_key_conflict: the item the key already names.", "$ref": "#/$defs/Id"},
+        "fields": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+
+    "Discovery": {
+      "description": "GET /.well-known/ledger-api. Readable without a credential; holds no data.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api", "version", "rest_base", "sign_in", "capabilities", "kinds", "limits", "evidence", "implementation"],
+      "properties": {
+        "api": {"const": "ledger-api"},
+        "version": {"description": "major.minor: 1.x adds, 2 breaks.", "type": "string", "pattern": "^1\\.[0-9]+$"},
+        "implementation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "version"],
+          "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 100}, "version": {"type": "string", "minLength": 1, "maxLength": 100}}
+        },
+        "rest_base": {"description": "Where the calls are: POST {rest_base}/{call}. Absolute, or relative to the discovery URL's origin.", "type": "string", "minLength": 1, "maxLength": 2048},
+        "mcp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["url", "transport"],
+          "properties": {"url": {"type": "string", "minLength": 1, "maxLength": 2048}, "transport": {"type": "string", "enum": ["streamable-http"]}}
+        },
+        "sign_in": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scheme"],
+          "properties": {"scheme": {"const": "bearer"}, "docs": {"type": "string", "maxLength": 2048}}
+        },
+        "capabilities": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$"}, "uniqueItems": true},
+        "kinds": {"description": "Every kind it accepts; contains the core kinds.", "type": "array", "items": {"$ref": "#/$defs/Kind"}, "uniqueItems": true},
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_options", "max_evidence_bytes", "max_page"],
+          "properties": {
+            "max_options": {"description": "At least 8 (today's Forge asks).", "type": "integer", "minimum": 8, "maximum": 16},
+            "max_evidence_bytes": {"type": "integer", "minimum": 1},
+            "max_page": {"type": "integer", "minimum": 1}
+          }
+        },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pointer_schemes"],
+          "properties": {"pointer_schemes": {"description": "URI schemes whose pointers it keeps durably. A pointer with another scheme is refused (evidence_not_kept).", "type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9+.-]*$"}, "uniqueItems": true}}
+        }
+      }
+    },
+
+    "whoami.input": {"type": "object", "additionalProperties": false, "properties": {}},
+    "whoami.output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["principal", "tenant", "roles", "read_only"],
+      "properties": {
+        "principal": {"$ref": "#/$defs/Principal"},
+        "tenant": {"$ref": "#/$defs/Tenant"},
+        "roles": {"type": "array", "items": {"$ref": "#/$defs/Role"}, "uniqueItems": true, "minItems": 1},
+        "read_only": {"type": "boolean"},
+        "session": {"$ref": "#/$defs/Id"}
+      }
+    },
+
+    "item_create.input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request_id", "producer_key", "owner", "kind", "title"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "producer_key": {"description": "The producer's own key for this item, unique per producing principal (scoped producer key).", "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,200}$"},
+        "owner": {"$ref": "#/$defs/Principal"},
+        "kind": {"$ref": "#/$defs/Kind"},
+        "title": {"$ref": "#/$defs/Title"},
+        "body": {"$ref": "#/$defs/Body"},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/EvidenceInput"}, "maxItems": 16}
+      }
+    },
+    "item_create.output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item", "created", "replayed"],
+      "properties": {
+        "item": {"$ref": "#/$defs/Item"},
+        "created": {"description": "false when the producer key already named this item with the same content.", "type": "boolean"},
+        "replayed": {"type": "boolean"}
+      }
+    },
+    "item_get.input": {
+      "type": "object", "additionalProperties": false, "required": ["item_id"],
+      "properties": {"item_id": {"$ref": "#/$defs/Id"}}
+    },
+    "item_get.output": {
+      "type": "object", "additionalProperties": false, "required": ["item"],
+      "properties": {"item": {"$ref": "#/$defs/Item"}, "ask": {"$ref": "#/$defs/Ask"}}
+    },
+    "item_update.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "item_id", "if_revision"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "item_id": {"$ref": "#/$defs/Id"},
+        "if_revision": {"description": "The item revision the change is based on (revision_conflict otherwise).", "type": "integer", "minimum": 1},
+        "title": {"$ref": "#/$defs/Title"},
+        "body": {"$ref": "#/$defs/Body"}
+      }
+    },
+    "item_update.output": {
+      "type": "object", "additionalProperties": false, "required": ["item", "replayed"],
+      "properties": {"item": {"$ref": "#/$defs/Item"}, "replayed": {"type": "boolean"}}
+    },
+    "item_close.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "item_id", "state"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "item_id": {"$ref": "#/$defs/Id"},
+        "state": {"type": "string", "enum": ["done", "dropped"]},
+        "note": {"type": "string", "maxLength": 2000}
+      }
+    },
+    "item_close.output": {
+      "type": "object", "additionalProperties": false, "required": ["item", "replayed"],
+      "properties": {"item": {"$ref": "#/$defs/Item"}, "replayed": {"type": "boolean"}}
+    },
+
+    "edge_add.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "from", "to"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "from": {"$ref": "#/$defs/Id"},
+        "to": {"$ref": "#/$defs/Id"},
+        "condition": {"$ref": "#/$defs/Condition"}
+      }
+    },
+    "edge_add.output": {
+      "type": "object", "additionalProperties": false, "required": ["edge", "replayed"],
+      "properties": {"edge": {"$ref": "#/$defs/Edge"}, "replayed": {"type": "boolean"}}
+    },
+    "edge_remove.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "from", "to"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "from": {"$ref": "#/$defs/Id"},
+        "to": {"$ref": "#/$defs/Id"}
+      }
+    },
+    "edge_remove.output": {
+      "type": "object", "additionalProperties": false, "required": ["removed", "replayed"],
+      "properties": {"removed": {"$ref": "#/$defs/Edge"}, "replayed": {"type": "boolean"}}
+    },
+
+    "ask_open.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "item_id", "terms"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "item_id": {"$ref": "#/$defs/Id"},
+        "terms": {"$ref": "#/$defs/AskTerms"},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/EvidenceInput"}, "maxItems": 16}
+      }
+    },
+    "ask_open.output": {
+      "type": "object", "additionalProperties": false, "required": ["ask", "replayed"],
+      "properties": {"ask": {"$ref": "#/$defs/Ask"}, "replayed": {"type": "boolean"}}
+    },
+    "ask_revise.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "ask_id", "if_revision", "terms"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "if_revision": {"description": "The ask revision being replaced (ask_stale otherwise).", "type": "integer", "minimum": 1},
+        "terms": {"$ref": "#/$defs/AskTerms"},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/EvidenceInput"}, "maxItems": 16}
+      }
+    },
+    "ask_revise.output": {
+      "type": "object", "additionalProperties": false, "required": ["ask", "superseded_receipts", "replayed"],
+      "properties": {
+        "ask": {"$ref": "#/$defs/Ask"},
+        "superseded_receipts": {"type": "array", "items": {"$ref": "#/$defs/Id"}},
+        "replayed": {"type": "boolean"}
+      }
+    },
+    "ask_withdraw.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "ask_id"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 2000}
+      }
+    },
+    "ask_withdraw.output": {
+      "type": "object", "additionalProperties": false, "required": ["ask", "replayed"],
+      "properties": {"ask": {"$ref": "#/$defs/Ask"}, "replayed": {"type": "boolean"}}
+    },
+    "ask_get.input": {
+      "type": "object", "additionalProperties": false, "required": ["ask_id"],
+      "properties": {"ask_id": {"$ref": "#/$defs/Id"}}
+    },
+    "ask_get.output": {
+      "type": "object", "additionalProperties": false, "required": ["ask"],
+      "properties": {"ask": {"$ref": "#/$defs/Ask"}}
+    },
+
+    "answer.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "statement", "signature"],
+      "properties": {
+        "request_id": {"description": "Equals statement.request_id.", "$ref": "#/$defs/RequestId"},
+        "statement": {"$ref": "#/$defs/Statement"},
+        "signature": {"description": "Ed25519 over the statement's canonical bytes, base64url without padding.", "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$"}
+      }
+    },
+    "answer.output": {
+      "type": "object", "additionalProperties": false, "required": ["acceptance", "receipt", "replayed"],
+      "properties": {
+        "acceptance": {"$ref": "#/$defs/Acceptance"},
+        "receipt": {"$ref": "#/$defs/Receipt"},
+        "replayed": {"type": "boolean"}
+      }
+    },
+    "default_permit.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "ask_id", "permitted"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "permitted": {"type": "boolean"}
+      }
+    },
+    "default_permit.output": {
+      "type": "object", "additionalProperties": false, "required": ["ask", "replayed"],
+      "properties": {"ask": {"$ref": "#/$defs/Ask"}, "replayed": {"type": "boolean"}}
+    },
+
+    "delivery_record.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "receipt_id", "event"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "receipt_id": {"$ref": "#/$defs/Id"},
+        "event": {
+          "description": "sent: handed to the recipient's session; unknown: the hand-over's outcome is not known; released: reconciliation freed an abandoned claim (claimed or unknown back to sent).",
+          "type": "string", "enum": ["sent", "unknown", "released"]
+        },
+        "message_ref": {"$ref": "#/$defs/Id"},
+        "note": {"type": "string", "maxLength": 2000}
+      }
+    },
+    "delivery_record.output": {
+      "type": "object", "additionalProperties": false, "required": ["receipt", "replayed"],
+      "properties": {"receipt": {"$ref": "#/$defs/Receipt"}, "replayed": {"type": "boolean"}}
+    },
+    "delivery_claim.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "receipt_id", "session"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "receipt_id": {"$ref": "#/$defs/Id"},
+        "session": {"description": "The claiming session; one session holds a claim.", "$ref": "#/$defs/Id"}
+      }
+    },
+    "delivery_claim.output": {
+      "type": "object", "additionalProperties": false, "required": ["receipt", "acceptance", "replayed"],
+      "properties": {"receipt": {"$ref": "#/$defs/Receipt"}, "acceptance": {"$ref": "#/$defs/Acceptance"}, "replayed": {"type": "boolean"}}
+    },
+    "delivery_ack.input": {
+      "type": "object", "additionalProperties": false, "required": ["request_id", "receipt_id", "session", "outcome"],
+      "properties": {
+        "request_id": {"$ref": "#/$defs/RequestId"},
+        "receipt_id": {"$ref": "#/$defs/Id"},
+        "session": {"$ref": "#/$defs/Id"},
+        "outcome": {"type": "string", "enum": ["done", "failed", "declined"]},
+        "note": {"type": "string", "maxLength": 2000}
+      }
+    },
+    "delivery_ack.output": {
+      "type": "object", "additionalProperties": false, "required": ["receipt", "replayed"],
+      "properties": {"receipt": {"$ref": "#/$defs/Receipt"}, "replayed": {"type": "boolean"}}
+    },
+    "delivery_list.input": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "states": {"type": "array", "items": {"type": "string", "enum": ["pending", "sent", "unknown", "claimed", "done", "failed", "declined", "superseded"]}, "uniqueItems": true},
+        "ask_id": {"$ref": "#/$defs/Id"},
+        "recipient": {"$ref": "#/$defs/Principal"},
+        "after": {"type": "string", "maxLength": 512},
+        "limit": {"type": "integer", "minimum": 1}
+      }
+    },
+    "delivery_list.output": {
+      "type": "object", "additionalProperties": false, "required": ["receipts"],
+      "properties": {"receipts": {"type": "array", "items": {"$ref": "#/$defs/Receipt"}}, "next": {"type": "string", "maxLength": 512}}
+    },
+
+    "view.input": {
+      "type": "object", "additionalProperties": false, "required": ["name", "owner"],
+      "properties": {
+        "name": {"type": "string", "enum": ["ready", "needs_review", "waiting", "awaiting_owner"]},
+        "owner": {"$ref": "#/$defs/Principal"},
+        "after": {"type": "string", "maxLength": 512},
+        "limit": {"type": "integer", "minimum": 1}
+      }
+    },
+    "view.output": {
+      "type": "object", "additionalProperties": false, "required": ["name", "owner", "items"],
+      "properties": {
+        "name": {"type": "string"},
+        "owner": {"$ref": "#/$defs/Principal"},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Item"}},
+        "next": {"type": "string", "maxLength": 512}
+      }
+    },
+    "feed.input": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "after": {"description": "A cursor from an earlier page; absent: from the start.", "type": "string", "maxLength": 512},
+        "limit": {"type": "integer", "minimum": 1}
+      }
+    },
+    "feed.output": {
+      "type": "object", "additionalProperties": false, "required": ["events", "next", "generation"],
+      "properties": {
+        "events": {"type": "array", "items": {"$ref": "#/$defs/Event"}},
+        "next": {"description": "Pass as after for the next page; returned even on an empty page.", "type": "string", "minLength": 1, "maxLength": 512},
+        "generation": {"description": "Changes when the Ledger is restored; an older cursor is then refused (cursor_expired).", "type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+    "evidence_get.input": {
+      "type": "object", "additionalProperties": false, "required": ["evidence_id"],
+      "properties": {"evidence_id": {"$ref": "#/$defs/Id"}}
+    },
+    "evidence_get.output": {
+      "type": "object", "additionalProperties": false, "required": ["evidence"],
+      "properties": {
+        "evidence": {"$ref": "#/$defs/EvidenceRef"},
+        "content_base64": {"description": "A copy's bytes.", "type": "string", "contentEncoding": "base64"}
+      }
+    }
+  }
+}
