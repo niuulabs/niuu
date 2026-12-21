@@ -39,22 +39,39 @@ class _BrokerProxy:
 broker = _BrokerProxy()
 
 
-#: Seeded in a secret store (``.lexi/secrets/``) when a file is uploaded into it: git
-#: never stages its files, and ripgrep (Claude's Grep) skips them (LEX-3019).
-SECRET_STORE_GITIGNORE = (
+#: Seeded in a secret store (``.lexi/secrets/``) before a file is uploaded into it, as
+#: ``.gitignore`` (git never stages its files) and ``.ignore`` (ripgrep, Claude's Grep,
+#: skips them inside or outside a git repository). LEX-3019.
+SECRET_STORE_IGNORE = (
     "# Seeded by Forge (LEX-3019): secret files stay out of git and searches.\n*\n"
 )
+SECRET_STORE_IGNORE_FILES = (".gitignore", ".ignore")
 
 
-def _seed_secret_store_gitignore(destination: Path, base: Path) -> None:
-    """Write ``.gitignore`` in the secret store holding *destination*, once."""
+def _seed_secret_store_ignores(destination: Path, base: Path) -> None:
+    """Create the ignore files in the secret store that will hold *destination*.
+
+    Called before the upload's bytes are written. Each file is created exclusively and
+    never through a symlink: an existing one (a user's own, or a dangling link) is left
+    alone. Any other failure refuses the upload before anything is written (500).
+    """
     for directory in reversed(destination.relative_to(base).parents):
         store = base / directory
-        if directory.parts and in_secret_store(store):
-            ignore = store / ".gitignore"
-            if not ignore.exists():
-                ignore.write_text(SECRET_STORE_GITIGNORE, encoding="utf-8")
-            return
+        if not directory.parts or not in_secret_store(store):
+            continue
+        for name in SECRET_STORE_IGNORE_FILES:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            try:
+                fd = os.open(store / name, flags, 0o644)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise HTTPException(
+                    500, f"Cannot seed {name} in the secret store {directory}: {exc.strerror}"
+                ) from exc
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(SECRET_STORE_IGNORE)
+        return
 
 
 # --- Workspace File Listing API ---
@@ -235,9 +252,9 @@ async def upload_files(
                 413,
                 f"File {safe_name} exceeds maximum upload size ({max_size} bytes)",
             )
+        _seed_secret_store_ignores(safe_destination, Path(canonical_base))
         with safe_destination.open("wb") as destination_file:
             destination_file.write(content)
-        _seed_secret_store_gitignore(safe_destination, Path(canonical_base))
         stat = safe_destination.stat()
         uploaded.append(
             {
@@ -294,9 +311,9 @@ async def upload_file_raw(
     parent = Path(checked_parent)
     parent.mkdir(parents=True, exist_ok=True)
 
+    _seed_secret_store_ignores(target, Path(canonical_base))
     with target.open("wb") as target_file:
         target_file.write(body)
-    _seed_secret_store_gitignore(target, Path(canonical_base))
 
     stat = target.stat()
     return {

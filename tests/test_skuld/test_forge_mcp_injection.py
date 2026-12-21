@@ -116,6 +116,14 @@ class TestBrokerComposition:
         assert "Forge sends nothing when a turn ends" in tools.instructions
         assert "reply ready" not in tools.instructions
 
+    def test_the_secret_file_settings_reach_the_transport(self, tmp_path) -> None:
+        """LEX-3019: non-default values prove the kwargs are wired, not defaulted."""
+        kwargs = _broker(
+            tmp_path, tmux_bash_edit_diff=True, tmux_secret_file_guard=False
+        )._build_transport_kwargs()
+        assert kwargs["bash_edit_diff"] is True
+        assert kwargs["secret_file_guard"] is False
+
     def test_the_confirm_settle_reaches_the_transport(self, tmp_path) -> None:
         kwargs = _broker(tmp_path, effort_confirm_settle_s=2.5)._build_transport_kwargs()
         assert kwargs["effort_confirm_settle_s"] == 2.5

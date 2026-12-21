@@ -1867,3 +1867,28 @@ class TestResidentOpenClawSessions:
             "name": "resident-abc-openclaw",
             "key": "token",
         }
+
+
+def _broker_config(rendered: str) -> dict:
+    for document in yaml.safe_load_all(rendered):
+        if not isinstance(document, dict) or document.get("kind") != "ConfigMap":
+            continue
+        config = document.get("data", {}).get("config.yaml", "")
+        if "tmux_prompt_suggestions" in config:
+            return yaml.safe_load(config)
+    pytest.fail("the broker config was not rendered")
+    raise AssertionError
+
+
+def test_secret_file_settings_render_with_their_defaults(tmp_path):
+    """LEX-3019: bashEditDiff off and the read guard on unless the values say otherwise."""
+    config = _broker_config(_render_skuld_chart(tmp_path, {}))
+    assert config["tmux_bash_edit_diff"] is False
+    assert config["tmux_secret_file_guard"] is True
+
+
+def test_secret_file_settings_render_from_values(tmp_path):
+    values = {"broker": {"tmuxBashEditDiff": True, "tmuxSecretFileGuard": False}}
+    config = _broker_config(_render_skuld_chart(tmp_path, values))
+    assert config["tmux_bash_edit_diff"] is True
+    assert config["tmux_secret_file_guard"] is False

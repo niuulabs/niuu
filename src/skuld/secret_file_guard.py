@@ -13,23 +13,30 @@ input on stdin and, for a call that would show a secret-store file's contents, w
 Refused, for a path in a secret store (``host_path_links.in_secret_store``):
 
 * ``Read``, ``Edit``, ``MultiEdit``, ``Write``, ``NotebookRead``, ``NotebookEdit``
-  (Edit and Write record the file's previous text) and ``Grep`` with that path;
-* a Bash command whose program prints or opens files (:data:`READ_PROGRAMS`: ``cat``,
-  ``head``, ``less``, ``grep``, ``sed``, ``base64``, editors, ``source`` …) and names a
-  store path as an argument, an ``opt=path`` value or a redirect, also behind ``sudo``,
-  ``env``, ``xargs``, ``find -exec``, ``cd`` into the store, or a variable set earlier
-  in the same command.
+  (Edit and Write record the file's previous text) and ``Grep`` in the store;
+* ``Grep`` from a directory holding a store that no ``.ignore`` file keeps out;
+* a Bash command that prints a store file: a program of :data:`READ_PROGRAMS` given the
+  file (as an operand, ``opt=path`` or ``< path``), ``cp path /dev/stdout``,
+  ``tee``/``read`` or a loop fed ``< path``, ``echo $(< path)``, and a recursive
+  ``grep``/``rg`` from a directory holding a store that the command does not exclude.
+  The judge splits lines, steps over shell keywords and wrappers (with their option
+  values), and judges ``bash -c``/``eval`` strings, ``cd`` into the store, variables set
+  earlier in the command, ``find -exec`` and ``xargs``.
 
-Allowed: ``mv``, ``cp``, ``ls``, ``chmod``, passing the path to any other program, and
-``program < path``. This is a guard against reading by mistake, not a sandbox: a
-program that is not in the list (an interpreter told to print the file) is not judged.
+Text is not a path: grep/rg/sed/awk patterns and scripts and heredoc bodies are not
+judged. Allowed: ``mv``, ``cp``, ``ls``, ``chmod``, passing the path to any other
+program, and ``program < path``. This is a guard against reading by mistake, not a
+sandbox: a program that is not in the list (an interpreter told to print the file) and a
+copy moved out of the store are not judged.
 
-Malformed hook input exits 2, which Claude treats as a refusal: a guard that cannot
-judge a call does not let it through.
+The guard fails closed: input it cannot read and any error of its own exit 2, which
+Claude treats as a refusal, and the hook command maps every other failure (a missing
+interpreter) to 2 as well (:func:`secret_file_guard_hook`).
 """
 
 from __future__ import annotations
 
+import fnmatch
 import glob
 import json
 import os
@@ -37,9 +44,14 @@ import re
 import shlex
 import sys
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from typing import Any
 
-from skuld.host_path_links import in_secret_store
+from skuld.host_path_links import SECRET_STORE_PARENT, in_secret_store
+
+MODULE = "skuld.secret_file_guard"
+#: ``niuu platform secret-file-guard``: the entry point of a compiled (Nuitka) niuu.
+FROZEN_SUBCOMMAND = ("platform", "secret-file-guard")
 
 #: Programs that print, page, search, encode or edit the files they are given.
 READ_PROGRAMS = frozenset(
@@ -73,9 +85,9 @@ READ_PROGRAMS = frozenset(
         "iconv",
         "jq",
         "less",
+        "mawk",
         "more",
         "most",
-        "mawk",
         "nano",
         "nl",
         "nvim",
@@ -101,20 +113,94 @@ READ_PROGRAMS = frozenset(
         "zmore",
     }
 )
-#: Programs that run the rest of their words as the command (``sudo cat x``).
-_WRAPPERS = frozenset({"sudo", "env", "command", "exec", "nice", "nohup", "time", "stdbuf"})
-#: Wrappers whose first operand is not the command (``timeout 5 cat x``).
-_WRAPPERS_WITH_ARGUMENT = frozenset({"timeout"})
+#: Programs whose first operand is a pattern or script, not a file, with the options
+#: that take a value and the ones among them that name a file.
+_PATTERN_PROGRAMS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "grep": (
+        frozenset(
+            {"-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D", "--regexp", "--file"}
+            | {"--include", "--exclude", "--exclude-dir", "--exclude-from", "--label"}
+        ),
+        frozenset({"-f", "--file", "--exclude-from"}),
+    ),
+    "rg": (
+        frozenset(
+            {"-e", "-f", "-g", "-t", "-T", "-m", "-A", "-B", "-C", "-j", "-M", "-E", "-r"}
+            | {"--regexp", "--file", "--glob", "--iglob", "--type", "--type-not"}
+            | {"--max-count", "--max-depth", "--replace", "--type-add", "--sort", "--pre"}
+            | {"--ignore-file", "--encoding", "--threads", "--max-columns"}
+        ),
+        frozenset({"-f", "--file", "--ignore-file"}),
+    ),
+    "sed": (
+        frozenset({"-e", "-f", "-l", "--expression", "--file", "--line-length"}),
+        frozenset({"-f", "--file"}),
+    ),
+    "awk": (frozenset({"-f", "-v", "-F", "--file", "--assign"}), frozenset({"-f", "--file"})),
+}
+_PATTERN_PROGRAMS["egrep"] = _PATTERN_PROGRAMS["fgrep"] = _PATTERN_PROGRAMS["grep"]
+_PATTERN_PROGRAMS["gawk"] = _PATTERN_PROGRAMS["mawk"] = _PATTERN_PROGRAMS["awk"]
+#: Options that hold the pattern, so no operand is the pattern.
+_PATTERN_OPTIONS = frozenset({"-e", "-f", "--regexp", "--file", "--expression"})
+#: Programs that print what they read on stdin.
+_STDIN_PRINTERS = frozenset({"tee", "read", "mapfile", "readarray"})
 #: Programs that print their arguments: ``echo "$(< path)"`` prints the file.
 _ECHO_PROGRAMS = frozenset({"echo", "printf"})
+#: Where a copy goes when it is printed (``cp path /dev/stdout``).
+_STDOUT_DEVICES = frozenset(
+    {"/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/1", "/dev/fd/2"}
+    | {"/proc/self/fd/1", "/proc/self/fd/2"}
+)
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+#: Shell words that start or close a compound command; the program follows them.
+_KEYWORDS = frozenset(
+    {"if", "then", "elif", "else", "fi", "do", "done", "while", "until", "case", "esac"}
+    | {"!", "{", "}", "[[", "]]", "function", "coproc"}
+)
+#: Closing words: a redirect after one feeds the whole compound command.
+_CLOSERS = frozenset({"done", "fi", "}", "esac"})
+_LOOP_HEADS = frozenset({"for", "select"})
+#: Programs that run the rest of their words as the command, with their options that
+#: take a value (``sudo -u root cat x``) and how many operands precede the command.
+_WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
+    "sudo": (frozenset({"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"}), 0),
+    "doas": (frozenset({"-u", "-C"}), 0),
+    "env": (frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}), 0),
+    "timeout": (frozenset({"-s", "-k", "--signal", "--kill-after"}), 1),
+    "nice": (frozenset({"-n", "--adjustment"}), 0),
+    "stdbuf": (frozenset({"-i", "-o", "-e"}), 0),
+    "time": (frozenset({"-f", "-o", "--format", "--output"}), 0),
+    "nohup": (frozenset(), 0),
+    "command": (frozenset(), 0),
+    "builtin": (frozenset(), 0),
+    "exec": (frozenset({"-a"}), 0),
+    "xargs": (
+        frozenset({"-I", "-n", "-L", "-P", "-d", "-E", "-s", "-a"})
+        | {"--max-args", "--max-lines", "--max-procs", "--delimiter", "--arg-file"},
+        0,
+    ),
+}
 #: ``find`` actions that run a program on each file found.
 _FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
-#: Tokens that end one simple command and start the next.
-_SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", "\n", ";;"})
+_INPUT_REDIRECTS = frozenset({"<", "<>", "<&"})
 _REDIRECTS = frozenset({"<", ">", ">>", "<<<", "<>", ">|", "&>", "&>>", ">&", "<&"})
+_HEREDOC = frozenset({"<<", "<<-"})
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_HEREDOC_START = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_SUBSTITUTION = re.compile(r"\$\(|`")
+_SUBSTITUTION_SPLIT = re.compile(r"[\s$()<>`|;&]+")
 _GLOB_CHARS = frozenset("*?[")
+_PUNCTUATION = ";&|()<>\n"
+#: Shell operators, longest first: shlex returns a run of punctuation as one token
+#: (``$(<`` reads as ``$``, ``(<``), so runs are cut into these.
+_OPERATORS = sorted(
+    {"&&", "||", "|&", ";;", ">>", "<<<", "<<-", "<<", "&>>", "&>", ">&", "<&", "<>", ">|"}
+    | set(_PUNCTUATION),
+    key=len,
+    reverse=True,
+)
+_SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", "\n", ";;"})
 
 #: Tool input keys naming the file a tool reads or rewrites.
 _FILE_TOOLS = {
@@ -124,14 +210,19 @@ _FILE_TOOLS = {
     "Write": "file_path",
     "NotebookRead": "notebook_path",
     "NotebookEdit": "notebook_path",
-    "Grep": "path",
 }
 
 REASON = (
-    "Refused by Forge: {target} is in a secret store (.lexi/secrets/). Its contents must "
-    "never be shown, so they stay out of the session logs. Use the file by path instead: "
-    "move or copy it (mv, cp), pass the path to the program that needs it, or redirect it "
-    "into one (program < path). Report only where it went."
+    "Refused by Forge: {target} would show a file in a secret store (.lexi/secrets/). Its "
+    "contents must never be shown, so they stay out of the session logs. Use the file by "
+    "path instead: move or copy it (mv, cp), pass the path to the program that needs it, "
+    "or redirect it into one (program < path). After moving or copying it out of the "
+    "store, do not print or Read the destination either. Report only where it went."
+)
+SEARCH_REASON = (
+    "Refused by Forge: {target} searches {root}, which holds the secret store {store}; a "
+    "match there would print a secret into the session logs. Search a narrower path, or "
+    "keep the store out: {remedy}."
 )
 
 
@@ -139,12 +230,16 @@ class GuardInputError(ValueError):
     """The hook input is not a PreToolUse call this guard can judge."""
 
 
-def _spellings(raw: str, cwd: str, home: str, env: dict[str, str]) -> list[str]:
-    """Absolute spellings of one written path: as written, canonical, and glob matches."""
+def _expand(raw: str, env: dict[str, str], home: str) -> str:
     text = _VARIABLE.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), raw)
     if text == "~" or text.startswith("~/"):
         text = home + text[1:]
-    absolute = os.path.normpath(os.path.join(cwd, text))
+    return text
+
+
+def _spellings(raw: str, cwd: str, home: str, env: dict[str, str]) -> list[str]:
+    """Absolute spellings of one written path: as written, canonical, and glob matches."""
+    absolute = os.path.normpath(os.path.join(cwd, _expand(raw, env, home)))
     out = [absolute, os.path.realpath(absolute)]
     if _GLOB_CHARS & set(absolute):
         for match in glob.glob(absolute, include_hidden=True):
@@ -159,15 +254,57 @@ def is_guarded(raw: str, cwd: str, home: str, env: dict[str, str] | None = None)
     return any(in_secret_store(spelling) for spelling in _spellings(raw, cwd, home, env or {}))
 
 
-_PUNCTUATION = ";&|()<>"
-#: Shell operators, longest first: shlex returns a run of punctuation as one token
-#: (``$(<`` reads as ``$``, ``(<``), so runs are cut into these.
-_OPERATORS = sorted(
-    {"&&", "||", "|&", ";;", ">>", "<<<", "<<", "&>>", "&>", ">&", "<&", "<>", ">|"}
-    | set(_PUNCTUATION),
-    key=len,
-    reverse=True,
-)
+def _store_ignored(store: str) -> bool:
+    """Whether ripgrep skips *store*: its own ``.ignore`` (a regular file) holds ``*``."""
+    ignore = os.path.join(store, ".ignore")
+    if os.path.islink(ignore) or not os.path.isfile(ignore):
+        return False
+    with open(ignore, encoding="utf-8", errors="replace") as handle:
+        return any(line.strip() == "*" for line in handle)
+
+
+def stores_under(root: str, cwd: str, home: str) -> list[str]:
+    """Existing secret stores at or below the directory *root*.
+
+    Only the ``.lexi`` directories of *root*, its parent, the session's working directory
+    and home are looked at: that is where a store is created. No tree is walked.
+    """
+    real_root = os.path.realpath(root)
+    if not os.path.isdir(real_root):
+        return []
+    prefix = real_root.rstrip(os.sep) + os.sep
+    found: list[str] = []
+    bases = (real_root, os.path.dirname(real_root), os.path.realpath(cwd), os.path.realpath(home))
+    for base in dict.fromkeys(bases):
+        parent = os.path.join(base, SECRET_STORE_PARENT)
+        if not os.path.isdir(parent):
+            continue
+        for entry in sorted(os.listdir(parent)):
+            store = os.path.join(parent, entry)
+            if not os.path.isdir(store) or not in_secret_store(store):
+                continue
+            real = os.path.realpath(store)
+            if real == real_root or real.startswith(prefix):
+                found.append(store)
+    return list(dict.fromkeys(found))
+
+
+def _strip_heredocs(command: str) -> str:
+    """The command without heredoc bodies: their text is input, not words of a command."""
+    out: list[str] = []
+    pending: list[tuple[bool, str]] = []
+    for line in command.split("\n"):
+        if pending:
+            strip_tabs, word = pending[0]
+            if (line.lstrip("\t") if strip_tabs else line).strip() == word:
+                pending.pop(0)
+            continue
+        out.append(line)
+        for match in _HEREDOC_START.finditer(line):
+            if line[max(0, match.start() - 1) : match.start()] == "<":
+                continue  # ``<<<`` is a here-string
+            pending.append((match.group(1) == "-", match.group(3)))
+    return "\n".join(out)
 
 
 def _cut_operators(token: str) -> Iterable[str]:
@@ -178,7 +315,9 @@ def _cut_operators(token: str) -> Iterable[str]:
 
 
 def _words(command: str) -> list[str]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=_PUNCTUATION)
+    text = _strip_heredocs(command.replace("\\\n", " "))
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=_PUNCTUATION)
+    lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
     words: list[str] = []
@@ -204,72 +343,204 @@ def _split_commands(tokens: list[str]) -> list[tuple[list[str], str]]:
     return commands
 
 
-def _program(words: list[str]) -> tuple[str, list[str]]:
-    """The program a simple command runs (behind wrappers) and its operands."""
+@dataclass
+class _Command:
+    """One simple command, read the way the shell runs it."""
+
+    keyword: str = ""
+    assignments: list[tuple[str, str]] = field(default_factory=list)
+    program: str = ""
+    operands: list[str] = field(default_factory=list)
+    inputs: list[str] = field(default_factory=list)
+    outputs: list[str] = field(default_factory=list)
+    via_xargs: bool = False
+
+
+def _parse(words: list[str], env: dict[str, str]) -> _Command:
+    command = _Command()
+    rest: list[str] = []
     index = 0
     while index < len(words):
         word = words[index]
-        name = os.path.basename(word)
-        if word in _REDIRECTS:
+        if word in _REDIRECTS or word in _HEREDOC:
+            target = words[index + 1] if index + 1 < len(words) else ""
+            if word in _INPUT_REDIRECTS:
+                command.inputs.append(target)
+            elif word not in _HEREDOC and word != "<<<":
+                command.outputs.append(target)
+            elif word == "<<<":
+                rest.append(target)
             index += 2
             continue
-        if _ASSIGNMENT.match(word) or word.startswith("-") and index > 0:
-            index += 1
-            continue
-        if name in _WRAPPERS:
-            index += 1
-            continue
-        if name in _WRAPPERS_WITH_ARGUMENT:
+        rest.append(word)
+        index += 1
+    index = 0
+    while index < len(rest) and rest[index] in _KEYWORDS:
+        command.keyword = rest[index]
+        index += 1
+    while index < len(rest):
+        match = _ASSIGNMENT.match(rest[index])
+        if not match:
+            break
+        command.assignments.append((match.group(1), match.group(2)))
+        index += 1
+    while index < len(rest):
+        name = os.path.basename(_expand(rest[index], env, ""))
+        if name not in _WRAPPERS:
+            break
+        value_options, positionals = _WRAPPERS[name]
+        command.via_xargs = command.via_xargs or name == "xargs"
+        index += 1
+        while index < len(rest) and (rest[index].startswith("-") or _ASSIGNMENT.match(rest[index])):
+            index += 2 if rest[index] in value_options else 1
+        index += positionals
+    if index < len(rest):
+        command.program = os.path.basename(_expand(rest[index], env, ""))
+        command.operands = rest[index + 1 :]
+    return command
+
+
+def _file_operands(program: str, operands: list[str]) -> list[str]:
+    """The operands that name files (patterns and scripts dropped), and ``opt=path``
+    values, and the words of a quoted command substitution."""
+    out: list[str] = []
+    value_options, file_options = _PATTERN_PROGRAMS.get(program, (frozenset(), frozenset()))
+    pattern_given = any(
+        word in _PATTERN_OPTIONS or word.split("=", 1)[0] in _PATTERN_OPTIONS for word in operands
+    )
+    pattern_pending = program in _PATTERN_PROGRAMS and not pattern_given
+    index = 0
+    while index < len(operands):
+        word = operands[index]
+        if word in value_options:
+            if word in file_options and index + 1 < len(operands):
+                out.append(operands[index + 1])
             index += 2
             continue
-        if name == "xargs":
-            index += 1
-            while index < len(words) and words[index].startswith("-"):
-                index += 1
+        index += 1
+        if word.startswith("-") and len(word) > 1:
+            if "=" in word:
+                option, value = word.split("=", 1)
+                if option not in value_options or option in file_options:
+                    out.append(value)
             continue
-        return name, words[index + 1 :]
-    return "", []
-
-
-_SUBSTITUTION = re.compile(r"\$\(|`")
-_SUBSTITUTION_SPLIT = re.compile(r"[\s$()<>`|;&]+")
-
-
-def _operands(words: Iterable[str]) -> Iterable[str]:
-    """Every word that may name a file: itself, the value of ``opt=value``, and the
-    words of a quoted command substitution (``"$(< path)"``)."""
-    for word in words:
-        if word in _REDIRECTS:
+        if pattern_pending:
+            pattern_pending = False
             continue
-        yield word
+        out.append(word)
+    expanded: list[str] = []
+    for word in out:
+        expanded.append(word)
         if "=" in word:
-            yield word.split("=", 1)[1]
+            expanded.append(word.split("=", 1)[1])
         if _SUBSTITUTION.search(word):
-            yield from (piece for piece in _SUBSTITUTION_SPLIT.split(word) if piece)
+            expanded.extend(piece for piece in _SUBSTITUTION_SPLIT.split(word) if piece)
+    return expanded
+
+
+def _search_roots(command: _Command) -> list[str]:
+    roots = [w for w in _file_operands(command.program, command.operands) if w != "-"]
+    return roots or ["."]
+
+
+def _recursive_grep(operands: list[str]) -> bool:
+    for word in operands:
+        if word in {"--recursive", "--dereference-recursive", "--directories=recurse"}:
+            return True
+        if word.startswith("-") and not word.startswith("--") and ("r" in word or "R" in word):
+            return True
+    return any(
+        word == "-d" and following == "recurse"
+        for word, following in zip(operands, operands[1:], strict=False)
+    )
+
+
+def _option_values(operands: list[str], names: set[str]) -> list[str]:
+    values: list[str] = []
+    for index, word in enumerate(operands):
+        option, _, attached = word.partition("=")
+        if option in names:
+            if attached:
+                values.append(attached)
+            elif index + 1 < len(operands):
+                values.append(operands[index + 1])
+    return values
+
+
+def _excluded(store: str, patterns: list[str]) -> bool:
+    """Whether an exclude pattern (``--exclude-dir=.lexi``, ``-g '!.lexi'``) names the
+    store or its ``.lexi`` parent."""
+    names = (SECRET_STORE_PARENT, os.path.basename(store))
+    for pattern in patterns:
+        for part in pattern.lstrip("!").strip("/").split("/"):
+            if part in ("", "*", "**"):
+                continue
+            if any(fnmatch.fnmatch(name, part) for name in names):
+                return True
+    return False
+
+
+_RG_NO_IGNORE_SHORT = re.compile(r"-[a-zA-Z]*u[a-zA-Z]*")
 
 
 class _BashJudge:
-    def __init__(self, cwd: str, home: str) -> None:
+    def __init__(self, cwd: str, home: str, env: dict[str, str] | None = None) -> None:
         self.cwd = cwd
         self.home = home
-        self.env: dict[str, str] = {"HOME": home}
+        self.env: dict[str, str] = env if env is not None else {"HOME": home}
 
     def _guarded(self, word: str) -> bool:
         return is_guarded(word, self.cwd, self.home, self.env)
 
-    def _reads_store(self, program: str, operands: list[str], words: list[str]) -> str | None:
+    def _search(self, command: _Command) -> tuple[str, str, str] | None:
+        """``(root, store, remedy)`` for a recursive search that reaches a store."""
+        program, operands = command.program, command.operands
+        if program in {"grep", "egrep", "fgrep"}:
+            if not _recursive_grep(operands):
+                return None
+            excludes = _option_values(operands, {"--exclude-dir"})
+            remedy = "add --exclude-dir=.lexi"
+            rg_ignored = False
+        elif program == "rg":
+            excludes = [
+                v for v in _option_values(operands, {"-g", "--glob", "--iglob"}) if v[:1] == "!"
+            ]
+            remedy = "add -g '!.lexi'"
+            no_ignore = any(
+                w.startswith("--no-ignore") or _RG_NO_IGNORE_SHORT.fullmatch(w) is not None
+                for w in operands
+            )
+            rg_ignored = not no_ignore
+        else:
+            return None
+        for root in _search_roots(command):
+            path = os.path.normpath(os.path.join(self.cwd, _expand(root, self.env, self.home)))
+            for store in stores_under(path, self.cwd, self.home):
+                if _excluded(store, excludes) or (rg_ignored and _store_ignored(store)):
+                    continue
+                return root, store, remedy
+        return None
+
+    def _reads(self, command: _Command) -> str | None:
+        """The offending part of one simple command, or None."""
+        program = command.program
+        files = _file_operands(program, command.operands)
         if program in READ_PROGRAMS:
-            if in_secret_store(self.cwd) or in_secret_store(os.path.realpath(self.cwd)):
-                return f"{program} in {self.cwd}"
-            for word in _operands(words):
+            for word in [*files, *command.inputs]:
                 if self._guarded(word):
                     return f"{program} {word}"
-        if program == "find" and self._find_reads_store(operands):
+        if program in _STDIN_PRINTERS and any(self._guarded(w) for w in command.inputs):
+            return f"{program} < ..."
+        if any(w in _STDOUT_DEVICES for w in [*command.operands, *command.outputs]) and any(
+            self._guarded(w) for w in [*files, *command.inputs]
+        ):
+            return f"{program} to the terminal"
+        if program == "find" and self._find_reads_store(command.operands):
             return "find -exec"
         if program in _ECHO_PROGRAMS:
-            for word in operands:
+            for word in command.operands:
                 if _SUBSTITUTION.search(word) and any(
-                    self._guarded(piece) for piece in _operands([word])
+                    self._guarded(piece) for piece in _file_operands("", [word])
                 ):
                     return f"{program} {word}"
         return None
@@ -283,53 +554,92 @@ class _BashJudge:
                     return True
         return False
 
-    def judge(self, command: str) -> str | None:
-        """The offending part of *command*, or None when it reads no secret store."""
+    def judge(self, command: str) -> tuple[str, str | None] | None:
+        """``(offending part, search root)`` for *command*, or None when it reads no
+        secret store. The search root is set when a recursive search was refused."""
         try:
             tokens = _words(command)
-        except ValueError as exc:
+        except ValueError:
             # Unbalanced quotes: Bash would refuse it too. Judge the plain words.
             tokens = command.split()
-            if not tokens:
-                raise GuardInputError(f"cannot read the command: {exc}") from exc
         pipeline_touches_store = False
-        substituting = ""
+        # One entry per open "(": the program a "$(" substitution feeds, "" for a subshell.
+        parens: list[str | None] = []
+        after_subshell = False
         for words, separator in _split_commands(tokens):
-            program, operands = _program(words)
-            if substituting and not program and any(self._guarded(w) for w in _operands(words)):
-                return f"{substituting} $(< ...)"
-            substituting = ""
-            if separator == "(" and words and words[-1].endswith("$"):
-                # ``echo $(< path)``: the next command's output becomes these words.
-                if program in READ_PROGRAMS | _ECHO_PROGRAMS:
-                    substituting = program
-            for word in words:
-                match = _ASSIGNMENT.match(word)
-                if match and not program:
-                    self.env[match.group(1)] = match.group(2)
+            command_ = _parse(words, self.env)
+            program = command_.program
+            for name, value in command_.assignments:
+                self.env[name] = value
             if program == "export":
-                for word in operands:
+                for word in command_.operands:
                     match = _ASSIGNMENT.match(word)
                     if match:
                         self.env[match.group(1)] = match.group(2)
-            offending = self._reads_store(program, operands, words)
-            if offending is not None:
-                return offending
-            touches = any(self._guarded(word) for word in _operands(words))
+            if command_.keyword in _LOOP_HEADS or program in _LOOP_HEADS:
+                loop = command_.operands if program in _LOOP_HEADS else words[1:]
+                if len(loop) >= 2 and loop[1] == "in":
+                    items = loop[2:]
+                    chosen = next((i for i in items if self._guarded(i)), items[0] if items else "")
+                    self.env[loop[0]] = chosen
+                program = ""
+            touches = any(
+                self._guarded(w)
+                for w in [*_file_operands(program, command_.operands), *command_.inputs]
+            )
+            in_substitution = bool(parens) and parens[-1] is not None
+            outer = parens[-1] if in_substitution else None
+            if outer and outer in READ_PROGRAMS and touches:
+                return f"{outer} $(...)", None
             if (
-                pipeline_touches_store
-                and words
-                and os.path.basename(words[0]) == "xargs"
-                and program in READ_PROGRAMS
+                outer in _ECHO_PROGRAMS
+                and not program
+                and any(self._guarded(w) for w in command_.inputs)
             ):
-                return f"xargs {program}"
+                return f"{outer} $(< ...)", None
+            if not program and any(self._guarded(w) for w in command_.inputs):
+                if command_.keyword in _CLOSERS or (after_subshell and not in_substitution):
+                    return "a loop or group fed < ...", None
+            if program in _SHELLS and "-c" in command_.operands:
+                index = command_.operands.index("-c")
+                if index + 1 < len(command_.operands):
+                    found = _BashJudge(self.cwd, self.home, self.env).judge(
+                        command_.operands[index + 1]
+                    )
+                    if found is not None:
+                        return found
+            if program == "eval":
+                found = _BashJudge(self.cwd, self.home, self.env).judge(" ".join(command_.operands))
+                if found is not None:
+                    return found
+            offending = self._reads(command_)
+            if offending is not None:
+                return offending, None
+            search = self._search(command_)
+            if search is not None:
+                root, store, remedy = search
+                return f"`{program} {' '.join(command_.operands)}`", f"{root}\0{store}\0{remedy}"
+            if pipeline_touches_store and command_.via_xargs and program in READ_PROGRAMS:
+                return f"xargs {program}", None
             pipeline_touches_store = (pipeline_touches_store or touches) and separator in {
                 "|",
                 "|&",
             }
-            if program == "cd" and operands:
-                self.cwd = _spellings(operands[0], self.cwd, self.home, self.env)[0]
+            if program in {"cd", "pushd"} and command_.operands:
+                self.cwd = _spellings(command_.operands[0], self.cwd, self.home, self.env)[0]
+            after_subshell = False
+            if separator == "(":
+                substitution = bool(words) and words[-1].endswith("$")
+                parens.append(program if substitution else None)
+            elif separator == ")":
+                if parens and parens.pop() is None:
+                    after_subshell = True
         return None
+
+
+def _search_reason(target: str, packed: str) -> str:
+    root, store, remedy = packed.split("\0")
+    return SEARCH_REASON.format(target=target, root=root, store=store, remedy=remedy)
 
 
 def judge(payload: dict[str, Any]) -> str | None:
@@ -350,27 +660,57 @@ def judge(payload: dict[str, Any]) -> str | None:
         if isinstance(target, str) and is_guarded(target, cwd, home):
             return REASON.format(target=target)
         return None
+    if tool == "Grep":
+        return _judge_grep(tool_input, cwd, home)
     if tool != "Bash":
         return None
     command = tool_input.get("command")
     if not isinstance(command, str):
         raise GuardInputError("Bash hook input has no command")
-    offending = _BashJudge(cwd, home).judge(command)
-    if offending is None:
+    found = _BashJudge(cwd, home).judge(command)
+    if found is None:
         return None
+    offending, search = found
+    if search is not None:
+        return _search_reason(offending, search)
     return REASON.format(target=f"`{offending}`")
+
+
+def _judge_grep(tool_input: dict[str, Any], cwd: str, home: str) -> str | None:
+    """Claude's Grep runs ``rg --hidden``: it honours ``.ignore`` but not outside git
+    ``.gitignore``, so a store is safe from it only when its ``.ignore`` keeps it out."""
+    raw = tool_input.get("path")
+    root = raw if isinstance(raw, str) and raw else "."
+    if is_guarded(root, cwd, home):
+        return REASON.format(target=f"Grep {root}")
+    pattern = tool_input.get("glob")
+    excludes = [pattern] if isinstance(pattern, str) and pattern.startswith("!") else []
+    path = os.path.normpath(os.path.join(cwd, _expand(root, {}, home)))
+    for store in stores_under(path, cwd, home):
+        if _store_ignored(store) or _excluded(store, excludes):
+            continue
+        return SEARCH_REASON.format(
+            target="Grep", root=root, store=store, remedy="pass glob '!.lexi'"
+        )
+    return None
 
 
 def secret_file_guard_hook() -> dict[str, Any]:
     """The ``PreToolUse`` entry that runs this guard, for a Claude settings overlay.
 
-    The interpreter is the broker's own (it has Skuld installed); ``-I`` keeps a module
-    in the workspace (the hook's working directory) from being imported instead.
+    The interpreter or binary is the broker's own (it has Skuld): Python runs the module
+    with ``-I`` so a module in the workspace (the hook's working directory) cannot be
+    imported instead; a compiled niuu runs ``niuu platform secret-file-guard``. Claude
+    runs the command through a shell, and ``|| exit 2`` turns every failure to start the
+    guard (a missing interpreter, a broken install) into a refusal.
     """
-    command = f"{shlex.quote(sys.executable)} -I -m skuld.secret_file_guard"
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        argv = [sys.executable, *FROZEN_SUBCOMMAND]
+    else:
+        argv = [sys.executable, "-I", "-m", MODULE]
     return {
-        "matcher": "|".join([*_FILE_TOOLS, "Bash"]),
-        "hooks": [{"type": "command", "command": command}],
+        "matcher": "|".join([*_FILE_TOOLS, "Grep", "Bash"]),
+        "hooks": [{"type": "command", "command": f"{shlex.join(argv)} || exit 2"}],
     }
 
 
@@ -394,6 +734,9 @@ def main(stdin: Any = None, stdout: Any = None, stderr: Any = None) -> int:
     except (GuardInputError, json.JSONDecodeError) as exc:
         # Exit 2 blocks the call; stderr is the reason Claude shows.
         stderr.write(f"Forge secret-file guard could not judge this call: {exc}\n")
+        return 2
+    except Exception as exc:  # noqa: BLE001 - fail closed: an error must block, not allow
+        stderr.write(f"Forge secret-file guard failed ({type(exc).__name__}); call blocked\n")
         return 2
     if reason is not None:
         stdout.write(json.dumps(decision(reason)))

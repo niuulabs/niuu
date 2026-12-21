@@ -347,13 +347,18 @@ def _substring_hit(part: str) -> str | None:
 
 def in_secret_store(path: str | Path) -> bool:
     """Whether *path* lies in a secret store: a :data:`SECRET_STORE_PARENT` directory's
-    child named by :data:`SECRET_SUBSTRINGS` (``.lexi/secrets/``, where a Lexi secret
-    attachment lands, LEX-3016). Judged on the path as written; callers pass every
-    spelling they need (absolute, canonical)."""
-    parts = [_fold(part) for part in PurePosixPath(os.fspath(path)).parts]
+    child directory named by :data:`SECRET_SUBSTRINGS` (``.lexi/secrets/``, where a Lexi
+    secret attachment lands, LEX-3016). A secret-named last component counts only when it
+    is a directory on disk (``.lexi/tokenizer.py`` is a file, not a store). Judged on the
+    path as written; callers pass every spelling they need (absolute, canonical)."""
+    text = os.fspath(path)
+    parts = [_fold(part) for part in PurePosixPath(text).parts]
+    last = len(parts) - 1
     return any(
-        parts[index] == SECRET_STORE_PARENT and _substring_hit(parts[index + 1]) is not None
-        for index in range(len(parts) - 1)
+        parts[index] == SECRET_STORE_PARENT
+        and _substring_hit(parts[index + 1]) is not None
+        and (index + 1 < last or os.path.isdir(text))
+        for index in range(last)
     )
 
 

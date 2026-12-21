@@ -1216,6 +1216,13 @@ def create_platform_commands(
 
         raise typer.Exit(forge_mcp_main(list(ctx.args)))
 
+    @platform_app.command("secret-file-guard", hidden=True)
+    def secret_file_guard() -> None:
+        """Judge one Claude PreToolUse call for secret-store reads (internal, LEX-3019)."""
+        from skuld.secret_file_guard import main as secret_file_guard_main
+
+        raise typer.Exit(secret_file_guard_main())
+
     @platform_app.command("thumbnail-render", hidden=True)
     def thumbnail_render() -> None:
         """Render one notification attachment thumbnail (internal, spawned by Forge)."""
