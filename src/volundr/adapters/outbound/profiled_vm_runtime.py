@@ -154,6 +154,12 @@ class ProfiledVmRuntime(VmRuntime):
     async def ready(self, lease: SlotLease, bootstrap: MachineBootstrap) -> bool:
         return await self._for_profile(lease.profile).ready(lease, bootstrap)
 
+    async def launch_lost(self, lease: SlotLease, bootstrap: MachineBootstrap) -> bool:
+        return await self._for_profile(lease.profile).launch_lost(lease, bootstrap)
+
+    async def require_stoppable(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
+        await self._for_profile(lease.profile).require_stoppable(lease, bootstrap)
+
     async def stop(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
         await self._for_profile(lease.profile).stop(lease, bootstrap)
 

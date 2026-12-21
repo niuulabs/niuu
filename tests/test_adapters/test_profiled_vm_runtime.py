@@ -50,6 +50,13 @@ class RecordingRuntime(VmRuntime):
         self.calls.append("ready")
         return True
 
+    async def launch_lost(self, lease, bootstrap):
+        self.calls.append("launch_lost")
+        return True
+
+    async def require_stoppable(self, lease, bootstrap):
+        self.calls.append("require_stoppable")
+
     async def stop(self, lease, bootstrap):
         self.calls.append("stop")
 
@@ -100,6 +107,8 @@ async def test_routes_session_and_lease_operations_by_profile():
     await runtime.start(lease, bootstrap)
     assert (await runtime.target(lease, bootstrap)).connect_host == "openshell"
     assert await runtime.ready(lease, bootstrap)
+    assert await runtime.launch_lost(lease, bootstrap)
+    await runtime.require_stoppable(lease, bootstrap)
     await runtime.stop(lease, bootstrap)
     await runtime.close()
 
@@ -112,6 +121,8 @@ async def test_routes_session_and_lease_operations_by_profile():
         "start",
         "target",
         "ready",
+        "launch_lost",
+        "require_stoppable",
         "stop",
         "close",
     ]

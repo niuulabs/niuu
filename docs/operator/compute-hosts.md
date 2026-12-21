@@ -761,6 +761,20 @@ workspace archive … needs at least M; raise the chart's storage.sessions.size`
 `ravn.cap.hits`. Forge does not retry that stop on its own: raise the volume, then start
 the session, and the start finishes the stop.
 
+Forge never removes what a session keeps in `/Users/Shared`: the archive holds only the
+session's own storage, and the slot's user (whose uid the next session gets) goes with the
+session. A stop of a session whose user owns files there is refused before anything of the
+session ends, naming them (`Session … was not stopped: its user niuu-slot-0 owns files on
+the Mac …`). Move what to keep into the session's workspace or give it to another account
+(`sudo chown -R <user> <path>`), delete the rest, then stop the session again.
+
+**When the Mac restarts**, macOS clears `/var/run`, and with it what a session's launchd
+job runs from; the session's storage in `/var/lib/niuu/slots/<n>` stays. Once Forge reaches
+the Mac again it starts the session again in place, with the files as they were: nothing is
+archived or restored. Each one is a warning log (`… lost its launch …`) and a count on
+`volundr.compute.launches_lost`. With FileVault on, macOS accepts no SSH login after a
+restart until someone unlocks the disk, so the sessions wait for that.
+
 A start of a session whose earlier stop did not finish (its archive or teardown failed)
 finishes that stop first, then starts the session in a slot of its own with the
 workspace restored. If the stop still fails, the start fails with its reason.

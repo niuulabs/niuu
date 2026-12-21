@@ -556,6 +556,14 @@ class ComputePoolService:
                 return
         await self.leases.reconcile(lease.id)
 
+    async def require_stoppable(self, view: SlotLease) -> None:
+        """Raise ``UnarchivedFilesError`` if stopping the session would lose files.
+
+        Asked of the runtime that would stop it, before the stop is recorded.
+        """
+        runtime, _ = self._runtime_to_stop(view)
+        await runtime.require_stoppable(view, await self.leases.bootstrap_for(view))
+
     async def finish_stop(
         self, lease: ComputeLease, binding: ComputeSlot
     ) -> tuple[ComputeLease, ComputeSlot]:
@@ -655,8 +663,10 @@ class ComputePoolService:
         """The runtime of the plan the session was started with."""
         return self._runtime_for(view.execution_plan, view.allocation)
 
-    def _stopping_runtime(self, view: SlotLease) -> VmRuntime:
+    def _runtime_to_stop(self, view: SlotLease) -> tuple[VmRuntime, ResolvedExecutionPlan | None]:
         """The runtime that stops a session: its own, or after a release, its successor's.
+
+        With it, the successor's plan when it is not the session's own.
 
         A Forge release can retire the revision a running session is pinned to (the
         built-in host catalog's revision follows its content). The session must still be
@@ -666,7 +676,7 @@ class ComputePoolService:
         but changed in place, and stays refused.
         """
         try:
-            return self._runtime_for_slot(view)
+            return self._runtime_for_slot(view), None
         except ExecutionPlanMismatchError:
             pinned = view.execution_plan
             if pinned is None or self._execution_resolver is None:
@@ -682,14 +692,21 @@ class ComputePoolService:
             )
             if runtime is None:
                 raise
+        return runtime, successors[0]
+
+    def _stopping_runtime(self, view: SlotLease) -> VmRuntime:
+        """``_runtime_to_stop``, with a successor's stop logged and counted."""
+        runtime, successor = self._runtime_to_stop(view)
+        if successor is None:
+            return runtime
         logger.error(
             "Slot %d of allocation %s in pool %s runs %s, which this Forge no longer offers; "
             "%s stops it",
             view.slot,
             view.id,
             self.pool_id,
-            pinned.execution,
-            successors[0].execution,
+            view.execution_plan.execution,
+            successor.execution,
         )
         get_observability().count(
             "volundr.compute.slot.stopped_by_successor", attributes={"pool": self.pool_id}

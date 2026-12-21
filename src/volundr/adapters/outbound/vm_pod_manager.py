@@ -1318,7 +1318,9 @@ class VmPodManager(PodManager):
             runtime = await self._runtime_for_lease(lease)
             try:
                 remaining = self._provisioning_timeout
-                if binding.start_deadline is not None:
+                # The deadline is the first start's: a slot that has served its session
+                # since (its machine restarted, say) has the whole timeout to start again.
+                if binding.state is SlotState.STARTING and binding.start_deadline is not None:
                     remaining = (binding.start_deadline - datetime.now(UTC)).total_seconds()
                 session_id = binding.session_id
                 async with asyncio.timeout(max(0, remaining)):
@@ -1484,6 +1486,15 @@ class VmPodManager(PodManager):
             return SessionStatus.PROVISIONING
         bootstrap = await service.bootstrap_for(lease)
         runtime = await self._runtime_for_lease(lease)
+        ready = binding.runtime_started and await runtime.ready(lease, bootstrap)
+        if binding.runtime_started and not ready:
+            if binding.stop_requested or not await runtime.launch_lost(lease, bootstrap):
+                return SessionStatus.PROVISIONING
+            try:
+                binding = await self._reopen_lost_launch(lease)
+            except ComputeLeaseBusyError:
+                # Another operation holds the allocation; the next status check asks again.
+                return SessionStatus.PROVISIONING
         if not binding.runtime_started:
             # A controller can die after allocation or any guest startup step.
             # Replay the persisted bootstrap under the same claim lock; start is
@@ -1494,8 +1505,6 @@ class VmPodManager(PodManager):
                     self._recover_runtime(machine.id, binding.id, bootstrap)
                 )
             return SessionStatus.PROVISIONING
-        if not await runtime.ready(lease, bootstrap):
-            return SessionStatus.PROVISIONING
         self._set_stage(session_id, "broker", "Waiting for the broker", StartupStageState.DONE)
         if binding.state is not SlotState.BUSY:
             try:
@@ -1505,6 +1514,30 @@ class VmPodManager(PodManager):
                 # so a read must not fail; the next status check records BUSY.
                 pass
         return SessionStatus.RUNNING
+
+    async def _reopen_lost_launch(self, lease: SlotLease) -> ComputeSlot:
+        """Mark a session its machine no longer runs to be started again, in place.
+
+        The replayed start keeps the session's storage: nothing is archived or restored.
+        """
+        _, repository, _ = self._configured()
+        async with repository.operation(lease.id):
+            binding = await repository.get_slot(lease.binding.id)
+            if binding != lease.binding:
+                raise ComputeLeaseBusyError("The slot changed while its launch was checked")
+            binding = binding.model_copy(update={"runtime_started": False})
+            await repository.save_slot(binding)
+        get_observability().count(
+            "volundr.compute.launches_lost", attributes={"pool": self._pool_id}
+        )
+        logger.warning(
+            "Session %s: slot %d of allocation %s lost its launch (its machine restarted); "
+            "starting it again in place",
+            binding.session_id,
+            binding.slot,
+            lease.id,
+        )
+        return binding
 
     async def _member_status(self, member: Session) -> SessionStatus:
         """A member's status: its unit's until the unit runs, then its own Skuld's.
@@ -1589,7 +1622,26 @@ class VmPodManager(PodManager):
                         return status
                     await asyncio.sleep(self._poll)
         except TimeoutError:
+            if await self._still_starting(session):
+                return SessionStatus.PROVISIONING
             return SessionStatus.FAILED
+
+    async def _still_starting(self, session: Session) -> bool:
+        """Whether a session that is not ready yet is being, or waits to be, started again.
+
+        A failed verdict has the sweep stop the session. The sessions of a machine that
+        restarted start one after another, each under its own timeout, so one of them may
+        wait longer than its readiness is polled: the reconcile sweep settles it instead.
+        """
+        service, repository, _ = self._configured()
+        view = await repository.active_for_session(self._pool_id, session.hosted_by or session.id)
+        if view is None:
+            return False
+        try:
+            await service.reconcile(view.id)
+        except ComputeLeaseBusyError:
+            return True
+        return view.binding.state is SlotState.BUSY and not view.binding.runtime_started
 
     @staticmethod
     def _slot_ended(
@@ -1648,6 +1700,13 @@ class VmPodManager(PodManager):
     async def _stop_slot(self, session: Session, view: SlotLease) -> bool:
         """Archive and end ``session``'s slot ``view``; the caller holds the session's lock."""
         service, repository, _ = self._configured()
+        if (
+            view.binding.runtime_data_started
+            and not view.binding.stop_requested
+            and view.allocation.state is not LeaseState.DRAINING
+            and view.binding.state is not SlotState.DRAINING
+        ):
+            await self._require_stoppable(view)
         recovery = self._recoveries.get((view.id, view.binding.id))
         if recovery is not None:
             recovery.cancel()
@@ -1698,6 +1757,23 @@ class VmPodManager(PodManager):
                     ):
                         raise
                 await asyncio.sleep(self._poll)
+
+    async def _require_stoppable(self, view: SlotLease) -> None:
+        """Refuse a stop that would lose files, before anything of the session ends."""
+        try:
+            if self._pool_service:
+                await self._pool_service.require_stoppable(view)
+                return
+            service, _, _ = self._configured()
+            runtime = await self._runtime_for_lease(view)
+            await runtime.require_stoppable(view, await service.bootstrap_for(view))
+        except VmRuntimeUnavailableError:
+            # The machine cannot be asked now. The stop is recorded, and the runtime asks
+            # again before it ends anything.
+            logger.warning(
+                "Session %s: its machine is unreachable, so its stop waits for it",
+                view.session_id,
+            )
 
     async def _finish_stop(
         self, machine: ComputeLease, binding: ComputeSlot
