@@ -271,7 +271,7 @@ def test_bash_copies_to_the_terminal_and_stdin_printers_are_refused(ws: Path, co
         ("grep -rn SYNTHETIC .", "grep -rn --exclude-dir=.lexi SYNTHETIC ."),
         ("grep -R x", "grep -R --exclude-dir=.lexi x"),
         ("grep --recursive -n x .lexi", "grep --recursive --exclude-dir=secrets -n x .lexi"),
-        ("rg --no-ignore x .", "rg --no-ignore -g '!.lexi' x ."),
+        ("rg --no-ignore --hidden x .", "rg --no-ignore --hidden -g '!.lexi' x ."),
         ("rg -uu x", "rg -uu --glob '!.lexi' x"),
         ("rg --no-ignore-dot --hidden x .", "rg --no-ignore-dot --hidden -g '!.lexi/**' x ."),
     ],
@@ -286,13 +286,6 @@ def test_recursive_searches_from_a_parent_pass_once_the_store_is_excluded(
     assert "narrower path" in reason
     assert "exclude-dir=.lexi" in reason or "'!.lexi'" in reason
     assert _bash(fixed, ws) is None
-
-
-def test_plain_rg_from_a_parent_needs_the_store_ignore(ws: Path) -> None:
-    assert _bash("rg x .", ws) is not None
-    _seed_ignore(ws / ".lexi" / "secrets")
-    assert _bash("rg x .", ws) is None
-    assert _bash("rg --hidden x", ws) is None
 
 
 # --- Bash: what is allowed ---------------------------------------------------------------
@@ -647,7 +640,7 @@ def test_a_seeding_failure_refuses_the_upload_before_writing_it(
     real_open = os.open
 
     def failing_open(path: Any, flags: int, *args: Any) -> int:
-        if os.fspath(path).endswith(".ignore"):
+        if ".ignore" in os.path.basename(os.fspath(path)):
             raise PermissionError(13, "Permission denied")
         return real_open(path, flags, *args)
 
@@ -667,3 +660,164 @@ def test_an_ordinary_upload_seeds_nothing(tmp_path: Path, upload_client: TestCli
     assert not (tmp_path / ".lexi" / "config" / ".gitignore").exists()
     assert not (tmp_path / ".lexi" / "config" / ".ignore").exists()
     assert not (tmp_path / ".gitignore").exists()
+
+
+# --- Review r2 (one test per item; each fails on aced9b31a) ---------------------------
+
+
+def test_attached_pattern_options_leave_the_file_operand_judged(ws: Path) -> None:
+    """r2 item 1: ``-eX``/``--regexp=X``/``-fF`` supply the pattern, so P is a file."""
+    for command in [
+        f"sed -n -e1p {P}",
+        f"grep -eSYNTHETIC {P}",
+        f"grep --regexp=X {P}",
+        f"grep -fpat.txt {P}",
+    ]:
+        assert _bash(command, ws) is not None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"cat <<EOF\n$(cat {P})\nEOF",
+        f"cat <<EOF\n`head {P}`\nEOF",
+        f'echo "<<EOF"\ncat {P}',
+    ],
+)
+def test_unquoted_heredoc_substitutions_and_quoted_markers_are_judged(
+    ws: Path, command: str
+) -> None:
+    """r2 item 2: an unquoted body expands $(…); a quoted ``<<`` starts no heredoc."""
+    assert _bash(command, ws) is not None
+    assert _bash(f"cat <<'EOF'\n$(cat {P})\nEOF", ws) is None
+
+
+def test_substitutions_inside_skipped_words_are_judged(ws: Path) -> None:
+    """r2 item 3: a pattern, script or echo argument is text, but its $(…) runs."""
+    for command in [
+        f'sed "s/.*/$(cat {P})/" README.md',
+        f'grep "$(cat {P})" README.md',
+        f'awk "/$(head -1 {P})/" README.md',
+        f'echo "$(<{P})"',
+    ]:
+        assert _bash(command, ws) is not None, command
+
+
+def test_positive_globs_override_the_store_ignore(ws: Path) -> None:
+    """r2 item 4: rg globs beat ignore files; only a negative glob of the store holds."""
+    _seed_ignore(ws / ".lexi" / "secrets")
+    assert guard.judge(_call("Grep", ws, pattern="X", glob="*.txt")) is not None
+    assert guard.judge(_call("Grep", ws, pattern="X", glob="*.{txt,md}")) is not None
+    assert _bash("rg --hidden -g '*.txt' X .", ws) is not None
+    assert _bash("rg -g '*' X", ws) is not None
+    assert _bash("rg --hidden -g '*.txt' -g '!.lexi' X .", ws) is None
+    (ws / ".lexi" / "secrets" / ".ignore").write_text("*\n!k.txt\n", encoding="utf-8")
+    assert guard.judge(_call("Grep", ws, pattern="X")) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["rg -uu -g '!.lexi/cache/**' X .", "grep -r --exclude-dir=.lexi/cache X ."],
+)
+def test_an_exclusion_must_cover_the_store_itself(ws: Path, command: str) -> None:
+    """r2 item 5: excluding something else under .lexi is not excluding the store."""
+    assert _bash(command, ws) is not None
+    assert _bash("rg -uu -g '!.lexi/secrets/**' X .", ws) is None
+    assert _bash("grep -r --exclude-dir=secrets X .", ws) is None
+
+
+def test_plain_searches_skip_a_hidden_store_without_an_ignore(ws: Path) -> None:
+    """r2 item 6: rg skips hidden directories unless --hidden; Claude Code 2.1.331's Grep
+    passes --hidden, so only its no-filter search needs the store's .ignore."""
+    assert not (ws / ".lexi" / "secrets" / ".ignore").exists()
+    assert _bash("rg foo", ws) is None
+    assert _bash("rg foo .", ws) is None
+    assert guard.judge(_call("Grep", ws, pattern="X", glob="*.py")) is None
+    assert guard.judge(_call("Grep", ws, pattern="X", type="py")) is None
+    assert guard.judge(_call("Grep", ws, pattern="X")) is not None
+    assert _bash("rg --hidden foo", ws) is not None
+
+
+def test_a_recursive_search_inside_the_store_is_refused(ws: Path) -> None:
+    """r2 item 7: no path operand means the cwd, including one set by an earlier cd."""
+    for command in [
+        "cd .lexi/secrets && grep -rn KEY",
+        "cd .lexi/secrets && rg -uu KEY",
+        "cd .lexi && rg KEY",
+    ]:
+        assert _bash(command, ws) is not None, command
+
+
+def test_find_from_a_parent_of_the_store_is_judged(ws: Path) -> None:
+    """r2 item 8: find walks into the store unless it is pruned or filtered out."""
+    for command in [
+        "find . -type f -exec cat {} +",
+        "find . -type f -execdir cat {} \\;",
+        "find . -type f -ok cat {} \\;",
+        "find . -type f | xargs cat",
+        "find . -name '*.txt' -print0 | xargs -0 head",
+    ]:
+        assert _bash(command, ws) is not None, command
+    for command in [
+        "find . -path ./.lexi -prune -o -type f -exec cat {} +",
+        "find . -type f -not -path '*/.lexi/*' -exec cat {} +",
+        "find . -name '*.py' | xargs cat",
+        "find src -type f -exec cat {} +",
+    ]:
+        assert _bash(command, ws) is None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [f"bash -lc 'cat {P}'", f"sh -ec 'cat {P}'", f"zsh -ic 'cat {P}'", f"bash -xc 'cat {P}'"],
+)
+def test_combined_shell_options_judge_the_script(ws: Path, command: str) -> None:
+    """r2 item 9: -lc, -ec, -ic, -xc carry a script just like -c."""
+    assert _bash(command, ws) is not None
+
+
+def test_a_failed_seed_write_leaves_nothing_and_a_retry_seeds(
+    tmp_path: Path, upload_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r2 item 10: a write that fails (ENOSPC) publishes no partial ignore file."""
+    real_fsync = os.fsync
+    calls = {"n": 0}
+
+    def full_disk(fd: int) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError(28, "No space left on device")
+        real_fsync(fd)
+
+    monkeypatch.setattr(file_routes.os, "fsync", full_disk)
+    store = tmp_path / ".lexi" / "secrets"
+
+    failed = _put(upload_client, ".lexi/secrets/a", MARKER.encode())
+
+    assert failed.status_code == 500
+    assert not (store / "a").exists()
+    assert sorted(p.name for p in store.iterdir()) == []
+
+    retried = _put(upload_client, ".lexi/secrets/a", MARKER.encode())
+
+    assert retried.status_code == 200
+    assert (store / "a").read_text(encoding="utf-8") == MARKER
+    for name in (".gitignore", ".ignore"):
+        assert (store / name).read_text(encoding="utf-8") == file_routes.SECRET_STORE_IGNORE
+    assert sorted(p.name for p in store.iterdir()) == [".gitignore", ".ignore", "a"]
+
+
+def test_a_partial_ignore_left_by_an_earlier_failure_is_completed(
+    tmp_path: Path, upload_client: TestClient
+) -> None:
+    """r2 item 10: an empty or truncated seed does not count as seeded."""
+    store = tmp_path / ".lexi" / "secrets"
+    store.mkdir(parents=True)
+    (store / ".ignore").write_text("", encoding="utf-8")
+    (store / ".gitignore").write_text(file_routes.SECRET_STORE_IGNORE[:10], encoding="utf-8")
+
+    response = _put(upload_client, ".lexi/secrets/a", b"x")
+
+    assert response.status_code == 200
+    for name in (".gitignore", ".ignore"):
+        assert (store / name).read_text(encoding="utf-8") == file_routes.SECRET_STORE_IGNORE

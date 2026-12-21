@@ -45,6 +45,7 @@ import shlex
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from skuld.host_path_links import SECRET_STORE_PARENT, in_secret_store
@@ -113,35 +114,6 @@ READ_PROGRAMS = frozenset(
         "zmore",
     }
 )
-#: Programs whose first operand is a pattern or script, not a file, with the options
-#: that take a value and the ones among them that name a file.
-_PATTERN_PROGRAMS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
-    "grep": (
-        frozenset(
-            {"-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D", "--regexp", "--file"}
-            | {"--include", "--exclude", "--exclude-dir", "--exclude-from", "--label"}
-        ),
-        frozenset({"-f", "--file", "--exclude-from"}),
-    ),
-    "rg": (
-        frozenset(
-            {"-e", "-f", "-g", "-t", "-T", "-m", "-A", "-B", "-C", "-j", "-M", "-E", "-r"}
-            | {"--regexp", "--file", "--glob", "--iglob", "--type", "--type-not"}
-            | {"--max-count", "--max-depth", "--replace", "--type-add", "--sort", "--pre"}
-            | {"--ignore-file", "--encoding", "--threads", "--max-columns"}
-        ),
-        frozenset({"-f", "--file", "--ignore-file"}),
-    ),
-    "sed": (
-        frozenset({"-e", "-f", "-l", "--expression", "--file", "--line-length"}),
-        frozenset({"-f", "--file"}),
-    ),
-    "awk": (frozenset({"-f", "-v", "-F", "--file", "--assign"}), frozenset({"-f", "--file"})),
-}
-_PATTERN_PROGRAMS["egrep"] = _PATTERN_PROGRAMS["fgrep"] = _PATTERN_PROGRAMS["grep"]
-_PATTERN_PROGRAMS["gawk"] = _PATTERN_PROGRAMS["mawk"] = _PATTERN_PROGRAMS["awk"]
-#: Options that hold the pattern, so no operand is the pattern.
-_PATTERN_OPTIONS = frozenset({"-e", "-f", "--regexp", "--file", "--expression"})
 #: Programs that print what they read on stdin.
 _STDIN_PRINTERS = frozenset({"tee", "read", "mapfile", "readarray"})
 #: Programs that print their arguments: ``echo "$(< path)"`` prints the file.
@@ -255,12 +227,17 @@ def is_guarded(raw: str, cwd: str, home: str, env: dict[str, str] | None = None)
 
 
 def _store_ignored(store: str) -> bool:
-    """Whether ripgrep skips *store*: its own ``.ignore`` (a regular file) holds ``*``."""
+    """Whether ripgrep's ignore rules skip *store*: its own ``.ignore`` (a regular file)
+    holds the seeded ``*`` rule and no later ``!`` line re-includes anything."""
     ignore = os.path.join(store, ".ignore")
     if os.path.islink(ignore) or not os.path.isfile(ignore):
         return False
     with open(ignore, encoding="utf-8", errors="replace") as handle:
-        return any(line.strip() == "*" for line in handle)
+        lines = [line.strip() for line in handle]
+    if "*" not in lines:
+        return False
+    after = lines[len(lines) - lines[::-1].index("*") :]
+    return not any(line.startswith("!") for line in after)
 
 
 def stores_under(root: str, cwd: str, home: str) -> list[str]:
@@ -289,22 +266,292 @@ def stores_under(root: str, cwd: str, home: str) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def _strip_heredocs(command: str) -> str:
-    """The command without heredoc bodies: their text is input, not words of a command."""
+def _store_files(store: str, root: str) -> list[tuple[str, str]]:
+    """``(name, path relative to root)`` of every file in *store*."""
+    out: list[tuple[str, str]] = []
+    real_root = os.path.realpath(root)
+    for directory, _dirs, files in os.walk(store):
+        for name in files:
+            path = os.path.realpath(os.path.join(directory, name))
+            out.append((name, os.path.relpath(path, real_root)))
+    return out
+
+
+def _expand_braces(pattern: str) -> list[str]:
+    match = re.search(r"\{([^{}]*)\}", pattern)
+    if match is None:
+        return [pattern]
+    head, tail = pattern[: match.start()], pattern[match.end() :]
+    return [x for part in match.group(1).split(",") for x in _expand_braces(head + part + tail)]
+
+
+def _glob_matches(pattern: str, name: str, relative: str) -> bool:
+    return any(
+        fnmatch.fnmatch(name, p) or fnmatch.fnmatch(relative, p.lstrip("/"))
+        for p in _expand_braces(pattern)
+    )
+
+
+def _covers_store(pattern: str, store: str) -> bool:
+    """Whether an exclusion (``!.lexi``, ``!.lexi/secrets/**``, ``.lexi``) names the
+    store or its ``.lexi`` parent itself, not just something inside it."""
+    core = pattern.lstrip("!").strip()
+    while core.startswith(("./", "**/")):
+        core = core[2:] if core.startswith("./") else core[3:]
+    for suffix in ("/**", "/*", "/"):
+        if core.endswith(suffix):
+            core = core[: -len(suffix)]
+    targets = (SECRET_STORE_PARENT, f"{SECRET_STORE_PARENT}/{os.path.basename(store)}")
+    return any(fnmatch.fnmatch(target, p) for p in _expand_braces(core) for target in targets)
+
+
+#: rg type names whose files a secret could be, by extension (``rg -t txt``).
+_TYPE_EXTENSIONS = {"txt": (".txt",), "text": (".txt",), "all": ("",)}
+
+
+def _rg_reaches(
+    store: str,
+    root: str,
+    *,
+    hidden: bool,
+    no_ignore: bool,
+    globs: list[str],
+    types: list[str],
+) -> bool:
+    """Whether ripgrep searching *root* with these flags opens a file of *store*.
+
+    A negative glob naming the store keeps it out. A positive glob is an override: it beats
+    ignore files and the hidden rule, so it reaches the store when it matches a store file
+    and keeps everything else out when it does not. Types only narrow. Otherwise rg skips
+    the hidden ``.lexi`` unless ``--hidden`` (or the root is inside it), and then skips the
+    store when its ``.ignore`` holds and ``--no-ignore`` is not given.
+    """
+    if any(g.startswith("!") and _covers_store(g, store) for g in globs):
+        return False
+    files = _store_files(store, root)
+    if not files:
+        return False
+    positives = [g for g in globs if not g.startswith("!")]
+    if positives:
+        return any(_glob_matches(g, name, rel) for g in positives for name, rel in files)
+    if types:
+        extensions = tuple(ext for t in types for ext in _TYPE_EXTENSIONS.get(t, (f".{t}",)))
+        if not any(name.endswith(extensions) for name, _rel in files):
+            return False
+    root_parts = Path(os.path.realpath(root)).parts
+    inside_lexi = SECRET_STORE_PARENT in root_parts
+    if not hidden and not inside_lexi:
+        return False
+    return no_ignore or not _store_ignored(store)
+
+
+@dataclass
+class _Options:
+    """A program's operands read the way its option parser reads them."""
+
+    positionals: list[str] = field(default_factory=list)
+    values: dict[str, list[str]] = field(default_factory=dict)
+    flags: list[str] = field(default_factory=list)
+    pattern_given: bool = False
+
+
+#: For each pattern program: the options that take a value, and those whose value is a
+#: pattern (so no operand is) or a file (judged as a path).
+_OPTION_TABLE: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]] = {
+    "grep": (
+        frozenset(
+            {"-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D", "--regexp", "--file"}
+            | {"--include", "--exclude", "--exclude-dir", "--exclude-from", "--label"}
+            | {"--max-count", "--context", "--before-context", "--after-context"}
+            | {"--directories", "--devices"}
+        ),
+        frozenset({"-e", "-f", "--regexp", "--file"}),
+        frozenset({"-f", "--file", "--exclude-from"}),
+    ),
+    "rg": (
+        frozenset(
+            {"-e", "-f", "-g", "-t", "-T", "-m", "-A", "-B", "-C", "-j", "-M", "-E", "-r"}
+            | {"--regexp", "--file", "--glob", "--iglob", "--type", "--type-not"}
+            | {"--max-count", "--max-depth", "--replace", "--type-add", "--sort", "--pre"}
+            | {"--ignore-file", "--encoding", "--threads", "--max-columns", "--context"}
+        ),
+        frozenset({"-e", "-f", "--regexp", "--file"}),
+        frozenset({"-f", "--file", "--ignore-file"}),
+    ),
+    "sed": (
+        frozenset({"-e", "-f", "-l", "--expression", "--file", "--line-length"}),
+        frozenset({"-e", "-f", "--expression", "--file"}),
+        frozenset({"-f", "--file"}),
+    ),
+    "awk": (
+        frozenset({"-f", "-v", "-F", "--file", "--assign", "--field-separator"}),
+        frozenset({"-f", "--file"}),
+        frozenset({"-f", "--file"}),
+    ),
+}
+_OPTION_TABLE["egrep"] = _OPTION_TABLE["fgrep"] = _OPTION_TABLE["grep"]
+_OPTION_TABLE["gawk"] = _OPTION_TABLE["mawk"] = _OPTION_TABLE["awk"]
+
+
+def _read_options(program: str, operands: list[str]) -> _Options:
+    """Split *operands* into positionals, option values (attached ``-eX``, ``--x=y`` or
+    the next word) and flags, as getopt would for *program*."""
+    value_options, pattern_options, _files = _OPTION_TABLE.get(
+        program, (frozenset(), frozenset(), frozenset())
+    )
+    short_values = {o[1] for o in value_options if len(o) == 2}
+    out = _Options()
+
+    def add(option: str, value: str) -> None:
+        out.values.setdefault(option, []).append(value)
+        if option in pattern_options:
+            out.pattern_given = True
+
+    index = 0
+    while index < len(operands):
+        word = operands[index]
+        index += 1
+        if word == "--":
+            out.positionals.extend(operands[index:])
+            break
+        if word.startswith("--"):
+            option, equals, value = word.partition("=")
+            if equals:
+                add(option, value)
+            elif option in value_options and index < len(operands):
+                add(option, operands[index])
+                index += 1
+            else:
+                out.flags.append(option)
+            continue
+        if word.startswith("-") and len(word) > 1:
+            for position, letter in enumerate(word[1:], start=1):
+                if letter not in short_values:
+                    out.flags.append(f"-{letter}")
+                    continue
+                attached = word[position + 1 :]
+                if attached:
+                    add(f"-{letter}", attached)
+                elif index < len(operands):
+                    add(f"-{letter}", operands[index])
+                    index += 1
+                break
+            continue
+        out.positionals.append(word)
+    return out
+
+
+def _file_operands(program: str, operands: list[str]) -> list[str]:
+    """The operands that name files (patterns and scripts dropped), file-valued option
+    values, and ``opt=path`` values of other programs."""
+    if program in _OPTION_TABLE:
+        options = _read_options(program, operands)
+        files = list(options.positionals)
+        if not options.pattern_given and files:
+            files = files[1:]
+        for option in _OPTION_TABLE[program][2]:
+            files.extend(options.values.get(option, []))
+        return files
     out: list[str] = []
-    pending: list[tuple[bool, str]] = []
+    for word in operands:
+        if word.startswith("-") and len(word) > 1:
+            if "=" in word:
+                out.append(word.split("=", 1)[1])
+            continue
+        out.append(word)
+        if "=" in word:
+            out.append(word.split("=", 1)[1])
+    return out
+
+
+def _substitutions(text: str) -> list[str]:
+    """The commands inside ``$(…)``, ``<(…)``, ``>(…)`` and backticks of *text*, outside
+    single quotes (``$((…))`` arithmetic is not a command)."""
+    found: list[str] = []
+    index = 0
+    quote = ""
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and quote != "'":
+            index += 2
+            continue
+        if quote == "'":
+            quote = "" if char == "'" else quote
+            index += 1
+            continue
+        if char == "'" and not quote:
+            quote = "'"
+            index += 1
+            continue
+        if char == '"':
+            quote = "" if quote == '"' else '"'
+            index += 1
+            continue
+        if char == "`":
+            end = text.find("`", index + 1)
+            if end == -1:
+                break
+            found.append(text[index + 1 : end])
+            index = end + 1
+            continue
+        if (
+            char in "$<>"
+            and text[index + 1 : index + 2] == "("
+            and text[index + 2 : index + 3] != "("
+        ):
+            depth, cursor = 1, index + 2
+            while cursor < len(text) and depth:
+                depth += {"(": 1, ")": -1}.get(text[cursor], 0)
+                cursor += 1
+            found.append(text[index + 2 : cursor - 1])
+            index = cursor
+            continue
+        index += 1
+    return found
+
+
+def _heredocs(command: str) -> tuple[str, list[str]]:
+    """The command without heredoc bodies, and the bodies the shell expands (unquoted
+    delimiter): their ``$(…)`` run. A ``<<`` inside quotes is not a heredoc."""
+    out: list[str] = []
+    expanded: list[str] = []
+    pending: list[tuple[bool, str, bool]] = []
+    body: list[str] = []
+    quote = ""
     for line in command.split("\n"):
         if pending:
-            strip_tabs, word = pending[0]
+            strip_tabs, word, quoted = pending[0]
             if (line.lstrip("\t") if strip_tabs else line).strip() == word:
                 pending.pop(0)
+                if not quoted:
+                    expanded.append("\n".join(body))
+                body = []
+            else:
+                body.append(line)
             continue
         out.append(line)
-        for match in _HEREDOC_START.finditer(line):
-            if line[max(0, match.start() - 1) : match.start()] == "<":
-                continue  # ``<<<`` is a here-string
-            pending.append((match.group(1) == "-", match.group(3)))
-    return "\n".join(out)
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if char == "\\" and quote != "'":
+                index += 2
+                continue
+            if quote:
+                quote = "" if char == quote else quote
+                index += 1
+                continue
+            if char in "'\"":
+                quote = char
+                index += 1
+                continue
+            if line.startswith("<<", index) and not line.startswith("<<<", index):
+                match = _HEREDOC_START.match(line, index)
+                if match:
+                    pending.append((match.group(1) == "-", match.group(3), bool(match.group(2))))
+                    index = match.end()
+                    continue
+            index += 1
+    return "\n".join(out), expanded
 
 
 def _cut_operators(token: str) -> Iterable[str]:
@@ -314,8 +561,7 @@ def _cut_operators(token: str) -> Iterable[str]:
         token = token[len(operator) :]
 
 
-def _words(command: str) -> list[str]:
-    text = _strip_heredocs(command.replace("\\\n", " "))
+def _words(text: str) -> list[str]:
     lexer = shlex.shlex(text, posix=True, punctuation_chars=_PUNCTUATION)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
@@ -400,87 +646,28 @@ def _parse(words: list[str], env: dict[str, str]) -> _Command:
     return command
 
 
-def _file_operands(program: str, operands: list[str]) -> list[str]:
-    """The operands that name files (patterns and scripts dropped), and ``opt=path``
-    values, and the words of a quoted command substitution."""
-    out: list[str] = []
-    value_options, file_options = _PATTERN_PROGRAMS.get(program, (frozenset(), frozenset()))
-    pattern_given = any(
-        word in _PATTERN_OPTIONS or word.split("=", 1)[0] in _PATTERN_OPTIONS for word in operands
-    )
-    pattern_pending = program in _PATTERN_PROGRAMS and not pattern_given
-    index = 0
-    while index < len(operands):
-        word = operands[index]
-        if word in value_options:
-            if word in file_options and index + 1 < len(operands):
-                out.append(operands[index + 1])
-            index += 2
-            continue
-        index += 1
-        if word.startswith("-") and len(word) > 1:
-            if "=" in word:
-                option, value = word.split("=", 1)
-                if option not in value_options or option in file_options:
-                    out.append(value)
-            continue
-        if pattern_pending:
-            pattern_pending = False
-            continue
-        out.append(word)
-    expanded: list[str] = []
-    for word in out:
-        expanded.append(word)
-        if "=" in word:
-            expanded.append(word.split("=", 1)[1])
-        if _SUBSTITUTION.search(word):
-            expanded.extend(piece for piece in _SUBSTITUTION_SPLIT.split(word) if piece)
-    return expanded
-
-
-def _search_roots(command: _Command) -> list[str]:
-    roots = [w for w in _file_operands(command.program, command.operands) if w != "-"]
-    return roots or ["."]
-
-
-def _recursive_grep(operands: list[str]) -> bool:
-    for word in operands:
-        if word in {"--recursive", "--dereference-recursive", "--directories=recurse"}:
-            return True
-        if word.startswith("-") and not word.startswith("--") and ("r" in word or "R" in word):
-            return True
-    return any(
-        word == "-d" and following == "recurse"
-        for word, following in zip(operands, operands[1:], strict=False)
-    )
-
-
-def _option_values(operands: list[str], names: set[str]) -> list[str]:
-    values: list[str] = []
+def _shell_script(operands: list[str]) -> str | None:
+    """The ``-c`` string of ``bash -c``, ``bash -lc``, ``sh -ec`` … or None."""
     for index, word in enumerate(operands):
-        option, _, attached = word.partition("=")
-        if option in names:
-            if attached:
-                values.append(attached)
-            elif index + 1 < len(operands):
-                values.append(operands[index + 1])
-    return values
+        if word == "--" or not word.startswith("-") or word.startswith("--"):
+            if not word.startswith("--"):
+                return None
+            continue
+        if "c" in word[1:] and index + 1 < len(operands):
+            return operands[index + 1]
+    return None
 
 
-def _excluded(store: str, patterns: list[str]) -> bool:
-    """Whether an exclude pattern (``--exclude-dir=.lexi``, ``-g '!.lexi'``) names the
-    store or its ``.lexi`` parent."""
-    names = (SECRET_STORE_PARENT, os.path.basename(store))
-    for pattern in patterns:
-        for part in pattern.lstrip("!").strip("/").split("/"):
-            if part in ("", "*", "**"):
-                continue
-            if any(fnmatch.fnmatch(name, part) for name in names):
-                return True
-    return False
+def _grep_recursive(options: _Options) -> bool:
+    return (
+        any(f in options.flags for f in ("-r", "-R", "--recursive", "--dereference-recursive"))
+        or "recurse" in options.values.get("-d", [])
+        or "recurse" in options.values.get("--directories", [])
+    )
 
 
-_RG_NO_IGNORE_SHORT = re.compile(r"-[a-zA-Z]*u[a-zA-Z]*")
+_FIND_FILTERS = frozenset({"-path", "-ipath", "-name", "-iname", "-wholename", "-iwholename"})
+_FIND_NAMES = frozenset({"-name", "-iname"})
 
 
 class _BashJudge:
@@ -492,41 +679,101 @@ class _BashJudge:
     def _guarded(self, word: str) -> bool:
         return is_guarded(word, self.cwd, self.home, self.env)
 
+    def _path(self, word: str) -> str:
+        return os.path.normpath(os.path.join(self.cwd, _expand(word, self.env, self.home)))
+
     def _search(self, command: _Command) -> tuple[str, str, str] | None:
         """``(root, store, remedy)`` for a recursive search that reaches a store."""
         program, operands = command.program, command.operands
         if program in {"grep", "egrep", "fgrep"}:
-            if not _recursive_grep(operands):
+            options = _read_options(program, operands)
+            if not _grep_recursive(options):
                 return None
-            excludes = _option_values(operands, {"--exclude-dir"})
-            remedy = "add --exclude-dir=.lexi"
-            rg_ignored = False
-        elif program == "rg":
-            excludes = [
-                v for v in _option_values(operands, {"-g", "--glob", "--iglob"}) if v[:1] == "!"
-            ]
-            remedy = "add -g '!.lexi'"
-            no_ignore = any(
-                w.startswith("--no-ignore") or _RG_NO_IGNORE_SHORT.fullmatch(w) is not None
-                for w in operands
-            )
-            rg_ignored = not no_ignore
-        else:
+            excludes = options.values.get("--exclude-dir", [])
+            roots = _file_operands(program, operands) or ["."]
+            for root in roots:
+                if self._guarded(root):
+                    return root, root, "search outside the store"
+                for store in stores_under(self._path(root), self.cwd, self.home):
+                    # GNU grep matches --exclude-dir against directory names only.
+                    if any(
+                        "/" not in e.rstrip("/")
+                        and (
+                            fnmatch.fnmatch(SECRET_STORE_PARENT, e.rstrip("/"))
+                            or fnmatch.fnmatch(os.path.basename(store), e.rstrip("/"))
+                        )
+                        for e in excludes
+                    ):
+                        continue
+                    return root, store, "add --exclude-dir=.lexi"
             return None
-        for root in _search_roots(command):
-            path = os.path.normpath(os.path.join(self.cwd, _expand(root, self.env, self.home)))
+        if program != "rg":
+            return None
+        options = _read_options(program, operands)
+        u_count = sum(f == "-u" for f in options.flags)
+        hidden = "--hidden" in options.flags or "-." in options.flags or u_count >= 2
+        no_ignore = u_count >= 1 or any(f.startswith("--no-ignore") for f in options.flags)
+        globs = [
+            *options.values.get("-g", []),
+            *options.values.get("--glob", []),
+            *options.values.get("--iglob", []),
+        ]
+        types = [*options.values.get("-t", []), *options.values.get("--type", [])]
+        roots = _file_operands(program, operands) or ["."]
+        for root in roots:
+            if self._guarded(root):
+                return root, root, "search outside the store"
+            path = self._path(root)
             for store in stores_under(path, self.cwd, self.home):
-                if _excluded(store, excludes) or (rg_ignored and _store_ignored(store)):
-                    continue
-                return root, store, remedy
+                if _rg_reaches(
+                    store, path, hidden=hidden, no_ignore=no_ignore, globs=globs, types=types
+                ):
+                    return root, store, "add -g '!.lexi'"
         return None
+
+    def _find_reaches(self, operands: list[str]) -> bool:
+        """Whether ``find`` walks into a store: a start path in one, or a start path
+        holding one that is neither pruned nor filtered out by ``-name``."""
+        roots: list[str] = []
+        for word in operands:
+            if word.startswith(("-", "(", "!")):
+                break
+            roots.append(word)
+        filters: list[tuple[str, str, bool]] = []
+        for index, word in enumerate(operands):
+            if word in _FIND_FILTERS and index + 1 < len(operands):
+                negated = index > 0 and operands[index - 1] in {"!", "-not"}
+                filters.append((word, operands[index + 1], negated))
+        pruned = "-prune" in operands and any(SECRET_STORE_PARENT in v for _o, v, _n in filters)
+        excluded = any(n and SECRET_STORE_PARENT in v for _o, v, n in filters)
+        names = [v for o, v, n in filters if o in _FIND_NAMES and not n]
+        for root in roots or ["."]:
+            if self._guarded(root):
+                return True
+            if pruned or excluded:
+                continue
+            path = self._path(root)
+            for store in stores_under(path, self.cwd, self.home):
+                files = _store_files(store, path)
+                if not names or any(fnmatch.fnmatch(f, n) for n in names for f, _r in files):
+                    return True
+        return False
 
     def _reads(self, command: _Command) -> str | None:
         """The offending part of one simple command, or None."""
         program = command.program
         files = _file_operands(program, command.operands)
         if program in READ_PROGRAMS:
-            for word in [*files, *command.inputs]:
+            # A file operand built by a substitution (``cat "$(echo path)"``) is judged by
+            # the words inside it.
+            pieces = [
+                piece
+                for word in files
+                if _SUBSTITUTION.search(word)
+                for piece in _SUBSTITUTION_SPLIT.split(word)
+                if piece
+            ]
+            for word in [*files, *pieces, *command.inputs]:
                 if self._guarded(word):
                     return f"{program} {word}"
         if program in _STDIN_PRINTERS and any(self._guarded(w) for w in command.inputs):
@@ -535,33 +782,47 @@ class _BashJudge:
             self._guarded(w) for w in [*files, *command.inputs]
         ):
             return f"{program} to the terminal"
-        if program == "find" and self._find_reads_store(command.operands):
+        if program == "find" and self._find_execs_reader(command.operands):
             return "find -exec"
         if program in _ECHO_PROGRAMS:
             for word in command.operands:
                 if _SUBSTITUTION.search(word) and any(
-                    self._guarded(piece) for piece in _file_operands("", [word])
+                    self._guarded(piece) for piece in _SUBSTITUTION_SPLIT.split(word) if piece
                 ):
                     return f"{program} {word}"
         return None
 
-    def _find_reads_store(self, operands: list[str]) -> bool:
-        if not any(self._guarded(word) for word in operands):
-            return False
-        for index, word in enumerate(operands):
-            if word in _FIND_EXEC and index + 1 < len(operands):
-                if os.path.basename(operands[index + 1]) in READ_PROGRAMS:
-                    return True
-        return False
+    def _find_execs_reader(self, operands: list[str]) -> bool:
+        execs_reader = any(
+            word in _FIND_EXEC
+            and index + 1 < len(operands)
+            and os.path.basename(operands[index + 1]) in READ_PROGRAMS
+            for index, word in enumerate(operands)
+        )
+        return execs_reader and self._find_reaches(operands)
+
+    def _judge_substitutions(self, text: str) -> tuple[str, str | None] | None:
+        for inner in _substitutions(text):
+            found = _BashJudge(self.cwd, self.home, dict(self.env)).judge(inner)
+            if found is not None:
+                return found
+        return None
 
     def judge(self, command: str) -> tuple[str, str | None] | None:
         """``(offending part, search root)`` for *command*, or None when it reads no
         secret store. The search root is set when a recursive search was refused."""
+        text, bodies = _heredocs(command.replace("\\\n", " "))
+        # Every $(…), <(…) and `…` runs, wherever it is written: in a pattern, a sed
+        # script, an echo argument or an unquoted heredoc body.
+        for part in (text, *bodies):
+            found = self._judge_substitutions(part)
+            if found is not None:
+                return found
         try:
-            tokens = _words(command)
+            tokens = _words(text)
         except ValueError:
             # Unbalanced quotes: Bash would refuse it too. Judge the plain words.
-            tokens = command.split()
+            tokens = text.split()
         pipeline_touches_store = False
         # One entry per open "(": the program a "$(" substitution feeds, "" for a subshell.
         parens: list[str | None] = []
@@ -586,7 +847,7 @@ class _BashJudge:
             touches = any(
                 self._guarded(w)
                 for w in [*_file_operands(program, command_.operands), *command_.inputs]
-            )
+            ) or (program == "find" and self._find_reaches(command_.operands))
             in_substitution = bool(parens) and parens[-1] is not None
             outer = parens[-1] if in_substitution else None
             if outer and outer in READ_PROGRAMS and touches:
@@ -600,12 +861,10 @@ class _BashJudge:
             if not program and any(self._guarded(w) for w in command_.inputs):
                 if command_.keyword in _CLOSERS or (after_subshell and not in_substitution):
                     return "a loop or group fed < ...", None
-            if program in _SHELLS and "-c" in command_.operands:
-                index = command_.operands.index("-c")
-                if index + 1 < len(command_.operands):
-                    found = _BashJudge(self.cwd, self.home, self.env).judge(
-                        command_.operands[index + 1]
-                    )
+            if program in _SHELLS:
+                script = _shell_script(command_.operands)
+                if script is not None:
+                    found = _BashJudge(self.cwd, self.home, self.env).judge(script)
                     if found is not None:
                         return found
             if program == "eval":
@@ -677,21 +936,22 @@ def judge(payload: dict[str, Any]) -> str | None:
 
 
 def _judge_grep(tool_input: dict[str, Any], cwd: str, home: str) -> str | None:
-    """Claude's Grep runs ``rg --hidden``: it honours ``.ignore`` but not outside git
-    ``.gitignore``, so a store is safe from it only when its ``.ignore`` keeps it out."""
+    """Claude Code's Grep (2.1.331) runs ``rg --hidden --no-follow`` with its ``glob``
+    (split on whitespace) and ``type``; it honours ``.ignore`` but not ``--no-ignore``."""
     raw = tool_input.get("path")
     root = raw if isinstance(raw, str) and raw else "."
     if is_guarded(root, cwd, home):
         return REASON.format(target=f"Grep {root}")
     pattern = tool_input.get("glob")
-    excludes = [pattern] if isinstance(pattern, str) and pattern.startswith("!") else []
+    globs = pattern.split() if isinstance(pattern, str) else []
+    kind = tool_input.get("type")
+    types = [kind] if isinstance(kind, str) and kind else []
     path = os.path.normpath(os.path.join(cwd, _expand(root, {}, home)))
     for store in stores_under(path, cwd, home):
-        if _store_ignored(store) or _excluded(store, excludes):
-            continue
-        return SEARCH_REASON.format(
-            target="Grep", root=root, store=store, remedy="pass glob '!.lexi'"
-        )
+        if _rg_reaches(store, path, hidden=True, no_ignore=False, globs=globs, types=types):
+            return SEARCH_REASON.format(
+                target="Grep", root=root, store=store, remedy="pass glob '!.lexi'"
+            )
     return None
 
 
