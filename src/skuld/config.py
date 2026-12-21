@@ -1553,6 +1553,28 @@ class SkuldSettings(BaseSettings):
             "CLI only; ~/.claude/settings.json is untouched, so interactive use keeps them."
         ),
     )
+    tmux_bash_edit_diff: bool = Field(
+        default=False,
+        description=(
+            "Whether a Forge-launched Claude CLI records a diff of the files each Bash "
+            "command changed (bashEditDiff) in its session log. Off by default: the diff "
+            "holds the text of a moved or deleted file, so a `mv` of a secret attachment "
+            "left a copy of it in ~/.claude/projects (LEX-3019). Off sets "
+            "bashEditDiffEnabled=false in the per-launch --settings overlay and "
+            "CLAUDE_CODE_BASH_EDIT_DIFF=0 for the CLI only; ~/.claude/settings.json is "
+            "untouched."
+        ),
+    )
+    tmux_secret_file_guard: bool = Field(
+        default=True,
+        description=(
+            "Whether a Forge-launched Claude CLI refuses tool calls that would show a "
+            "secret-store file (.lexi/secrets/): Read, Edit, Write, Grep and Bash reads "
+            "such as cat or head. Moving, copying and passing the file by path stay "
+            "allowed. A PreToolUse command hook (skuld.secret_file_guard) in the "
+            "per-launch --settings overlay (LEX-3019)."
+        ),
+    )
     tmux_native_control_absent_checks: int = Field(
         default=3,
         ge=1,

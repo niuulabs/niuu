@@ -91,6 +91,8 @@ data:
     tmux_native_control_sweep_interval_s: {{ .Values.broker.tmuxNativeControlSweepIntervalSeconds | default 30.0 }}
     tmux_native_control_absent_checks: {{ .Values.broker.tmuxNativeControlAbsentChecks | default 3 }}
     tmux_prompt_suggestions: {{ .Values.broker.tmuxPromptSuggestions | default false }}
+    tmux_bash_edit_diff: {{ .Values.broker.tmuxBashEditDiff | default false }}
+    tmux_secret_file_guard: {{ .Values.broker.tmuxSecretFileGuard }}
     tmux_person_only_prompt_timeout_s: {{ .Values.broker.tmuxPersonOnlyPromptTimeoutSeconds | default 120.0 }}
     remote_control_permission_mode: {{ .Values.broker.remoteControlPermissionMode | default "" | quote }}
     skip_permissions: {{ .Values.broker.skipPermissions }}

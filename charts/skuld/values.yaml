@@ -290,6 +290,13 @@ broker:
   # -- Claude prompt suggestions in Forge-launched CLIs (each one is a forked model query
   # per turn); false sets CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=0 for the CLI only (LEX-2026)
   tmuxPromptSuggestions: false
+  # -- Claude Code's bashEditDiff in Forge-launched CLIs: a diff of the files each Bash
+  # command changed, kept in the CLI's session log, so a moved secret file's text too.
+  # false turns it off for the CLI only (LEX-3019)
+  tmuxBashEditDiff: false
+  # -- Refuse an agent's reads of secret-store files (.lexi/secrets/): Read, Edit, Write,
+  # Grep and Bash reads such as cat; mv, cp and passing the path stay allowed (LEX-3019)
+  tmuxSecretFileGuard: true
   # -- Claude Code's own auto-deny timeout for a person-only safety prompt (stated in the
   # attention notification; not enforced by Skuld)
   tmuxPersonOnlyPromptTimeoutSeconds: 120.0

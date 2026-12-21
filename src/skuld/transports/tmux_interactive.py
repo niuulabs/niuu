@@ -45,6 +45,7 @@ from skuld.delivery_errors import (
     NativeControlPendingError,
     QuestionCloseUnconfirmedError,
 )
+from skuld.secret_file_guard import secret_file_guard_hook
 from skuld.session_runtime import write_private_file
 from skuld.transports.claude_env import claude_spawn_env
 from skuld.transports.claude_text_order import preceding_tool_text
@@ -405,6 +406,8 @@ class TmuxInteractiveTransport(CLITransport):
         native_control_sweep_interval_s: float = 30.0,
         native_control_absent_checks: int = 3,
         prompt_suggestions: bool = False,
+        bash_edit_diff: bool = False,
+        secret_file_guard: bool = True,
         person_only_prompt_timeout_s: float = 120.0,
         reasoning_effort: str = "",
         effort_control_timeout_s: float = 15.0,
@@ -433,6 +436,8 @@ class TmuxInteractiveTransport(CLITransport):
         self._claude_permission_mode = resolve_claude_permission_mode(claude_permission_mode)
         self._agent_teams = agent_teams
         self._prompt_suggestions = prompt_suggestions
+        self._bash_edit_diff = bash_edit_diff
+        self._secret_file_guard = secret_file_guard
         self._system_prompt = system_prompt
         self._initial_prompt = initial_prompt
         self._raw_mcp_servers = list(mcp_servers or [])
@@ -6019,8 +6024,8 @@ class TmuxInteractiveTransport(CLITransport):
                 "claude.ai/code + phone in parallel with the Volundr API",
                 rc_name,
             )
-        if self._skip_permissions or (self._hook_events_enabled and self._sdk_port):
-            cmd.extend(["--settings", str(self._hook_settings_path)])
+        # Always: the overlay carries the bash-edit-diff choice (LEX-3019) whatever else.
+        cmd.extend(["--settings", str(self._hook_settings_path)])
         appended_system_prompt = self._composed_system_prompt()
         if appended_system_prompt:
             cmd.extend(["--append-system-prompt", appended_system_prompt])
@@ -6066,7 +6071,10 @@ class TmuxInteractiveTransport(CLITransport):
         return self._safe_name(raw)[:60]
 
     def _write_hook_settings(self) -> None:
-        settings: dict[str, Any] = {}
+        # tmux_bash_edit_diff (LEX-3019): off, Claude Code keeps no diff of the files a
+        # Bash command changed in its session log, so ``mv`` of a secret file leaves no
+        # copy of its text there. The env var in _spawn_env makes the same choice.
+        settings: dict[str, Any] = {"bashEditDiffEnabled": self._bash_edit_diff}
         if self._skip_permissions:
             # Session settings belong in the CLI overlay: user settings can be
             # symlinked to a read-only Kubernetes credential projection.
@@ -6084,8 +6092,9 @@ class TmuxInteractiveTransport(CLITransport):
                 # Claude HTTP hooks send literal headers; the broker requires its secret.
                 hook["headers"] = {"Authorization": self._session_tools.loopback_authorization}
             settings["hooks"] = {event: [{"matcher": "", "hooks": [hook]}] for event in events}
-        if not settings:
-            return
+        if self._secret_file_guard:
+            hooks = settings.setdefault("hooks", {})
+            hooks.setdefault("PreToolUse", []).insert(0, secret_file_guard_hook())
         content = json.dumps(settings, indent=2, sort_keys=True) + "\n"
         self._hook_settings_path.parent.mkdir(parents=True, exist_ok=True)
         write_private_file(self._hook_settings_path, content)
@@ -6098,6 +6107,8 @@ class TmuxInteractiveTransport(CLITransport):
         env["TERM"] = env.get("TERM") or "xterm-256color"
         if self._agent_teams:
             env["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"] = "1"
+        # Wins over every settings source, so an inherited value cannot turn it back on.
+        env["CLAUDE_CODE_BASH_EDIT_DIFF"] = "1" if self._bash_edit_diff else "0"
         if not self._prompt_suggestions:
             # tmux_prompt_suggestions (LEX-2026): this CLI only, never the shared settings.
             env["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"] = "0"

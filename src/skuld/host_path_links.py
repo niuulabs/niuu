@@ -106,6 +106,10 @@ SECRET_DIRECTORIES = frozenset(
 #: (``~/.lexi/secrets``, ``fleet-secrets``, ``github-token``, ``credentials.json``),
 #: except as :data:`CODE_EXTENSIONS` and :data:`DOC_EXTENSIONS` say.
 SECRET_SUBSTRINGS = ("secret", "token", "credential")
+#: A directory under this one named by :data:`SECRET_SUBSTRINGS` is a secret store
+#: (``.lexi/secrets/``): its files' contents never reach a log (:func:`in_secret_store`,
+#: ``skuld.secret_file_guard``, LEX-3019).
+SECRET_STORE_PARENT = ".lexi"
 #: A final name with one of these skips the substring rule (``token_scope.py``); inside
 #: the workspace, so do the non-dot directories above it. Dot names never skip it.
 CODE_EXTENSIONS = frozenset(
@@ -339,6 +343,18 @@ def _denied_home_depth(relative: tuple[str, ...]) -> int | None:
 
 def _substring_hit(part: str) -> str | None:
     return next((word for word in SECRET_SUBSTRINGS if word in part), None)
+
+
+def in_secret_store(path: str | Path) -> bool:
+    """Whether *path* lies in a secret store: a :data:`SECRET_STORE_PARENT` directory's
+    child named by :data:`SECRET_SUBSTRINGS` (``.lexi/secrets/``, where a Lexi secret
+    attachment lands, LEX-3016). Judged on the path as written; callers pass every
+    spelling they need (absolute, canonical)."""
+    parts = [_fold(part) for part in PurePosixPath(os.fspath(path)).parts]
+    return any(
+        parts[index] == SECRET_STORE_PARENT and _substring_hit(parts[index + 1]) is not None
+        for index in range(len(parts) - 1)
+    )
 
 
 def secret_reason(

@@ -13,6 +13,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, UploadFil
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from skuld.host_path_links import in_secret_store
 from skuld.path_security import UnsafePathError, resolve_contained_path
 from skuld.session_artifacts import _resolve_git_workspace_root
 
@@ -36,6 +37,24 @@ class _BrokerProxy:
 
 
 broker = _BrokerProxy()
+
+
+#: Seeded in a secret store (``.lexi/secrets/``) when a file is uploaded into it: git
+#: never stages its files, and ripgrep (Claude's Grep) skips them (LEX-3019).
+SECRET_STORE_GITIGNORE = (
+    "# Seeded by Forge (LEX-3019): secret files stay out of git and searches.\n*\n"
+)
+
+
+def _seed_secret_store_gitignore(destination: Path, base: Path) -> None:
+    """Write ``.gitignore`` in the secret store holding *destination*, once."""
+    for directory in reversed(destination.relative_to(base).parents):
+        store = base / directory
+        if directory.parts and in_secret_store(store):
+            ignore = store / ".gitignore"
+            if not ignore.exists():
+                ignore.write_text(SECRET_STORE_GITIGNORE, encoding="utf-8")
+            return
 
 
 # --- Workspace File Listing API ---
@@ -218,6 +237,7 @@ async def upload_files(
             )
         with safe_destination.open("wb") as destination_file:
             destination_file.write(content)
+        _seed_secret_store_gitignore(safe_destination, Path(canonical_base))
         stat = safe_destination.stat()
         uploaded.append(
             {
@@ -276,6 +296,7 @@ async def upload_file_raw(
 
     with target.open("wb") as target_file:
         target_file.write(body)
+    _seed_secret_store_gitignore(target, Path(canonical_base))
 
     stat = target.stat()
     return {
