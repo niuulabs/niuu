@@ -33,8 +33,6 @@ DIGEST_ASK_FIELDS = (
     "asking_agent",
     "recipient",
 )
-#: The members of the terms the digest covers (``recipient`` comes resolved from the ask).
-DIGEST_TERM_FIELDS = ("question", "options", "select", "text", "default", "needed_by")
 
 
 #: The integers RFC 8785 (through IEEE 754 doubles) carries exactly: |n| <= 2**53 - 1.
@@ -107,12 +105,16 @@ def sha256_hex(data: bytes) -> str:
 
 
 def digest_input(ask: dict[str, Any]) -> dict[str, Any]:
-    """The object an ask's terms digest covers, built from an ask as the contract returns it."""
-    terms = ask["terms"]
-    out: dict[str, Any] = {field: ask[field] for field in DIGEST_ASK_FIELDS}
-    for field in DIGEST_TERM_FIELDS:
-        if field in terms:
-            out[field] = terms[field]
+    """The object an ask's terms digest covers, built from an ask as the contract returns it.
+
+    Every member of the terms is in it, also one a later 1.x adds and this code does not know
+    (``recipient`` comes resolved from the ask).
+    """
+    out: dict[str, Any] = {**ask["terms"], **{field: ask[field] for field in DIGEST_ASK_FIELDS}}
+    # A 1.x Ledger may show more about a dependent; the digest covers these three members.
+    out["dependents"] = [
+        {k: d[k] for k in ("item_id", "title", "options")} for d in ask["dependents"]
+    ]
     out["evidence"] = [ref["evidence_id"] for ref in ask.get("evidence", [])]
     return out
 

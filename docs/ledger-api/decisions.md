@@ -29,7 +29,7 @@ addition or, where it would break a reader, by `2`.
 10. **Delivery states.** `pending → sent → claimed → done | failed | declined`, with `unknown` and `released` for the
     dispatcher's reconciliation and `superseded` for re-asks. A claim may be taken before the dispatcher records the
     send. Settled receipts are never superseded.
-11. **Views.** `needs_review` is delivery-based (an answered ask whose current receipt ended `failed` or `declined`,
+11. **Views.** `needs_followup` is delivery-based (an answered ask whose current receipt ended `failed` or `declined`,
     or is `unknown`); it needs no review flag of its own. Agents and authorities may read any owner of their tenant;
     owners only themselves.
 12. **Feed.** One ordered feed per tenant with a `generation` that changes on restore (Lexi's Ledger already has one).
@@ -39,7 +39,9 @@ addition or, where it would break a reader, by `2`.
 15. **Errors.** One flat code table; refusals carry the current ask (`ask_stale`, `ask_answered`, `ask_closed`) so a
     client can redraw without another read.
 16. **Not in 1.0:** adoption of orphaned asks (declared capability `adoption`, not tested), agent-wide defaults,
-    multiple tenants per credential, uploads, MCP transport details beyond the tool list.
+    multiple tenants per credential, uploads, an `assignee` (the owner is the person the work is for, never the agent
+    doing it), receipt causes other than `answer`, redaction (a call that replaces a protected title with a fixed
+    neutral text is planned for 1.x), MCP transport details beyond the tool list.
 17. **Consequences bound to the revision.** The digest covers the item title and the conditional dependents; while an
     ask is open, changing either writes a new revision. Options a pending dependent names keep their meaning across
     revisions (`option_in_use`). Only the owner or an authority reopens an answered ask.
@@ -52,9 +54,16 @@ addition or, where it would break a reader, by `2`.
 22. **Forge's start check without pytest** (`niuu.ledger_api.startcheck`); pytest is needed only for the full suite.
 23. **Work hung on an answer.** After an acceptance, only the owner or an authority may add a conditional edge onto
     the ask: the owner's answer never releases work the owner was not shown. Agents file follow-up work as new items.
+    For the same reason only they change the title of work that depends on an answered ask, or of an answered
+    `approval`; bodies stay free, and so do the titles of answered items of other kinds.
 24. **Incomplete is not conformant.** A run with skipped checks exits 6, not 0.
-25. **Outputs read leniently, codes by status.** A 1.0 reader accepts output members and enum values it does not
-    know, and judges an unknown error code by its HTTP status. Timestamps are checked as RFC 3339 by niuu itself.
-26. **The suite needs five credentials and one owner name** (owner, two agents, an authority with its signing key, a
-    dispatcher; `other_owner`). A Ledger's test instance provisions them; the suite never needs the Ledger's own
-    secrets.
+25. **Outputs read leniently, codes by status.** A 1.0 reader accepts output members and enum values it does not know,
+    and judges an unknown error code by its HTTP status. The suite is stricter with a Ledger that declares `1.0`
+    itself: only the contract adds values, never an implementation. Timestamps are checked as RFC 3339 by niuu itself.
+26. **Room for 1.x, settled before anyone built 1.0.** The digest covers every term, known or not; a credential may
+    see less than its tenant; a Ledger may protect more writes than 1.0 lists if discovery says which calls; events
+    and receipts may be about something else than an item; `needs_followup` names the delivery view, so `needs_review`
+    stays free.
+27. **A complete run needs six credentials and one owner name** (owner, two agents, an authority with its signing key,
+    a dispatcher, a read-only one; `other_owner`), and a pointer target when the Ledger keeps pointers. A Ledger's
+    test instance provisions them; the suite never needs the Ledger's own secrets.

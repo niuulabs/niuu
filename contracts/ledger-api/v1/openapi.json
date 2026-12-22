@@ -156,7 +156,7 @@
     "/item_create": {
       "post": {
         "operationId": "item_create",
-        "summary": "Create an item of any kind under the caller's scoped producer key. The same key with the same content returns the item (created false); with other content it is refused.",
+        "summary": "Create an item of any kind, for the person who owns it (never an agent), under the caller's scoped producer key. The same key with the same content returns the item (created false); with other content it is refused.",
         "x-ledger-roles": [
           "owner",
           "agent"
@@ -390,10 +390,11 @@
     "/item_update": {
       "post": {
         "operationId": "item_update",
-        "summary": "Change an open item's title or body, based on its current item revision.",
+        "summary": "Change an open item's title or body, based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (owner or answer authority).",
         "x-ledger-roles": [
           "owner",
-          "agent"
+          "agent",
+          "answer_authority"
         ],
         "x-ledger-write": true,
         "x-ledger-mcp": true,
@@ -451,7 +452,7 @@
             }
           },
           "403": {
-            "description": "forbidden",
+            "description": "forbidden | protected",
             "content": {
               "application/json": {
                 "schema": {
@@ -666,7 +667,8 @@
         "summary": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (owner or answer authority).",
         "x-ledger-roles": [
           "owner",
-          "agent"
+          "agent",
+          "answer_authority"
         ],
         "x-ledger-write": true,
         "x-ledger-mcp": true,
@@ -1569,7 +1571,7 @@
     "/default_permit": {
       "post": {
         "operationId": "default_permit",
-        "summary": "Permit (or revoke) the default of the exact revision and digest the owner saw, from the owner's act. Without it a default answer is refused and the ask waits.",
+        "summary": "Permit (or revoke) the default of an open ask, for the exact revision and digest the owner saw, from the owner's act. Without it a default answer is refused and the ask waits.",
         "x-ledger-roles": [
           "answer_authority"
         ],
@@ -2189,7 +2191,7 @@
     "/view": {
       "post": {
         "operationId": "view",
-        "summary": "An owner-scoped neutral view: ready, needs_review, waiting, awaiting_owner.",
+        "summary": "An owner-scoped neutral view: ready, needs_followup, waiting, awaiting_owner.",
         "x-ledger-roles": [
           "owner",
           "agent",

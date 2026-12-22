@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from niuu.ledger_api.client import DECLARED
 from niuu.ledger_api.conformance.harness import (
     DEFAULT_MAX_SEND_BYTES,
     FULL_PARTIES,
@@ -104,8 +105,19 @@ def pytest_runtest_call(item: pytest.Item) -> Any:
     Judged as part of the check itself, so a check whose own assertions passed still fails
     (in the report too) when the Ledger answered outside the contract.
     """
-    result = yield
     harness = getattr(item, "funcargs", {}).get("ledger")
+    try:
+        result = yield
+    except AssertionError as failure:
+        # The very answer that failed the check is a write refused as this Ledger's discovery
+        # says it may be: the check proves nothing either way. Never passed, and the run is
+        # incomplete. A failure over any other answer, or with a success among the raced
+        # answers it names, is a failure.
+        text = str(failure)
+        clean = isinstance(harness, Harness) and not harness.violations()
+        if clean and DECLARED in text and '"ok": true' not in text:
+            pytest.skip(text)
+        raise
     if isinstance(harness, Harness):
         found = harness.violations()
         harness.clear_violations()

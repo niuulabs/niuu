@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from niuu.ledger_api import contract
 from niuu.ledger_api.client import CHECK_PAGE, LedgerClient, discover, rest_base_of
 
-VIEWS = ("ready", "needs_review", "waiting", "awaiting_owner")
+VIEWS = ("ready", "needs_followup", "waiting", "awaiting_owner")
 
 
 class LedgerStartCheckError(RuntimeError):

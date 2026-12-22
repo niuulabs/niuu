@@ -386,6 +386,7 @@ niuu ledger conformance [OPTIONS]
 | `--timeout` | FLOAT | `30.0` | Seconds per HTTP call. |
 | `--concurrency` | INT | `8` | Parallel calls in the race checks. |
 | `-k` | STR |  | Run only checks matching this pytest expression. |
+| `--max-send-bytes` | INT | `16777216` | The largest request body a check sends; a check needing more is skipped and the run exits 6 (incomplete). |
 
 #### `niuu login`
 

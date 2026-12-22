@@ -3,18 +3,25 @@ mutant."""
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 import typer
 from typer.testing import CliRunner
 
 from cli.commands.ledger import create_ledger_commands
-from niuu.ledger_api.conformance.harness import CredentialsError, load_credentials
+from niuu.ledger_api import contract
+from niuu.ledger_api.canonical import terms_digest
+from niuu.ledger_api.client import LedgerClient, Reply
+from niuu.ledger_api.conformance.harness import CredentialsError, Harness, load_credentials
 from niuu.ledger_api.conformance.runner import run_conformance
 from tests.test_niuu.ledger_api.conftest import Served
+from tests.test_niuu.ledger_api.reference_ledger import Credential, ReferenceLedger
 
 #: Each broken promise, the checks that must catch it, and a -k filter to keep the run short.
 MUTANTS = {
@@ -49,6 +56,49 @@ MUTANTS = {
     "options_mutable": ("check_asks", {"test_options_named_by_dependents_keep_their_meaning"}),
     "agent_reopens": ("check_protection", {"test_only_owner_or_authority_reopens_an_answer"}),
     "late_edge_release": ("check_protection", {"test_edge_added_after_the_answer"}),
+    "bare_ask_answered": ("check_answers", {"test_first_answer_stands"}),
+    "lost_default_receipt": (
+        "check_defaults",
+        # Not the races: when the explicit answer wins one, its receipt is kept.
+        {"test_due_permitted_default_is_accepted"},
+    ),
+    "rebase_on_edges_only": ("check_asks", {"test_consequences_are_bound_to_the_revision"}),
+    "late_retitle": ("check_protection", {"test_agents_cannot_retitle_dependents_of_an_answer"}),
+    "late_retitle_if_blocked": (
+        "check_protection",
+        {"test_agents_cannot_retitle_dependents_of_an_answer"},
+    ),
+    "retitle_locked": (
+        "check_protection",
+        {
+            "test_owner_and_authority_retitle_dependents_of_an_answer",
+            "test_only_titles_of_dependents_are_protected",
+        },
+    ),
+    "approval_retitle": ("check_protection", {"test_answered_approvals_keep_their_title"}),
+    "approval_retitle_if_refused": (
+        "check_protection",
+        {"test_answered_approvals_keep_their_title"},
+    ),
+    "asked_titles_locked": ("check_protection", {"test_other_answered_items_may_be_retitled"}),
+    "dependent_body_revises": ("check_asks", {"test_consequences_are_bound_to_the_revision"}),
+    "agents_own_items": ("check_items", {"test_an_agent_cannot_be_an_owner"}),
+    "causeless_receipts": (
+        "check_answers or check_delivery",
+        {
+            "test_accepted_answer_writes_acceptance_and_receipt",
+            "test_dispatcher_lists_and_records",
+            "test_claim_returns_the_answer",
+        },
+    ),
+    "events_without_item": (
+        "check_items or check_views_feed",
+        {"test_every_event_names_its_item"},
+    ),
+    "invented_event_type": (
+        "check_views_feed",
+        {"test_feed_carries_every_change_in_order"},
+    ),
     "default_unchecked": (
         "check_defaults",
         {
@@ -58,6 +108,10 @@ MUTANTS = {
         },
     ),
 }
+
+
+#: Wide enough that the CLI's error box never wraps a message holding a long temporary path.
+WIDE = {"COLUMNS": "1000"}
 
 
 def _run(served: Served, tmp_path: Path, **kw) -> tuple[int, dict]:
@@ -172,7 +226,9 @@ def test_cli_runs_the_suite(serve_ledger: Callable[..., Served], tmp_path: Path)
     assert result.exit_code == 0, result.output
     assert json.loads(report.read_text())["summary"]["passed"] >= 10
     missing = runner.invoke(
-        app, ["ledger", "conformance", "--url", served.url, "--token-file", str(tmp_path / "none")]
+        app,
+        ["ledger", "conformance", "--url", served.url, "--token-file", str(tmp_path / "none")],
+        env=WIDE,
     )
     assert missing.exit_code != 0 and "is not a file" in missing.output
     low = runner.invoke(
@@ -187,13 +243,12 @@ def test_cli_runs_the_suite(serve_ledger: Callable[..., Served], tmp_path: Path)
             "--concurrency",
             "1",
         ],
+        env=WIDE,
     )
     assert low.exit_code != 0 and "at least 2" in low.output
 
 
 def test_secrets_stay_out_of_reprs(tmp_path: Path) -> None:
-    from niuu.ledger_api.client import LedgerClient
-
     creds = tmp_path / "c.toml"
     creds.write_text(
         '[agent]\ntoken = "SENTINEL-TOKEN"\n[authority]\ntoken = "t"\nsigning_key = "'
@@ -213,8 +268,6 @@ def test_secrets_stay_out_of_reprs(tmp_path: Path) -> None:
 def test_no_credential_leaves_for_a_foreign_or_bad_discovery(
     serve_ledger: Callable[..., Served], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import httpx
-
     from niuu.ledger_api.conformance import harness as harness_module
 
     served = serve_ledger()
@@ -251,8 +304,6 @@ def test_skips_make_a_run_incomplete(serve_ledger: Callable[..., Served], tmp_pa
 
 
 def test_client_reads_newer_codes_and_hides_echoed_credentials() -> None:
-    from niuu.ledger_api.client import LedgerClient, Reply
-
     client = LedgerClient("http://127.0.0.1:9", "SECRET-TOKEN", 1.0)
     try:
         client._check(Reply("item_get", 418, {"ok": False, "code": "added_in_1_9", "error": "x"}))
@@ -264,8 +315,6 @@ def test_client_reads_newer_codes_and_hides_echoed_credentials() -> None:
 
 
 def test_echoed_credential_is_redacted(serve_ledger: Callable[..., Served]) -> None:
-    from niuu.ledger_api.client import LedgerClient
-
     served = serve_ledger()
     client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
     try:
@@ -284,3 +333,308 @@ def test_echoed_credential_is_redacted(serve_ledger: Callable[..., Served]) -> N
         client.close()
     assert "tok-agent" not in json.dumps(reply.body)
     assert any("echoed the credential" in v for v in client.violations)
+
+
+def test_escaped_echo_of_a_credential_is_redacted(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = LedgerClient("http://127.0.0.1:9", "tok-agent", 1.0)
+    body = rb'{"ok": false, "code": "internal", "error": "bad tok\u002dagent", "tok\u002dagent": 1}'
+    monkeypatch.setattr(client, "raw", lambda *a, **k: httpx.Response(500, content=body))
+    try:
+        reply = client.call("whoami")
+    finally:
+        client.close()
+    assert "tok-agent" not in reply.describe() and reply.body["error"] == "bad [credential]"
+    assert any("echoed the credential" in v for v in client.violations)
+
+
+def test_a_ledger_that_keeps_no_pointers_can_conform(
+    serve_ledger: Callable[..., Served], tmp_path: Path
+) -> None:
+    """Pointers are optional (discovery's pointer_schemes may be empty): nothing is skipped."""
+    served = serve_ledger(pointer_schemes=())
+    code, report = _run(served, tmp_path, select="check_evidence")
+    assert code == 0, report["results"]
+    assert report["summary"] == {"passed": len(report["results"])}
+
+
+def test_checks_follow_pages(serve_ledger: Callable[..., Served], tmp_path: Path) -> None:
+    """A Ledger with one row a page passes: no check reads only a view's first page."""
+    served = serve_ledger()
+    served.ledger.max_page = 1
+    code, report = _run(served, tmp_path, select="waiting or feed or delivery or discovery")
+    assert code == 0, _failed(report)
+
+
+def test_races_on_a_slow_ledger_start_when_the_default_is_due(
+    serve_ledger: Callable[..., Served], tmp_path: Path
+) -> None:
+    served = serve_ledger()
+    served.ledger.delays = {"item_create": 0.8}
+    code, report = _run(served, tmp_path, select="check_defaults and racing")
+    assert code == 0, [r["detail"] for r in report["results"]]
+
+
+def test_a_newer_minor_may_add_values(serve_ledger: Callable[..., Served], tmp_path: Path) -> None:
+    """An extra event type fails a 1.0 Ledger and is an addition in one that declares 1.1."""
+    served = serve_ledger(frozenset({"invented_event_type"}))
+    served.ledger.version = "1.1"
+    code, report = _run(served, tmp_path, select="check_views_feed")
+    assert code == 0, _failed(report)
+
+
+def test_session_bound_agents_read_but_do_not_run_the_suite(
+    serve_ledger: Callable[..., Served], tmp_path: Path
+) -> None:
+    served = serve_ledger()
+    served.ledger.credentials["tok-agent"].session = "S-1"
+    code, report = _run(served, tmp_path, read_only=True)
+    assert code == 0, _failed(report)
+    code, report = _run(served, tmp_path, select="test_item_fields_and_revision")
+    assert code != 0 and "bound to one session" in report["results"][0]["detail"]
+
+
+def test_cycling_cursors_fail_instead_of_hanging() -> None:
+    from niuu.ledger_api.conformance.checks import check_views_feed as checks
+
+    calls = itertools.count()
+
+    def call(name: str, body: dict) -> Reply:
+        n = next(calls)
+        assert n < 20, "the reader never stopped"
+        page = {"items": [], "events": [{"seq": n + 1}], "next": f"c{n % 2}"}
+        return Reply(name, 200, {"ok": True, "result": page})
+
+    party = SimpleNamespace(client=SimpleNamespace(call=call), principal="person:alex")
+    ledger = SimpleNamespace(party=lambda _name: party, owner=party, agent=party)
+    for read in (
+        lambda: Harness.view_ids(ledger, "ready"),
+        lambda: checks._feed_from(ledger, "start"),
+        lambda: checks._head(ledger),
+    ):
+        calls = itertools.count()
+        with pytest.raises(AssertionError, match="did not advance"):
+            read()
+
+
+def _write(client: LedgerClient, call: str, **body: object) -> Reply:
+    return client.call(call, {"request_id": f"r-{next(_REQUESTS)}", **body})
+
+
+_REQUESTS = itertools.count(1)
+
+
+def _asked(client: LedgerClient, **terms: object) -> tuple[dict, dict]:
+    item = _write(
+        client,
+        "item_create",
+        producer_key=f"k-{next(_REQUESTS)}",
+        owner="person:alex",
+        kind="decision",
+        title="Asked",
+    ).result["item"]
+    ask = _write(client, "ask_open", item_id=item["item_id"], terms=_terms(**terms)).result["ask"]
+    return item, ask
+
+
+def _terms(**over: object) -> dict:
+    option = {"id": "yes", "label": "Yes", "next_step": "ships"}
+    return {"question": "Q?", "options": [option], "select": "one", "text": "none", **over}
+
+
+def test_reference_revises_whole_or_not_at_all(serve_ledger: Callable[..., Served]) -> None:
+    """Terms the reference accepts are written whole; terms it cannot date change nothing."""
+    served = serve_ledger()
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    try:
+        _, ask = _asked(client)
+        never = {"option": "yes", "after": "P500000W", "terms": "t"}
+        reply = _write(
+            client, "ask_revise", ask_id=ask["ask_id"], if_revision=1, terms=_terms(default=never)
+        )
+        assert reply.code == "validation_failed", reply.describe()
+        assert client.call("ask_get", {"ask_id": ask["ask_id"]}).result["ask"] == ask
+        lower = {"option": "yes", "at": "2030-01-01t00:00:00z", "terms": "t"}
+        revised = _write(
+            client, "ask_revise", ask_id=ask["ask_id"], if_revision=1, terms=_terms(default=lower)
+        ).result["ask"]
+        assert revised["revision"] == 2 and revised["terms"]["default"] == lower
+    finally:
+        client.close()
+
+
+def test_reference_revises_for_what_the_owner_is_shown(serve_ledger: Callable[..., Served]) -> None:
+    """A dependent's title is shown (new revision); its body is not (the same card stays valid)."""
+    served = serve_ledger()
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    try:
+        item, ask = _asked(client)
+        task, _ = _asked(client)
+        condition = {"ask_id": ask["ask_id"], "options": ["yes"]}
+        ends = {"from": task["item_id"], "to": item["item_id"]}
+        _write(client, "edge_add", condition=condition, **ends).result
+        for change, revision in (({"body": "progress"}, 2), ({"title": "Renamed"}, 3)):
+            current = client.call("item_get", {"item_id": task["item_id"]}).result["item"]
+            _write(
+                client,
+                "item_update",
+                item_id=task["item_id"],
+                if_revision=current["revision"],
+                **change,
+            ).result
+            now = client.call("ask_get", {"ask_id": ask["ask_id"]}).result["ask"]
+            assert now["revision"] == revision, change
+    finally:
+        client.close()
+
+
+def test_reference_binds_sessions(serve_ledger: Callable[..., Served]) -> None:
+    """A credential bound to a session claims and acknowledges only as that session."""
+    served = serve_ledger()
+    served.ledger.credentials["tok-agent"].session = "S-1"
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    try:
+        for call, more in (("delivery_claim", {}), ("delivery_ack", {"outcome": "done"})):
+            other = _write(client, call, receipt_id="R-none", session="S-2", **more)
+            assert other.code == "forbidden", other.describe()
+            own = _write(client, call, receipt_id="R-none", session="S-1", **more)
+            assert own.code == "not_found", own.describe()
+    finally:
+        client.close()
+
+
+def test_an_agent_role_never_passes_as_owner() -> None:
+    """Whatever roles a credential adds up to, and whatever an item's owner field says."""
+    ledger = ReferenceLedger(tenant="home", credentials={}, authorities={})
+    for roles, may in ((("owner",), True), (("agent",), False), (("owner", "agent"), False)):
+        for principal in ("person:alex", "agent:steve"):
+            assert ledger._may_protect(Credential(principal, roles), principal) is may, roles
+
+
+def test_an_edge_onto_an_answer_needs_both_owners(serve_ledger: Callable[..., Served]) -> None:
+    served = serve_ledger()
+    served.ledger.credentials["tok-both"] = Credential("person:alex", ("owner", "dispatcher"))
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    both = LedgerClient(served.url + "/ledger-api/v1", "tok-both", 5.0)
+    try:
+        item, ask = _asked(client)
+        task, _ = _asked(client)
+        served.ledger.s.asks[ask["ask_id"]]["state"] = "answered"
+        served.ledger.s.items[task["item_id"]]["owner"] = "person:blake"
+        condition = {"ask_id": ask["ask_id"], "options": ["yes"]}
+        ends = {"from": task["item_id"], "to": item["item_id"]}
+        reply = _write(both, "edge_add", condition=condition, **ends)
+        assert reply.code == "protected", reply.describe()
+    finally:
+        client.close()
+        both.close()
+
+
+def test_a_later_term_is_under_the_digest(serve_ledger: Callable[..., Served]) -> None:
+    """A 1.0 reader recomputes the digest over a term it does not know, and sees that it is one."""
+    served = serve_ledger()
+    served.ledger.version, served.ledger.later_terms = "1.1", ("audience",)
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    try:
+        _, ask = _asked(client, audience="the whole team")
+        assert client.violations == []
+    finally:
+        client.close()
+    assert ask["terms"] == _terms(audience="the whole team")
+    assert Harness.digest_of(ask) == ask["digest"]
+    assert terms_digest({**ask, "terms": _terms()}) != ask["digest"]
+    assert contract.schema_errors("AskTerms", ask["terms"]) != []
+
+
+def test_declared_protection_is_skipped_never_passed(
+    serve_ledger: Callable[..., Served], tmp_path: Path
+) -> None:
+    """protects.item_update: the checks that need an agent's update are skipped, no other one."""
+    from niuu.ledger_api.conformance.runner import INCOMPLETE_EXIT
+
+    served = serve_ledger()
+    served.ledger.protects = ("item_update",)
+    code, report = _run(served, tmp_path, select="check_items or check_protection or discovery")
+    assert code == INCOMPLETE_EXIT, _failed(report)
+    skipped = {r["id"].split("::")[-1]: r for r in report["results"] if r["outcome"] == "skipped"}
+    assert "test_item_fields_and_revision" in skipped
+    assert "test_only_titles_of_dependents_are_protected" in skipped
+    assert all("as discovery declares] item_update" in r["detail"] for r in skipped.values())
+    assert "test_agents_cannot_retitle_dependents_of_an_answer" not in skipped
+    assert "test_cycle_is_refused" not in skipped
+
+
+def test_declared_protection_hides_no_defect(
+    serve_ledger: Callable[..., Served], tmp_path: Path
+) -> None:
+    """item_close is declared and refused in the same check: the open edge_remove still fails it."""
+    served = serve_ledger(frozenset({"withdraw_unprotects"}))
+    served.ledger.protects = ("item_close",)
+    code, report = _run(served, tmp_path, select="test_withdrawal_blocks_and_stays_protected")
+    assert code == 1 and [r["outcome"] for r in report["results"]] == ["failed"]
+
+
+def test_later_calls_may_be_declared_protected(
+    serve_ledger: Callable[..., Served], tmp_path: Path
+) -> None:
+    served = serve_ledger()
+    select = "test_discovery_document_matches_the_contract"
+    for version, call, wanted in (
+        ("1.0", "item_update", 0),
+        ("1.0", "document_update", 1),
+        ("1.1", "document_update", 0),
+        ("1.1", "item_get", 1),
+    ):
+        served.ledger.version, served.ledger.protects = version, (call,)
+        assert _run(served, tmp_path, select=select)[0] == wanted, (version, call)
+
+
+def test_undeclared_protection_fails(serve_ledger: Callable[..., Served], tmp_path: Path) -> None:
+    served = serve_ledger(frozenset({"undeclared_protection"}))
+    code, report = _run(served, tmp_path, select="test_item_fields_and_revision")
+    assert code != 0 and _failed(report) == {"test_item_fields_and_revision"}
+
+
+def test_reference_scope_leaves_out_what_it_does_not_hold(
+    serve_ledger: Callable[..., Served],
+) -> None:
+    """Outside a credential's scope: not_found by id, and absent from views, lists and the feed."""
+    served = serve_ledger()
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    try:
+        item, ask = _asked(client)
+        reads = (("item_get", {"item_id": item["item_id"]}), ("ask_get", {"ask_id": ask["ask_id"]}))
+        view = {"name": "ready", "owner": "person:alex"}
+        served.ledger.s.receipts["R-1"] = {
+            "receipt_id": "R-1",
+            "cause": "answer",
+            "item_id": item["item_id"],
+            "ask_id": ask["ask_id"],
+            "ask_revision": 1,
+            "acceptance_id": "C-1",
+            "recipient": "agent:steve",
+            "state": "sent",
+            "updated_at": "2026-12-24T10:00:00Z",
+        }
+        assert client.call("delivery_list").result["receipts"]
+        assert all(client.call(*read).ok for read in reads)
+        assert client.call("view", view).result["items"] and client.call("feed").result["events"]
+        served.ledger.credentials["tok-agent"].scope = frozenset({"person:blake"})
+        assert [client.call(*read).code for read in reads] == ["not_found", "not_found"]
+        assert client.call("view", view).result["items"] == []
+        assert client.call("feed").result["events"] == []
+        assert client.call("delivery_list").result["receipts"] == []
+        assert client.violations == []
+    finally:
+        client.close()
+
+
+def test_start_check_reads_past_a_later_event(serve_ledger: Callable[..., Served]) -> None:
+    """niuu's own reader takes an event about something else than an item, from a later minor."""
+    from niuu.ledger_api.startcheck import check_ledger
+
+    served = serve_ledger()
+    served.ledger.version = "1.1"
+    served.ledger.s.events.append(
+        {"seq": 1, "at": "2026-12-24T10:00:00Z", "type": "project.created", "project_id": "P-1"}
+    )
+    check_ledger(url=served.url, token="tok-authority", owner="person:alex", timeout_s=5)

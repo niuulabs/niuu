@@ -23,7 +23,8 @@ work around an open question. The contract: `docs/ledger-api/README.md`; tools: 
 
 ## Ask the owner
 
-1. `ledger_item_create` (kind `decision`, `approval` or `task`; `owner` = the person who decides).
+1. `ledger_item_create` (kind `decision`, `approval` or `task`; `owner` = the person the work is
+   for, who decides; never you or another agent, that is refused).
 2. `ledger_ask_open` with `terms`: a `question`; 2–4 `options` with short stable `id`s, a `label` and the
    `next_step` each one causes; at most one `recommended`; `select` `one` or `many`; `text` `none` unless you really
    need free text (`optional`/`required`); optionally a `default` the owner may permit. Cite evidence the owner needs
@@ -35,17 +36,24 @@ work around an open question. The contract: `docs/ledger-api/README.md`; tools: 
 4. Stop and wait. Do not close the decision item, remove the edge or record the answer yourself: those steps are
    protected and refused for agents, even after you withdraw the ask.
 
+If the approval depends on something (a build, an amount, a place), put it in the question before you ask: the item's
+body does not count as approved.
+
 ## When the answer arrives
 
 The answer reaches your session as a message whose request id is the receipt id. Then:
 
+0. Look at the receipt (`ledger_delivery_list`): if its `cause` is one you don't know, leave it alone, unclaimed.
 1. `ledger_delivery_claim {receipt_id, session: <your session id>}` **before acting**. `receipt_claimed`: another
    session holds it — do not act. `receipt_superseded`: the owner changed the question — do not act on it. If the
    claim timed out, retry it with the same `request_id`: the Ledger re-checks, so a success means the claim is yours.
-2. Act on exactly the claim's `acceptance.answer` (option ids and any text).
+2. Act on exactly the claim's `acceptance.answer` (option ids and any text) and the answered revision: its title,
+   question and terms. The item's current body, or a later edit of anything else, never widens what was approved.
 3. `ledger_delivery_ack {receipt_id, session, outcome: done | failed | declined}`.
 4. Record follow-up work as new items; your conditional dependents become Ready on their own if the option permits.
-   Once the owner has answered, you cannot hang new dependencies on that answer (`protected`): file new items.
+   Once the owner has answered, you cannot hang new dependencies on that answer or
+   change the title of work that depends on it, or of an answered `approval` (`protected`): file new items. Status and progress go in the body,
+   which stays yours to edit, never in the title.
 
 ## Changing or dropping a question
 
@@ -56,7 +64,7 @@ The answer reaches your session as a message whose request id is the receipt id.
 
 ## Reading
 
-`ledger_view {name: ready | waiting | needs_review | awaiting_owner, owner}`, `ledger_feed {after}` (keep `next`;
+`ledger_view {name: ready | waiting | needs_followup | awaiting_owner, owner}`, `ledger_feed {after}` (keep `next`;
 on `cursor_expired` read the views again and restart), `ledger_item_get`, `ledger_ask_get`, `ledger_evidence_get`.
 
 ## Errors you will meet

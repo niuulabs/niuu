@@ -7,6 +7,7 @@ from datetime import datetime
 
 from niuu.ledger_api.client import Reply
 from niuu.ledger_api.conformance.harness import Harness, race, race_calls
+from niuu.ledger_api.contract import parse_timestamp
 
 SHORT = "PT2S"
 
@@ -26,7 +27,7 @@ MAX_WAIT_S = 60.0
 
 
 def _wait_until_due(ask: dict) -> None:
-    due = datetime.fromisoformat(ask["default_due_at"].replace("Z", "+00:00"))
+    due = parse_timestamp(ask["default_due_at"])
     delay = (due - datetime.now(due.tzinfo)).total_seconds()
     assert delay <= MAX_WAIT_S, f"default_due_at {ask['default_due_at']} is {delay:.0f} s away"
     if delay > 0:
@@ -35,9 +36,10 @@ def _wait_until_due(ask: dict) -> None:
 
 def _due_pair(ledger: Harness) -> tuple[dict, dict]:
     """Two permitted asks with the same short default; returns (probe, ask) once the Ledger
-    itself accepted the probe's default, so a race on ``ask`` really races a due default."""
-    _, probe = ledger.item_with_ask(default=_default())
+    itself accepted the probe's default. ``ask`` is opened first, so it fell due no later than
+    the probe: a race on it really races a due default, however slow the Ledger is."""
     _, ask = ledger.item_with_ask(default=_default())
+    _, probe = ledger.item_with_ask(default=_default())
     ledger.permit(probe).result
     ledger.permit(ask).result
     reply = _default_when_due(ledger, ledger.get_ask(probe["ask_id"]), ["approve"])
@@ -54,6 +56,15 @@ def _default_when_due(ledger: Harness, ask: dict, options: list[str]) -> Reply:
         if reply.code != "default_not_due" or time.monotonic() > deadline:
             return reply
         time.sleep(0.25)
+
+
+def _assert_recorded(ledger: Harness, ask: dict, *, accepted: bool) -> None:
+    """What the race left behind: one acceptance with its pending receipt, or neither."""
+    final = ledger.get_ask(ask["ask_id"])
+    listed = ledger.dispatcher.client.call("delivery_list", {"ask_id": ask["ask_id"]}).result
+    kept = [(r["receipt_id"], r["ask_revision"], r["state"]) for r in listed["receipts"]]
+    wanted = [(a["receipt_id"], ask["revision"], "pending") for a in final["acceptances"]]
+    assert kept == wanted and len(kept) == int(accepted), (kept, wanted)
 
 
 def test_default_needs_permission(ledger: Harness) -> None:
@@ -98,6 +109,7 @@ def test_due_permitted_default_is_accepted(ledger: Harness) -> None:
     ledger.permit(ask).result
     acceptance = _default_when_due(ledger, ask, ["approve"]).result["acceptance"]
     assert acceptance["basis"] == "default" and acceptance["answer"] == {"options": ["approve"]}
+    _assert_recorded(ledger, ask, accepted=True)
 
 
 def test_timer_for_an_earlier_revision_is_stale(ledger: Harness) -> None:
@@ -130,6 +142,7 @@ def test_default_racing_an_explicit_answer(ledger: Harness) -> None:
     replies = race(ledger, bodies)
     assert sum(1 for r in replies if r.ok) == 1, [r.describe() for r in replies]
     assert all(r.ok or r.code == "ask_answered" for r in replies), [r.describe() for r in replies]
+    _assert_recorded(ledger, ask, accepted=True)
 
 
 def test_default_after_withdrawal(ledger: Harness) -> None:
@@ -180,6 +193,7 @@ def test_default_racing_a_withdrawal(ledger: Harness) -> None:
     else:
         assert gone.ok and answer.code == "ask_closed", answer.describe()
         assert final["state"] == "withdrawn" and final["acceptances"] == []
+    _assert_recorded(ledger, ask, accepted=answer.ok)
 
 
 def test_default_racing_a_revision(ledger: Harness) -> None:
@@ -209,6 +223,7 @@ def test_default_racing_a_revision(ledger: Harness) -> None:
     else:
         assert revised.ok and answer.code == "ask_stale", answer.describe()
         assert final["state"] == "open" and final["acceptances"] == []
+    _assert_recorded(ledger, ask, accepted=answer.ok)
 
 
 def test_revoked_permission(ledger: Harness) -> None:
@@ -227,6 +242,7 @@ def test_revoked_permission(ledger: Harness) -> None:
     }
     stale = ledger.authority.client.call("default_permit", wrong)
     assert stale.code == "ask_stale", stale.describe()
+    assert ledger.get_ask(ask["ask_id"])["default_permitted"] is False
 
 
 def test_revocation_racing_the_timer(ledger: Harness) -> None:
@@ -253,3 +269,4 @@ def test_revocation_racing_the_timer(ledger: Harness) -> None:
     else:
         assert revoked.ok and answer.code == "default_not_permitted", answer.describe()
         assert final["state"] == "open" and final["acceptances"] == []
+    _assert_recorded(ledger, ask, accepted=answer.ok)

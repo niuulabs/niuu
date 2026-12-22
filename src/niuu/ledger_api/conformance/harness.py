@@ -161,8 +161,9 @@ class Harness:
     def fresh_client(self, name: str) -> LedgerClient:
         """Another connection with the same credential (for concurrent calls)."""
         source = self.party(name).client
-        client = LedgerClient(self.rest_base, source.token, self.timeout_s)
+        client = LedgerClient(self.rest_base, source.token, self.timeout_s, exact=source.exact)
         client.violations = source.violations
+        client.may_protect = source.may_protect
         return client
 
     # ── ids ────────────────────────────────────────────────────────────────
@@ -224,6 +225,22 @@ class Harness:
 
     def get_item(self, item_id: str, by: str = "owner") -> dict[str, Any]:
         return self.party(by).client.call("item_get", {"item_id": item_id}).result
+
+    def view_ids(
+        self, name: str, owner: str | None = None, by: str = "owner", **extra: Any
+    ) -> list[str]:
+        """The item ids of one view, every page of it."""
+        ids: list[str] = []
+        seen: set[str] = set()
+        body = {"name": name, "owner": owner or self.owner.principal, **extra}
+        while True:
+            result = self.party(by).client.call("view", body).result
+            ids.extend(i["item_id"] for i in result["items"])
+            if "next" not in result:
+                return ids
+            assert result["next"] not in seen, "the view's cursor did not advance"
+            seen.add(result["next"])
+            body = {**body, "after": result["next"]}
 
     def answer_body(
         self,
@@ -313,11 +330,12 @@ def build_harness(
     ]
     if missing:
         raise CredentialsError(f"the credentials file has no token for: {', '.join(missing)}")
+    exact = document["version"] == contract.VERSION
     parties: dict[str, Party] = {}
     for name, creds in credentials.items():
         if creds.token is None:
             continue
-        client = LedgerClient(rest_base, creds.token, timeout_s)
+        client = LedgerClient(rest_base, creds.token, timeout_s, exact=exact)
         who = client.call("whoami", {})
         if not who.ok:
             client.close()
@@ -325,7 +343,8 @@ def build_harness(
                 party.client.close()
             raise CredentialsError(f"[{name}] is not accepted by whoami: {who.describe()}")
         result = who.result
-        if "agent" in result["roles"] and "session" in result:
+        # Only a full run claims; the read-only profile takes a bound credential as it is.
+        if require and "agent" in result["roles"] and "session" in result:
             client.close()
             for party in parties.values():
                 party.client.close()
@@ -333,6 +352,8 @@ def build_harness(
                 f"[{name}] is bound to one session, and the suite claims from several: use an "
                 "agent credential not bound to a session (binding is the implementation's to test)"
             )
+        if "agent" in result["roles"]:
+            client.may_protect = contract.protected_calls(document)
         parties[name] = Party(
             name=name,
             client=client,
