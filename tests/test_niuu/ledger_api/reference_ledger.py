@@ -213,6 +213,7 @@ class ReferenceLedger:
         #: revision a new item starts at.
         self.decisions_need_answers = False
         self.first_revision = 1
+        self.authorities_own_nothing = False
         #: Seconds a call takes before it runs, by call name (a slow Ledger).
         self.delays: dict[str, float] = {}
         self.kinds = ["task", "decision", "approval", "waiting", "idea"]
@@ -529,12 +530,17 @@ class ReferenceLedger:
             c.principal == principal and "agent" in c.roles for c in self.credentials.values()
         )
 
+    def _may_own(self, principal: str) -> None:
+        if self.authorities_own_nothing and principal.startswith("authority:"):
+            raise Refusal("validation_failed", "an answer authority is responsible for no work")
+
     async def c_item_create(self, cred: Credential, b: dict) -> dict:
         lax = ["answer_authority"] if "authority_edits" in self.mutations else []
         self._need(cred, "owner", "steward", "agent", *lax)
         if self._is_agent(b["owner"]) and "agents_own_nothing" in self.mutations:
             raise Refusal("validation_failed", "an item's owner is a person, never an agent")
         self._own_items_only(cred, b["owner"])
+        self._may_own(b["owner"])
         if b["kind"] not in self.kinds:
             raise Refusal("validation_failed", "unknown kind")
         named = ("owner", "kind", "title", "reason", "body", "evidence")
@@ -624,6 +630,7 @@ class ReferenceLedger:
             raise Refusal("item_closed", "the item is closed")
         if b["if_revision"] != item["revision"]:
             raise Refusal("revision_conflict", "the item changed")
+        self._may_own(b.get("owner", item["owner"]))
         rewritten = "body" in b and b["body"] != item.get("body")
         locked = "retitle_locked" in self.mutations
         if locked or (concerned and not self._decides(cred, concerned)):

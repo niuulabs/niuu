@@ -242,7 +242,8 @@ def test_full_suite_passes(serve_ledger: Callable[..., Served], tmp_path: Path) 
 
 
 @pytest.mark.parametrize(
-    ("left_open", "value"), [("decisions_need_answers", True), ("first_revision", 40)]
+    ("left_open", "value"),
+    [("decisions_need_answers", True), ("first_revision", 40), ("authorities_own_nothing", True)],
 )
 def test_the_suite_accepts_what_the_contract_leaves_open(
     serve_ledger: Callable[..., Served], tmp_path: Path, left_open: str, value: object

@@ -695,9 +695,13 @@ def test_an_answer_authority_makes_no_ordinary_edits(ledger: Harness) -> None:
         ),
     }
     handed = ledger.create_item(kind="task")["item_id"]
-    _give(ledger, handed, ledger.authority.principal)
-    tried["title of its own"] = _update(ledger, "authority", handed, title="Something else")
-    tried["close its own"] = _close(ledger, "authority", handed)
+    # A Ledger may refuse an authority as an owner; one that takes it still allows it no edit.
+    reply = _update(ledger, "agent", handed, owner=ledger.authority.principal)
+    assert reply.ok or reply.code == "validation_failed", reply.describe()
+    kept = ledger.authority.principal if reply.ok else ledger.owner.principal
+    assert ledger.get_item(handed)["item"]["owner"] == kept
+    tried["title of the item handed to it"] = _update(ledger, "authority", handed, title="Mine")
+    tried["close the item handed to it"] = _close(ledger, "authority", handed)
     allowed = {what: r.describe() for what, r in tried.items() if r.code != "forbidden"}
     assert not allowed, allowed
     now = ledger.get_item(plain)["item"]

@@ -132,14 +132,15 @@ the content a producer key names: the same key with another reason is `producer_
 were asked for shows none, and a Ledger never makes one up. One from before 1.0 may be longer, up to 2,000 characters: it
 is shown whole, never cut. One line is the advice; a line break is not refused.
 
-An item's **owner** is whoever is responsible for it: a **person, an agent or a session**. `item_create` names the owner,
-and an agent may file work for another agent, which finds it in its `ready` view. `item_update {owner}` hands an open item
-over. Anyone who may update the item may do that (a decider who only takes a protected
-step on somebody else's item changes the title and nothing with it). The Ledger takes the principal as given and does
-not check that it exists: owning gives no rights. The feed carries one `item.reassigned` with `by`, `from_owner` and
-`owner` (and an `item.updated` only when the title or body changed too). **Owning an item gives no say over its ask**: who
-answers is the ask's **decider**, who stays the same whoever the item goes to. Handing an item over while its ask is open
-makes no new ask revision: the owner is not part of what is approved, the `recipient` is, and it stays.
+An item's **owner** is whoever is responsible for it: a **person, an agent or a session**. `item_create` names the
+owner, and an agent may file work for another agent, which finds it in its `ready` view. `item_update {owner}` hands
+an open item over. Anyone who may update the item may do that (a decider who only takes a protected step on somebody
+else's item changes the title and nothing with it). The Ledger takes the principal as given and does not check that it
+exists: owning gives no rights. A Ledger may refuse an answer authority as an owner (`validation_failed`): it passes
+answers on and is responsible for no work. The feed carries one `item.reassigned` with `by`, `from_owner` and `owner`
+(and an `item.updated` only when the title or body changed too). **Owning an item gives no say over its ask**: who
+answers is the ask's **decider**, who stays the same whoever the item goes to. Handing an item over while its ask is
+open makes no new ask revision: the owner is not part of what is approved, the `recipient` is, and it stays.
 
 **Ready**: an item is Ready when it is open and every one of its dependencies is met.
 
