@@ -4289,6 +4289,15 @@ class Settings(BaseSettings):
         ),
     )
     conversation_recent_max_bytes: int = Field(default=256 * 1024, ge=4096)
+    message_broker_wait_seconds: float = Field(
+        default=8.0,
+        ge=0,
+        description=(
+            "How long a message to a session waits for a broker that is still starting (1 s at "
+            "the median, 5 s at most, measured Dec 2026) before it is refused as not delivered. "
+            "Stay well below the caller's timeouts (forge_mcp request timeout, 20 s)."
+        ),
+    )
     conversation_tail_initial_frames: int = Field(
         default=2000,
         gt=0,

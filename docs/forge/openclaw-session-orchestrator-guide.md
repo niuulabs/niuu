@@ -979,6 +979,23 @@ Expected response:
 }
 ```
 
+#### What the answer says
+
+| Answer | Meaning |
+|---|---|
+| 200 `delivered` | the agent's input took the message |
+| 202 `pending` | the broker recorded it; read `GET /sessions/{id}/message-deliveries/{request_id}` for the outcome |
+| 409 with a plain `detail` | **not delivered**, now or later. `x-forge-error-code` says why: `session_starting` (its broker was not up within `message_broker_wait_seconds`, 8 s), `session_stopping`, `session_unreachable` or `message_not_taken` |
+| 409 `request_id_conflict` | this `request_id` belongs to another text |
+| 404 | no such session, or it is stopped: start it first |
+| 502 | the agent's input refused the message |
+| 503 | unconfirmed. `message_claim_unavailable`: Forge could not record the outcome, send again with the same `request_id`. `message_unconfirmed`: the broker keeps no delivery record (a flock's room, a pod without Forge's address) and gave no sign, so check the conversation first |
+
+Send again with the **same** `request_id` after a 409 "not delivered", a 503
+`message_claim_unavailable` or a lost answer: a broker that claims its messages never delivers one
+twice under one id. Forge records a refusal under that id, so a broker
+that reads the message late does not run it.
+
 ### Durable event-log replay (full fidelity)
 
 Every CLI frame a session produces — assistant text, thinking, tool_use,

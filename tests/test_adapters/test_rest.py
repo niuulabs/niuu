@@ -954,7 +954,7 @@ class TestSessionMessages:
             (
                 "ws://localhost:8080/s/message-session/session"
                 "?history=recent&history_protocol=2&history_delivery=none",
-                {"open_timeout": 10},
+                {"open_timeout": 10, "close_timeout": 1.0},
             )
         ]
         # BUG-3: the outbound user frame now carries a request_id correlating with the

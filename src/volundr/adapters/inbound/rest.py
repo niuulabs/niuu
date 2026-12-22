@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -110,6 +111,11 @@ from volundr.adapters.inbound.rest_projects import (
     create_session_projects_router,
     project_result,
 )
+from volundr.adapters.inbound.session_message import (
+    SESSION_DEAD_CLOSE_CODE,
+    SESSION_STARTING_CLOSE_CODE,
+    exchange_message,
+)
 from volundr.config import PermissionAutoApprovalConfig
 from volundr.domain.execution_catalog import (
     ExecutionCatalogError,
@@ -124,6 +130,11 @@ from volundr.domain.history_import import (
     HistoryImportValidationError,
 )
 from volundr.domain.launch_env import LAUNCH_ENV_KEY
+from volundr.domain.message_delivery import (
+    MessageDelivery,
+    MessageDeliveryConflictError,
+    MessageDeliveryRepository,
+)
 from volundr.domain.models import (
     Chronicle,
     ChronicleStatus,
@@ -257,11 +268,24 @@ from volundr.session_archive import load_workspace_transcript
 logger = logging.getLogger(__name__)
 WORKFLOW_GATE_INTENT_HEADER = "x-niuu-workflow-gate-intent"
 # How long send_session_message holds the WS open waiting for the broker's
-# correlated delivery ACK before reporting the message as "pending" (the broker's
-# bounded retry then drives it to delivered/failed). Named so it is not a magic
-# number; the broker — not this grace — owns the delivery durability guarantee, so
-# a short grace is correct: a no-ACK is reported as pending/accepted, never "sent".
+# correlated delivery ACK before reporting a message it recorded as "pending" (the
+# broker's bounded retry then drives it to delivered/failed). A message nothing recorded
+# is never "pending": Forge refuses it, and the refusal keeps a late broker from sending it.
 SEND_MESSAGE_ACK_GRACE_SECONDS = 3.0
+# How often a message is offered again while its session's broker is coming up.
+SEND_MESSAGE_RETRY_SECONDS = 0.25
+# How long the closing handshake may take once the answer is known or the time is up.
+SEND_MESSAGE_CLOSE_SECONDS = 1.0
+#: ``x-forge-error-code`` of a 409 that says a message was not delivered. The same
+#: ``request_id`` may be sent again after each of them.
+SESSION_STARTING_CODE = "session_starting"
+SESSION_STOPPING_CODE = "session_stopping"
+SESSION_UNREACHABLE_CODE = "session_unreachable"
+MESSAGE_NOT_TAKEN_CODE = "message_not_taken"
+#: A 503: the text may have reached a broker that keeps no record of it.
+MESSAGE_UNCONFIRMED_CODE = "message_unconfirmed"
+#: A 503: Forge could not record the outcome; the same ``request_id`` is safe to send again.
+MESSAGE_CLAIM_UNAVAILABLE_CODE = "message_claim_unavailable"
 # Bound on a Forge → broker native-control call (list or dismiss, LEX-1936): both are
 # in-memory on the broker except one menu observation (Skuld's menu render wait).
 NATIVE_CONTROL_CALL_TIMEOUT_SECONDS = 20.0
@@ -2637,6 +2661,9 @@ def create_router(
     session_icon_processor: SessionIconProcessor | None = None,
     bookmark_service: SessionBookmarkService | None = None,
     bookmark_dev_reader_allowed: bool = False,
+    message_deliveries: MessageDeliveryRepository | None = None,
+    brokers_claim_messages: bool = False,
+    message_broker_wait_seconds: float = 8.0,
 ) -> APIRouter:
     """Create FastAPI router with session, stats, token, repo, and SSE endpoints."""
     router = APIRouter(prefix=prefix)
@@ -5019,12 +5046,16 @@ def create_router(
 
         INV-7 delivery contract: the response distinguishes delivered from
         not-delivered. 200 ``status=delivered`` means the transport accepted the
-        message; 202 ``status=pending`` means the broker accepted it and its bounded
+        message; 202 ``status=pending`` means the broker recorded it and its bounded
         retry is still driving delivery (NOT a confirmed send); a terminal transport
-        rejection raises 502; an unreachable pod raises 409. While the agent waits on a
-        native control (a terminal permission menu or question) nothing is typed and the
-        answer is 409 ``detail.code=native_control_pending`` naming the card
-        (``control_request_id``). ``unconfirmed`` is never returned as success.
+        rejection raises 502. A message no broker recorded is 409 "not delivered", with
+        ``x-forge-error-code`` ``session_starting`` (after waiting for the broker),
+        ``session_stopping``, ``session_unreachable`` or ``message_not_taken``: it is never
+        delivered later, and the same ``request_id`` may be sent again. 503
+        ``message_unconfirmed``: a broker that keeps no delivery record gave no sign.
+        While the agent waits on a native control (a terminal permission menu or question)
+        nothing is typed and the answer is 409 ``detail.code=native_control_pending``
+        naming the card (``control_request_id``). ``unconfirmed`` is never returned as success.
         """
         content = body.get("content", "")
         if not isinstance(content, str) or not content.strip():
@@ -5181,11 +5212,18 @@ def create_router(
                 exc.detail,
                 body.request_id,
             )
+            # Either way the broker may have it; the detail says how to go on.
+            unconfirmed = (exc.headers or {}).get("x-forge-error-code") in (
+                MESSAGE_UNCONFIRMED_CODE,
+                MESSAGE_CLAIM_UNAVAILABLE_CODE,
+            )
             raise HTTPException(
                 status_code=exc.status_code,
                 detail={
-                    "code": "answer_not_delivered",
-                    "message": (
+                    "code": "answer_unconfirmed" if unconfirmed else "answer_not_delivered",
+                    "message": f"The answer is recorded. {exc.detail}"
+                    if unconfirmed
+                    else (
                         f"The answer is recorded but not delivered ({exc.detail}); "
                         "retry with the same request_id"
                     ),
@@ -5231,37 +5269,9 @@ def create_router(
         except SenderError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    async def _deliver_session_message(
-        request: Request,
-        principal: Principal,
-        session_id: UUID,
-        *,
-        content: str,
-        req_id: str,
-        sender: dict[str, Any],
-    ) -> Response:
+    def _message_socket(request: Request, session: Session) -> tuple[str, dict[str, object]]:
+        """The session's socket as the caller, asking for no history."""
         import ssl
-
-        from websockets.asyncio.client import connect
-
-        # Verify the caller owns this session
-        try:
-            session, _ = await forge.get_session_proxy_target(session_id)
-        except LookupError:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Session not found: {session_id}",
-            )
-        except ValueError:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Session {session_id} has no active endpoint",
-            )
-        if session.owner_id and session.owner_id != principal.user_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not authorized to message this session",
-            )
 
         # Build WS URL with access token
         ws_url = session.chat_endpoint
@@ -5284,7 +5294,10 @@ def create_router(
             sep = "&" if "?" in ws_url else "?"
             ws_url = f"{ws_url}{sep}access_token={token}"
 
-        connect_kwargs: dict[str, object] = {"open_timeout": 10}
+        connect_kwargs: dict[str, object] = {
+            "open_timeout": 10,
+            "close_timeout": SEND_MESSAGE_CLOSE_SECONDS,
+        }
         if ws_url.startswith("wss://"):
             ssl_ctx = ssl.create_default_context()
             ssl_ctx.check_hostname = False
@@ -5296,83 +5309,198 @@ def create_router(
                 gateway_url=openshell_internal_gateway_url,
             )
         )
+        return ws_url, connect_kwargs
 
-        # INV-7: correlate this message with the broker's delivery ACK so the response
-        # distinguishes DELIVERED from NOT-delivered — a 200 means the transport actually
-        # accepted the message, not merely the broker socket. The broker emits
-        # user_delivered / user_delivery_failed tagged with this request_id once the
-        # transport accepts (or, after bounded retry, terminally rejects) the message.
-        # If no ACK arrives within the grace, the broker has ACCEPTED the message and its
-        # retry loop is still driving delivery: we report 202 "pending" (NOT "sent"), so
-        # the caller never reads an undelivered message as success.
-        delivery: dict[str, Any] | None = None
-        dispatch_attempted = False
-        try:
-            async with connect(ws_url, **connect_kwargs) as ws:
-                # Send immediately. Draining startup traffic *before* sending can
-                # delay or drop the first user turn for transports that emit
-                # welcome or capability events while still coming online.
-                dispatch_attempted = True
-                await ws.send(json.dumps(_sender_frame(content, req_id, sender)))
+    async def _deliver_session_message(
+        request: Request,
+        principal: Principal,
+        session_id: UUID,
+        *,
+        content: str,
+        req_id: str,
+        sender: dict[str, Any],
+    ) -> Response:
+        from websockets.asyncio.client import connect
 
-                # Hold the socket open until the broker ACKs delivery for THIS request_id,
-                # or a bounded grace elapses. Draining other frames meanwhile lets a
-                # just-restarted broker finish warming its transport on this very
-                # connection instead of racing a close (which silently drops the message).
-                async def _await_ack() -> dict[str, Any] | None:
-                    while True:
-                        raw = await ws.recv()
-                        try:
-                            frame = json.loads(raw)
-                        except (ValueError, TypeError):
-                            continue
-                        if (
-                            isinstance(frame, dict)
-                            and frame.get("request_id") == req_id
-                            and frame.get("type")
-                            in (
-                                "user_delivered",
-                                "user_delivery_failed",
-                                "user_delivery_pending",
-                                "error",
-                            )
-                        ):
-                            return frame
+        frame = _sender_frame(content, req_id, sender)
+        payload_hash = hashlib.sha256(frame["content"].encode("utf-8")).hexdigest()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + message_broker_wait_seconds
 
-                with contextlib.suppress(Exception):
-                    delivery = await asyncio.wait_for(
-                        _await_ack(), timeout=SEND_MESSAGE_ACK_GRACE_SECONDS
-                    )
-        except Exception as e:
-            if dispatch_attempted:
-                # The send may have reached the broker before the socket failed.
-                # Preserve the identity so the caller can inspect/retry that same
-                # claim without executing a new instruction.
-                return JSONResponse(
-                    status_code=status.HTTP_202_ACCEPTED,
-                    content={
-                        "status": "pending",
-                        "delivery": "pending",
-                        "session_id": str(session_id),
-                        "request_id": req_id,
-                        "sender": sender,
-                        "message": "Delivery is unconfirmed; check this request before retrying.",
-                    },
-                )
-            # The endpoint looked live (chat_endpoint set) but the broker socket
-            # is unreachable — the pod is gone. Reconcile the row so its stale
-            # RUNNING/endpoint self-heals, then fail deterministically (409) so
-            # the caller never reads this as a successful send (no false 'sent').
-            reconciled = await forge.reconcile_session(session_id)
-            detail = (
-                f"Session {session_id} is no longer reachable; "
-                "reconciled to "
-                f"{reconciled.status.value if reconciled else 'unknown'}. "
-                f"Message not delivered: {e}"
+        def _refusal(status_code: int, code: str, detail: str) -> HTTPException:
+            # The id is in the text: every relay on the way passes the detail on.
+            return HTTPException(
+                status_code=status_code,
+                detail=f"{detail} (request_id {req_id})",
+                headers={"x-forge-error-code": code},
             )
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=detail,
+
+        def _conflict(exc: MessageDeliveryConflictError) -> HTTPException:
+            return _refusal(status.HTTP_409_CONFLICT, "request_id_conflict", str(exc))
+
+        async def _refused(reason: str) -> MessageDelivery | None:
+            """Take the ``request_id`` as failed; the record of a broker that was first."""
+            if message_deliveries is None or not claims:
+                return None  # a broker that claims nothing is not held by a refusal
+            try:
+                return await message_deliveries.refuse(session_id, req_id, payload_hash, reason)
+            except MessageDeliveryConflictError as exc:
+                raise _conflict(exc) from exc
+            except Exception as exc:
+                logger.exception("Could not record that a message was not delivered")
+                raise _refusal(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    MESSAGE_CLAIM_UNAVAILABLE_CODE,
+                    "Forge could not record the delivery outcome. Delivery is unconfirmed; "
+                    "retry with the same request_id.",
+                ) from exc
+
+        def _recorded(record: MessageDelivery) -> Response:
+            """The answer when a broker holds this ``request_id``: its record decides."""
+            if record.status == "failed":
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Session did not accept the message {req_id}: "
+                    f"{record.error or 'failed'}",
+                )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK
+                if record.status == "delivered"
+                else status.HTTP_202_ACCEPTED,
+                content={
+                    "status": record.status,
+                    "session_id": str(session_id),
+                    "request_id": req_id,
+                    "sender": sender,
+                    "delivery": record.status,
+                },
+            )
+
+        async def _not_delivered(code: str, reason: str) -> Response:
+            """Say "not delivered", after making sure that it stays true.
+
+            Forge takes the ``request_id`` as refused, so a broker that reads the message
+            later finds it taken. A broker that was first has the last word instead.
+            """
+            if not claims:
+                # Its broker is not held by a refusal, so this speaks of this attempt only.
+                raise _refusal(
+                    status.HTTP_409_CONFLICT, code, f"This attempt was not delivered: {reason}"
+                )
+            detail = f"Message not delivered: {reason}"
+            record = await _refused(detail)
+            if record is not None:
+                return _recorded(record)
+            logger.warning("Message %s to session %s not delivered (%s)", req_id, session_id, code)
+            raise _refusal(status.HTTP_409_CONFLICT, code, detail)
+
+        first = True
+        claims = False
+        while True:
+            # Read again on every pass: a session that was starting may be stopping now.
+            try:
+                session, _ = await forge.get_session_proxy_target(session_id)
+            except LookupError:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Session not found: {session_id}",
+                )
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Session {session_id} has no active endpoint",
+                )
+            if session.owner_id and session.owner_id != principal.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Not authorized to message this session",
+                )
+            # Only a broker that claims before it dispatches is held by a refusal. A flock
+            # session's messages go to its room, which claims nothing.
+            claims = brokers_claim_messages and session.workload_type == "session"
+            if first and message_deliveries is not None:
+                try:
+                    await message_deliveries.reopen(session_id, req_id, payload_hash)
+                except MessageDeliveryConflictError as exc:
+                    raise _conflict(exc) from exc
+            first = False
+            if session.status == SessionStatus.STOPPING:
+                # Its broker still answers, and takes the text down with it.
+                return await _not_delivered(
+                    SESSION_STOPPING_CODE,
+                    f"session {session_id} is stopping. Start it and send again with the "
+                    "same request_id.",
+                )
+
+            ws_url, connect_kwargs = _message_socket(request, session)
+            exchange = await exchange_message(
+                connect,
+                ws_url,
+                connect_kwargs,
+                frame,
+                grace_seconds=SEND_MESSAGE_ACK_GRACE_SECONDS,
+                deadline=deadline,
+            )
+            if exchange.not_sent is None:
+                break
+            starting = exchange.close_code == SESSION_STARTING_CLOSE_CODE or session.status in (
+                SessionStatus.STARTING,
+                SessionStatus.PROVISIONING,
+            )
+            if exchange.close_code != SESSION_DEAD_CLOSE_CODE and starting:
+                if loop.time() < deadline:
+                    await asyncio.sleep(SEND_MESSAGE_RETRY_SECONDS)
+                    continue
+                return await _not_delivered(
+                    SESSION_STARTING_CODE,
+                    f"the broker of session {session_id} was not up within "
+                    f"{message_broker_wait_seconds:g} s (message_broker_wait_seconds). Send "
+                    "it again with the same request_id.",
+                )
+            # The endpoint looked live (chat_endpoint set) but the broker is gone.
+            # Reconcile the row so its stale RUNNING/endpoint self-heals.
+            reconciled = await forge.reconcile_session(session_id)
+            return await _not_delivered(
+                SESSION_UNREACHABLE_CODE,
+                f"session {session_id} is no longer reachable; reconciled to "
+                f"{reconciled.status.value if reconciled else 'unknown'} ({exchange.not_sent})",
+            )
+
+        # INV-7: only the broker's own answer is "delivered", and only a message the broker
+        # recorded is "pending". No sign of it at all is a refusal, never a guess.
+        delivery = exchange.outcome
+        if message_deliveries is not None and (delivery is not None or exchange.taken):
+            # Brokers broadcast by request_id, so this can be about an earlier attempt or
+            # other content: a failure counts only when no claim says otherwise.
+            kind = delivery.get("type") if delivery is not None else None
+            if kind == "user_delivery_failed":
+                record = await _refused(str(delivery.get("error") or "delivery failed"))
+                if record is not None and record.status != "failed":
+                    return _recorded(record)
+            elif kind != "error":
+                try:
+                    await message_deliveries.get(session_id, req_id, payload_hash)
+                except MessageDeliveryConflictError as exc:
+                    raise _conflict(exc) from exc
+        if message_deliveries is not None and delivery is None and not exchange.taken:
+            if not claims:
+                raise _refusal(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    MESSAGE_UNCONFIRMED_CODE,
+                    f"Session {session_id} gave no sign of the message, and its broker keeps no "
+                    "delivery record: check the conversation before sending it again.",
+                )
+            now = await forge.get_session(session_id)
+            stopping = now is None or now.status not in (
+                SessionStatus.STARTING,
+                SessionStatus.PROVISIONING,
+                SessionStatus.RUNNING,
+            )
+            return await _not_delivered(
+                SESSION_STOPPING_CODE if stopping else MESSAGE_NOT_TAKEN_CODE,
+                f"session {session_id} "
+                + ("stopped before it took the message" if stopping else "did not take it in time")
+                + ". Send it again with the same request_id.",
             )
 
         if isinstance(delivery, dict) and delivery.get("type") == "error":
@@ -5427,12 +5555,12 @@ def create_router(
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=(
-                    "Session did not accept the message: "
+                    f"Session did not accept the message {req_id}: "
                     f"{delivery.get('error') or 'delivery failed'}"
                 ),
             )
 
-        # No ACK within the grace: the broker ACCEPTED the message and its retry loop
+        # No ACK within the grace: the broker RECORDED the message and its retry loop
         # is still driving delivery. This is NOT a confirmed send — report 202 pending
         # so the caller can tell it is in flight, not delivered (INV-7).
         if not isinstance(delivery, dict) or delivery.get("type") == "user_delivery_pending":

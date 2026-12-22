@@ -402,7 +402,9 @@ def _route_missing(response: httpx.Response) -> bool:
 
 #: A node's structured answer refusals (LEX-1932): passed through whole, so the app
 #: reads the first answer, the close, or that it must retry with the same request_id.
-_ANSWER_CODES = frozenset({"question_answered", "question_closed", "answer_not_delivered"})
+_ANSWER_CODES = frozenset(
+    {"question_answered", "question_closed", "answer_not_delivered", "answer_unconfirmed"}
+)
 
 
 def _answer_code(response: httpx.Response) -> str | None:
@@ -3432,7 +3434,8 @@ def create_volundr_router(
 
         The node's answer passes through as it is, its structured refusals included:
         ``question_answered`` / ``question_closed`` (409, with the first answer or the
-        close) and ``answer_not_delivered`` (recorded; retry with the same request_id)."""
+        close), ``answer_not_delivered`` (recorded; retry with the same request_id) and
+        ``answer_unconfirmed`` (recorded; its message says how to go on)."""
         instance = await _notification_target(request, principal)
         remote = await _request_remote(
             instance,

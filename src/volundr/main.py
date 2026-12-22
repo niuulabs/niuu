@@ -1723,6 +1723,10 @@ def create_app(
                 ),
                 # auth_mode 'none' (mini mode) is an explicit single development reader.
                 bookmark_dev_reader_allowed=settings.auth_mode == "none",
+                message_deliveries=PostgresMessageDelivery(pool),
+                # Local brokers always get Forge's address, without which none can claim.
+                brokers_claim_messages=pod_manager.runtime_backend == "process",
+                message_broker_wait_seconds=settings.message_broker_wait_seconds,
             )
             app.include_router(forge_router)
             app.include_router(

@@ -384,7 +384,8 @@ served on the read wire and the live event exactly as sent. The answer is an ord
 message to the asking session: `POST /sessions/{id}/messages` with a stable
 `request_id` (through the Guild facade, `?scope=local` pins the session's node): 200
 delivered, 202 pending, the same id with different content 409 (`request_id_conflict`;
-409 also when the pod is unreachable). Delivery is not resolution: the asking session confirms it later with
+409 also when it was not delivered because the session is starting, stopping or unreachable:
+`x-forge-error-code` says which, and the same `request_id` may be sent again). Delivery is not resolution: the asking session confirms it later with
 `about_question` (`resolved`).
 
 **One answer for every device (LEX-1932).** A client that knows the route answers through
@@ -401,6 +402,7 @@ kept as sent. The node that recorded the question keeps its state (migration 000
 | A different answer | `409 {detail: {code: "question_answered", question}}`; `question` carries the first answer and `answered_by: {device_id, device_label}`. Nothing is delivered. |
 | Resolved or withdrawn | `409 {detail: {code: "question_closed", question}}` (`question` null when the notice was resolved by hand, e.g. by an older client). |
 | Recorded, not delivered | The delivery status with `detail.code: "answer_not_delivered"`; retry with the same `request_id`. |
+| Recorded, delivery unconfirmed | `503` with `detail.code: "answer_unconfirmed"`: the session's broker may have it. `detail.message` says whether to check the conversation first (a broker that keeps no delivery record) or to retry with the same `request_id` (Forge could not record the outcome). |
 | Not a question, or a runtime question | 422 (a runtime question is answered on the session socket). |
 
 `question` is `{ref, notification_id, state, answered_by, at, answer}`. The asking session's

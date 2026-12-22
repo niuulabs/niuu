@@ -982,6 +982,8 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             "model receives with that, so say why, not who, in the content. "
             "Reuse the same request_id when retrying so it is never delivered twice (one "
             "is generated and returned if you omit it); check delivery with message_status. "
+            "A 409 'not delivered' means exactly that: the session is starting, stopping or "
+            "unreachable, and the same request_id may be sent again. "
             "Who you can reach: any session of your owner on your own Forge node; on "
             "another node of your Guild, only your parent session and the sessions of your "
             "own project (your node relays it). Anything else is refused with the reason; "
