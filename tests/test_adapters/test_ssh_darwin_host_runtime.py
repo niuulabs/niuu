@@ -953,8 +953,16 @@ async def test_a_session_of_an_earlier_release_is_started_again_with_this_ones_b
 
     started = _calls(release)[-1]
     assert _program(started) == release._python(programs.START)
-    sidecars = [item["name"] for item in json.loads(started.kwargs["data"])["sidecars"]]
+    placed = json.loads(started.kwargs["data"])
+    sidecars = [item["name"] for item in placed["sidecars"]]
     assert sidecars == ["openbao-agent", "niuu-guest-agent"]
+    # Skuld and the agents it starts are this release's too, not only what launches them.
+    root = f"/var/lib/niuu/host-bundles/{'e' * 64}"
+    assert placed["environment"]["NIUU_SKULD_PYTHON"] == f"{root}/libexec/python"
+    path = placed["environment"]["PATH"].split(":")
+    assert path[0] == f"{root}/bin"
+    assert path[-1] == f"{root}/fallback"
+    assert DIGEST not in json.dumps(placed["environment"])
 
 
 async def test_a_stop_whose_bundle_cannot_be_fetched_raises_and_leaves_the_slot(mac):

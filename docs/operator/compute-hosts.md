@@ -725,7 +725,9 @@ tmux (built from source, for the interactive Claude transport), OpenBao's agent 
 every download pinned by SHA-256. Forge fetches it onto the Mac
 with an anonymous registry pull, checks both digests, and unpacks it once per digest
 under `/var/lib/niuu/host-bundles`; it removes older ones when no session runs. The
-bundle is about 1 GB.
+bundle is about 1 GB. Every start runs Skuld and the agent CLIs from this release's bundle, a
+session started again in place after a release (or a restart of the Mac) included; a session
+that keeps running keeps the bundle it started with.
 
 **A session**, step by step (slot 0; slot `n` with shared slots has `n` in each name):
 

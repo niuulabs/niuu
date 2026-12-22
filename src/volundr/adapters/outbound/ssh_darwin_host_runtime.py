@@ -369,6 +369,14 @@ class SshDarwinHostRuntime(HostModeRuntime):
             [f"{bundle}/bin", *(nix if self._nix else []), _SYSTEM_PATH, f"{bundle}/fallback"]
         )
 
+    def _bundle_environment(self) -> dict[str, str]:
+        """What the session's environment names inside the bundle."""
+        return {
+            "PATH": self._session_path(),
+            # The bundle's Python with the bundle's packages (its libexec wrapper).
+            "NIUU_SKULD_PYTHON": f"{self._bundle_root}/libexec/python",
+        }
+
     def _shape_launch(self, session: Session, launch: dict) -> dict:
         self._require_native(launch)
         return {**launch, "environment": self._mac_environment(session, launch["environment"])}
@@ -388,12 +396,10 @@ class SshDarwinHostRuntime(HostModeRuntime):
         """The container session's environment, for a session on the Mac itself."""
         updated = {
             **environment,
-            "PATH": self._session_path(),
+            **self._bundle_environment(),
             "SHELL": "/bin/zsh",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
-            # The bundle's Python with the bundle's packages (its libexec wrapper).
-            "NIUU_SKULD_PYTHON": f"{self._bundle_root}/libexec/python",
         }
         if self._nix:
             updated.update(
@@ -669,9 +675,11 @@ class SshDarwinHostRuntime(HostModeRuntime):
             **{mount["target"]: mount["source"] for mount in session_mounts},
             **layout.session_places(),
         }
+        # This release's bundle, as on Linux: a session started again after a release has a
+        # launch naming the bundle it was made with, and would run that one's Skuld forever.
         environment = {
             key: self._callbacks(layout, translate(value, places))
-            for key, value in placed["environment"].items()
+            for key, value in {**placed["environment"], **self._bundle_environment()}.items()
         }
         environment["SKULD__SESSION__SYSTEM_PROMPT"] = environment.get(
             "SKULD__SESSION__SYSTEM_PROMPT", ""
