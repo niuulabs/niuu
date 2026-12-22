@@ -85,6 +85,47 @@ async def test_failed_and_delivered_settlement_are_monotonic(isolated_pool):
     assert (await repo.get(sid, "r")).status == "failed"
 
 
+async def test_a_lifted_refusal_has_one_next_owner(isolated_pool):
+    sid = await seed_claims(isolated_pool)
+    repo = PostgresMessageDelivery(isolated_pool)
+    for n in range(20):
+        request = f"lifted-{n}"
+        await repo.refuse(sid, request, "a" * 64, "starting")
+        await repo.reopen(sid, request, "a" * 64)
+        first, second, refused = await asyncio.gather(
+            repo.claim(sid, request, "a" * 64, uuid4()),
+            repo.claim(sid, request, "a" * 64, uuid4()),
+            repo.refuse(sid, request, "a" * 64, "stopping"),
+        )
+        assert first.claimed + second.claimed + (refused is None) == 1
+
+
+async def test_a_refusal_and_a_late_claim_have_one_winner(isolated_pool):
+    """Forge says "not delivered" and a broker dispatches: never both, whoever is first."""
+    sid = await seed_claims(isolated_pool)
+    repo = PostgresMessageDelivery(isolated_pool)
+    for n in range(20):
+        request = f"race-{n}"
+        refused, claimed = await asyncio.gather(
+            repo.refuse(sid, request, "a" * 64, "starting"),
+            repo.claim(sid, request, "a" * 64, uuid4()),
+        )
+        assert (refused is None) is not claimed.claimed
+    await repo.refuse(sid, "again", "a" * 64, "starting")
+    assert (await repo.get(sid, "again")).status == "failed"
+    with pytest.raises(MessageDeliveryConflictError):
+        await repo.reopen(sid, "again", "b" * 64)
+    await repo.reopen(sid, "again", "a" * 64)
+    # Lifted: nobody has it, it still belongs to its content, and one broker takes it.
+    assert await repo.get(sid, "again") is None
+    with pytest.raises(MessageDeliveryConflictError):
+        await repo.claim(sid, "again", "b" * 64, uuid4())
+    token = uuid4()
+    assert (await repo.claim(sid, "again", "a" * 64, token)).claimed
+    await repo.reopen(sid, "again", "a" * 64)
+    assert (await repo.claim(sid, "again", "a" * 64, token)).claimed
+
+
 async def test_migration_failure_rolls_back_ddl_and_ledger(isolated_pool, tmp_path):
     first = tmp_path / "000001_ok.up.sql"
     bad = tmp_path / "000002_bad.up.sql"
