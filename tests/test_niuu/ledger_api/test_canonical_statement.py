@@ -28,7 +28,7 @@ ASK = {
     "item_id": "I-1",
     "item_title": "Ship the change",
     "dependents": [{"item_id": "I-2", "title": "Deploy", "options": ["yes"]}],
-    "owner": "person:alex",
+    "decider": "person:alex",
     "tenant": "home",
     "revision": 2,
     "asking_agent": "agent:steve",

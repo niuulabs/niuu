@@ -2,7 +2,7 @@
 
 The same reads as the suite's ``--read-only`` profile, cut to what a service runs on every
 start: discovery (a ledger-api/1 document whose rest_base is on the configured origin),
-``whoami`` for its credential, every view for the owner, and one feed page, each answer
+``whoami`` for its credential, every view for one person, and one feed page, each answer
 checked against the contract. It writes nothing. Any failure raises: a Ledger that fails it
 is a configuration error, never a silent fallback.
 """
@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from niuu.ledger_api import contract
 from niuu.ledger_api.client import CHECK_PAGE, LedgerClient, discover, rest_base_of
 
-VIEWS = ("ready", "needs_followup", "waiting", "awaiting_owner")
+VIEWS = ("ready", "needs_followup", "waiting", "awaiting_decider")
 
 
 class LedgerStartCheckError(RuntimeError):
@@ -32,8 +32,8 @@ class StartCheckResult:
     capabilities: tuple[str, ...] = field(default_factory=tuple)
 
 
-def check_ledger(*, url: str, token: str, owner: str, timeout_s: float) -> StartCheckResult:
-    """Run the start check against ``url`` with ``token``, reading ``owner``'s views."""
+def check_ledger(*, url: str, token: str, principal: str, timeout_s: float) -> StartCheckResult:
+    """Run the start check against ``url`` with ``token``, reading ``principal``'s views."""
     response, document = discover(url, timeout_s)
     if response.status_code != 200 or not isinstance(document, dict):
         raise LedgerStartCheckError(
@@ -53,9 +53,14 @@ def check_ledger(*, url: str, token: str, owner: str, timeout_s: float) -> Start
         who = client.call("whoami", {})
         if not who.ok:
             raise LedgerStartCheckError(f"whoami refused the credential: {who.describe()}")
+        misplaced = contract.misplaced_roles(who.result["principal"], who.result["roles"])
+        if misplaced:
+            raise LedgerStartCheckError(
+                f"{who.result['principal']} holds {', '.join(misplaced)}: no agent or session may"
+            )
         page = min(CHECK_PAGE, document["limits"]["max_page"])
         for view in VIEWS:
-            reply = client.call("view", {"name": view, "owner": owner, "limit": page})
+            reply = client.call("view", {"name": view, "principal": principal, "limit": page})
             if not reply.ok:
                 raise LedgerStartCheckError(f"view {view} failed: {reply.describe()}")
         feed = client.call("feed", {"limit": page})

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
@@ -160,6 +161,16 @@ UNIVERSAL_ERRORS = (
     "internal",
     "unavailable",
 )
+
+
+#: Principals that work for people, and the roles that decide or steer for them.
+_WORKERS = ("agent:", "session:")
+_PEOPLES_ROLES = frozenset({"owner", "steward", "answer_authority"})
+
+
+def misplaced_roles(principal: str, roles: Iterable[str]) -> list[str]:
+    """The roles a credential of this principal may never hold (an agent's or a session's)."""
+    return sorted(_PEOPLES_ROLES & set(roles)) if principal.startswith(_WORKERS) else []
 
 
 #: Discovery's capability naming a call whose writes this Ledger protects beyond 1.0's list.

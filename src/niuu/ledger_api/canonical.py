@@ -28,7 +28,7 @@ DIGEST_ASK_FIELDS = (
     "dependents",
     "ask_id",
     "revision",
-    "owner",
+    "decider",
     "tenant",
     "asking_agent",
     "recipient",

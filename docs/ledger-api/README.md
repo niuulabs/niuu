@@ -18,17 +18,18 @@ Related pages: [versioning](versioning.md) · [discovery](discovery.md) · [capa
 
 1. **Items of every kind**, each under a **scoped producer key**: a producer's key is unique for that producer only;
    writing the same key with the same content again returns the same item.
-2. **An ask** on an item, at most one per item: an immutable **owner** (the person who answers), options with stable
+2. **An ask** on an item, at most one per item: an immutable **decider** (the person who answers), options with stable
    ids, at most one recommended, each option's **next step**, the **asking agent** (from its credential, never from
    input), the **recipient**, an optional **default** with terms, an **ask revision** and a **terms digest**.
-3. **Answers** only from an **answer authority**, as a **signed statement** covering owner, tenant, item, ask, ask
+3. **Answers** only from an **answer authority**, as a **signed statement** covering decider, tenant, item, ask, ask
    revision, digest, the complete answer (options and any free text), its basis (explicit or default) and request id.
    Accepted only while the ask is open, current and **Ready**; **one acceptance per ask revision**, transactionally; the
    acceptance and its delivery obligation are written together.
 4. **Dependencies on the accepted option**: a hard dependency on an item that carries an ask is a **conditional edge**;
    it is released only by an accepted answer that chose a permitting option.
 5. **Delivery** obligations with receipts, an exclusive **recipient claim**, an explicit outcome and reconciliation.
-6. **Owner-scoped neutral views**: `ready`, `needs_followup`, `waiting`, `awaiting_owner`.
+6. **Neutral views of one principal**: `ready` and `waiting` for the work it owns, `awaiting_decider` and
+   `needs_followup` for the asks it decides.
 7. **An ordered feed** of every change.
 8. **Evidence kept**: a copy, or a durable pointer pinned to the cited version; evidence that cannot be kept refuses
    the write.
@@ -60,13 +61,20 @@ and one or more **roles**; `whoami` shows them. A credential may be read-only: a
 
 | Role | May |
 |---|---|
-| `agent` | create and update items, add edges, open its asks, revise and withdraw them while open, claim and acknowledge receipts addressed to it, read |
-| `owner` | what an agent may, **on items it owns only** (anything else is `forbidden`), plus the protected steps: close protected items, remove conditional edges, add one onto an answered ask, change the title of a dependent of one or of an answered approval, withdraw or revise any ask it owns, answered ones included. An owner does **not** call `answer`: its answers reach the Ledger through an answer authority |
-| `answer_authority` | `answer`, `default_permit`, and the protected steps on behalf of the owner (close, edge removal, an edge onto an answered ask, the title of a dependent of one or of an answered approval, revise, withdraw) |
+| `agent` | create items for any owner, update them and hand them over, close them, add edges, open asks, revise and withdraw its own asks while open, claim and acknowledge receipts addressed to it, read |
+| `owner` | a person: what an agent may, **on items they own only** (anything else is `forbidden`) |
+| `steward` | a person who steers **every item of the tenant**: create, retitle, hand over, block and unblock, close, also an item under somebody else's ask. A steward is no decider |
+| `answer_authority` | `answer`, `default_permit`, and every protected step, for any decider of its tenant |
 | `dispatcher` | `delivery_record`, `delivery_list` for every recipient |
 
-A credential with the `agent` role never also holds `owner`, `answer_authority` or `dispatcher`: an agent never passes as
-an owner, whatever an item's fields say.
+A person's credential (`owner` or `steward`) may also take the **protected steps** of an ask **its principal decides**,
+whoever owns the items: close them, remove a conditional edge, add one onto the answered ask, change a protected title,
+withdraw the ask while it is open, revise it also once answered. It does **not** call `answer`: a decider's answers reach the Ledger
+through an answer authority.
+
+A credential with the `agent` role never also holds `owner`, `steward`, `answer_authority` or `dispatcher`: an agent
+never decides, whatever an item's fields say. A credential whose principal is an `agent:` or a `session:` never holds
+`owner`, `steward` or `answer_authority` either, whatever its other roles.
 
 When a credential is bound to one session (an agent's Forge session credential; `whoami` shows `session`), every
 `session` it sends in a claim or acknowledgement must be that one (`forbidden` otherwise). A credential not bound to a
@@ -75,18 +83,19 @@ credentials to sessions (in Lexi, through Forge's launch binding).
 
 Reads (`item_get`, `ask_get`, `evidence_get`, `feed`) are tenant-wide by default, and a credential may have a narrower
 scope: what lies outside it answers `not_found` and is left out of lists, views and the feed, so a reader never takes
-a gap for an error (1.x adds how `whoami` describes a scope). Views are owner-scoped. An id from another tenant is
-`not_found`. Private evidence is the implementation's to protect (for example by keeping only a pointer).
+a gap for an error (1.x adds how `whoami` describes a scope). A scope names principals: an item is in it when the
+scope holds the item's owner or the decider of its ask, and so are its events and receipts. An id from another tenant
+is `not_found`. Private evidence is the implementation's to protect (for example by keeping only a pointer).
 
 ## Every path, not just these calls
 
 The safeguards are invariants of the Ledger, not of these calls. An implementation that serves other calls besides
 `ledger-api/1` (its own native contract, an admin tool, a UI) must enforce them on every write and read path, whatever
-its feature switches say: no other path may record an answer to an ask, accept an explicit answer from anything but an
-answer authority, close a protected item, remove a conditional edge, add one onto an answered ask, change the title of
-a dependent of an answered ask or of an answered approval, add a plain dependency onto an item with an ask, or release
-a dependent otherwise. The suite tests `ledger-api/1` only; an implementation proves its other paths with its own
-adversarial tests.
+its feature switches say: no other path may record an answer to an ask, move an ask to another decider, accept an
+explicit answer from anything but an answer authority, close a protected item, remove a conditional edge, add one onto
+an answered ask, change the title of a dependent of an answered ask or of an answered approval, add a plain dependency
+onto an item with an ask, or release a dependent otherwise. The suite tests `ledger-api/1` only; an implementation
+proves its other paths with its own adversarial tests.
 
 ## Writes, request ids and unknown outcomes
 
@@ -106,22 +115,33 @@ and whitespace do not matter.
 
 ## Items
 
-An item has a tenant, an owner, a kind, a title, an optional body, a state (`open`, `done`, `dropped`), an **item
+An item has a tenant, an owner, a kind, a title, a reason, an optional body, a state (`open`, `done`, `dropped`), an **item
 revision** (bumped by any change to it) and its producer (`principal` and `key`). The core kinds are `task`,
 `decision`, `approval` and `waiting`; discovery lists any others. An implementation may keep more on an item (its own
 layer); nothing here requires it.
 
-An item's **owner** is the **person** the work is for: who sees it in their views and answers its asks. It is never the
-agent or session carrying the work out. `item_create` names the owner; naming an agent (a principal in the `agent:`
-namespace, or one with the `agent` role) is `validation_failed`. A protected step needs a credential with the `owner`
-role whose principal is that owner, or an answer authority. Who carries the work out is not in 1.0: an implementation
-keeps it as its own data on the item, never in `owner`. 1.x plans an optional `assignee`.
+An item's **reason** says in one line why it exists: 1 to 500 characters, not only spaces. `item_create` requires it; a
+missing or blank one is `validation_failed`, with a message that says what to send. `"n/a"` is valid where the title says
+it all. It is the reason given at creation and never changes, neither by `item_update` nor by a hand-over. It is part of
+the content a producer key names: the same key with another reason is `producer_key_conflict`. An item from before reasons
+were asked for shows none, and a Ledger never makes one up. One from before 1.0 may be longer, up to 2,000 characters: it
+is shown whole, never cut. One line is the advice; a line break is not refused.
+
+An item's **owner** is whoever is responsible for it: a **person, an agent or a session**. `item_create` names the owner,
+and an agent may file work for another agent, which finds it in its `ready` view. `item_update {owner}` hands an open item
+over. Anyone who may update the item may do that (a decider who only takes a protected
+step on somebody else's item changes the title and nothing with it). The Ledger takes the principal as given and does
+not check that it exists: owning gives no rights.  the feed carries one `item.reassigned` with `by`, `from_owner` and
+`owner` (and an `item.updated` only when the title or body changed too). **Owning an item gives no say over its ask**: who
+answers is the ask's **decider**, who stays the same whoever the item goes to. Handing an item over while its ask is open
+makes no new ask revision: the owner is not part of what is approved, the `recipient` is, and it stays.
 
 **Ready**: an item is Ready when it is open and every one of its dependencies is met.
 
-`item_close` closes an item `done` or `dropped`. It is **protected** — only the owner or an answer authority — when the
-item carries an open ask, or is either end of a conditional edge, **whatever the state of that edge's ask** (open,
-answered, withdrawn). A protected step by an agent is `protected`.
+`item_close` closes an item `done` or `dropped`. It is **protected** — only the decider of the ask concerned, a
+steward or an answer authority — when the item carries an open ask, or is either end of a conditional edge, **whatever
+the state of that edge's ask** (open, answered, withdrawn). A protected step by anyone else is `protected`. **Closing
+never counts as an answer**: its conditional edges stay as they are, whoever closes it.
 
 ## Edges
 
@@ -137,15 +157,15 @@ with another condition it is `validation_failed`. Its state:
 - `blocked` when the ask was withdrawn, or the current revision's acceptance chose none of `options`. Closing `to`
   never releases it.
 
-While not met, a conditional edge follows the ask: a **withdrawn** ask's edges stay blocked for good (only the owner
-or an answer authority can clear them, by removing the edge); a **rejected** ask's edges stay blocked until the owner
+While not met, a conditional edge follows the ask: a **withdrawn** ask's edges stay blocked for good (only the decider
+or an answer authority can clear them, by removing the edge); a **rejected** ask's edges stay blocked until the decider
 or an answer authority revises the ask (an agent cannot reopen an answered ask), which turns them back to `pending`.
-Adding a conditional edge onto an **answered** ask is protected: only the owner or an answer authority may hang new
-work on an answer the owner already gave (an agent files follow-up work as new items instead). Such an edge takes its
-state from that acceptance at once: `met` if it permits, `blocked` if not. The answered revision's `dependents` and
-digest stay as the owner saw them.
+Adding a conditional edge onto an **answered** ask is protected: only the decider or an answer authority may hang new
+work on an answer the decider already gave (an agent files follow-up work as new items instead). Such an edge takes
+its state from that acceptance at once: `met` if it permits, `blocked` if not. The answered revision's `dependents`
+and digest stay as the decider saw them.
 
-Rules that keep agents from answering for the owner by other means:
+Rules that keep agents from answering for the decider by other means:
 
 - a dependency on an item that carries an ask (open, answered or withdrawn) **must** be conditional: a plain
   `edge_add` onto it is `conditional_edge_required`, whatever the ask's state;
@@ -153,34 +173,34 @@ Rules that keep agents from answering for the owner by other means:
 - removing a conditional edge is protected, whatever the ask's state;
 - closing either end of a conditional edge is protected, whatever the ask's state;
 - changing the **title** of an item with a conditional edge onto an **answered** ask is protected, whether the answer
-  released the item or blocked it: the title is what the owner was shown. Its body stays free to edit: the body is not
-  in the digest and was not shown to the owner. While the ask is open a new title is a new revision instead (see
+  released the item or blocked it: the title is what the decider was shown. Its body stays free to edit: the body is not
+  in the digest and was not shown to the decider. While the ask is open a new title is a new revision instead (see
   "Consequences before the tap"). Status and progress belong in the body, never in the title.
   An item of kind `approval` keeps its own title the same way once its ask is answered, whatever the answer: what was
-  approved or refused must not turn into something else. Its body stays free after the answer, although the owner
+  approved or refused must not turn into something else. Its body stays free after the answer, although the decider
   could read it. On purpose, the title of an asked item of any other kind stays free after the answer ("Decide how to
-  get there" becomes "Book the car"): the answered revision keeps the title the owner saw. An implementation may
+  get there" becomes "Book the car"): the answered revision keeps the title the decider saw. An implementation may
   protect kinds it adds; unless it says so, they count as `decision`.
   **Whoever acts on an answer acts on the answered revision: its title, question, terms and chosen option. The item's
   current body, or a later edit of anything else, never widens what was approved.** If the body names something the
   approval depends on, the asker puts it in the question before asking.
-  **Known limit:** an agent cannot take private words out of a protected title; the item's owner or an answer authority
-  does, and the answered ask still shows the title the owner saw. 1.0 has no redaction. Planned for 1.x, as an
+  **Known limit:** an agent cannot take private words out of a protected title; the ask's decider or an answer authority
+  does, and the answered ask still shows the title the decider saw. 1.0 has no redaction. Planned for 1.x, as an
   addition: a call that replaces a title with one fixed neutral text, never free text, while the answered revision and
   its digest keep the original;
-- "the owner" of a protected step is the owner of the item it changes: the closed or retitled item; the dependent
-  (`from`) item of a removed edge; for an edge added onto an answered ask, both the dependent item's and the ask's. An
-  answer authority may take the step for any owner of its tenant;
+- a protected step belongs to the **decider of the ask concerned** or an answer authority, never to the item's owner as
+  such, agent or person. When a step concerns several asks (closing an item with edges onto two), a person must be the
+  decider of each. A steward may close, and nothing else of this list;
 - a Ledger may refuse an agent more writes as `protected` than 1.0 lists, if its discovery declares the capability
   `protects.{call}` for each such call ([capabilities.md](capabilities.md));
 - an edge that would close a cycle is `dependency_cycle`.
 
-Closing an item that carries an open ask (by the owner or an authority) leaves the ask as it is; it can no longer be
-answered because the item is not Ready, and its conditional edges stay pending.
+Closing an item that carries an open ask leaves the ask as it is; it can no longer be answered because the item is not
+Ready, and its conditional edges stay pending.
 
 ## Asks
 
-`ask_open {item_id, terms, evidence?}` opens the item's one ask at revision 1. The terms
+`ask_open {item_id, decider?, terms, evidence?}` opens the item's one ask at revision 1. The terms
 ([`AskTerms`](../../contracts/ledger-api/v1/schemas/ledger-api.schema.json)):
 
 - `question`; `options` (0–16, stable ids unique in the ask, labels unique, at most one `recommended`, each with its
@@ -193,31 +213,45 @@ answered because the item is not Ready, and its conditional edges stay pending.
 
 A `default` on an ask whose text is `required` is `validation_failed` (it could never apply).
 
-The **owner** is the item's owner, fixed for the ask's life. The **asking agent** is the principal of the credential
-that opened it. Evidence cited is kept before the ask exists; if any cannot be kept, nothing is written
-(`evidence_not_kept`). The ask returns its terms exactly as written (equal in canonical form), so the digest a client
-recomputes is the digest the Ledger signed off.
+The **decider** is the person who answers, fixed for the ask's life, revisions included. `ask_open` may name one;
+without `decider` it is the tenant's default, which the Ledger's configuration sets and `whoami` shows as
+`default_decider`. An agent, or anybody the Ledger does not know as a person of this tenant, is `validation_failed`,
+and so is an ask that names nobody where no default is configured. The decider is in the digest and in the signed
+statement, and a client shows it on the card. The **asking agent** is the principal of the credential that opened it.
+Evidence cited is kept before the ask exists; if any cannot be kept, nothing is written (`evidence_not_kept`). The ask
+returns its terms exactly as written (equal in canonical form), so the digest a client recomputes is the digest the
+Ledger signed off.
 
 `ask_revise {ask_id, if_revision, terms}` writes revision `n+1` with a new digest: by the asking agent while the ask is
-open, by the owner or an answer authority at any time (`forbidden` otherwise). `if_revision` must be the current
+open, by the decider or an answer authority at any time (`forbidden` otherwise). `if_revision` must be the current
 revision (`ask_stale` otherwise). Evidence cited on a revision replaces the earlier revision's (which stays kept). An
 option that a conditional edge not yet met names keeps its id, label, description and next step: changing or removing
 it is `option_in_use` (add a new option instead), so a dependent is never released by an option whose meaning
-changed. An `answered` ask goes back to `open` (this is how the owner changes their mind); its acceptances stay in history; work already released is not recalled; every
+changed. An `answered` ask goes back to `open` (this is how the decider changes their mind); its acceptances stay in history; work already released is not recalled; every
 outstanding receipt of earlier revisions (`pending`, `sent`, `unknown`, `claimed`) becomes `superseded` **in the same
 commit**, and later claims or acknowledgements on them are refused (`receipt_superseded`). The default permission is
-reset: the owner permits defaults per revision.
+reset: the decider permits defaults per revision.
 
-`ask_withdraw` (asking agent, owner or answer authority) ends an open ask: later answers are `ask_closed`, and its
+`ask_withdraw` (asking agent, decider or answer authority) ends an open ask: later answers are `ask_closed`, and its
 conditional edges become `blocked`. A withdrawn ask cannot be revised or reopened. An answered ask cannot be withdrawn
 (`ask_answered`); revise it instead.
 
-**Consequences before the tap.** While an ask is open, anything that changes what the owner is shown — a conditional
+**What an ask holds back.** An ask gates the items with a **conditional edge of their own** onto it, and nothing else:
+not the asked item itself, nor work that waits on a gated item only through a plain edge. So work that needs an
+approval is an item of its own with a conditional edge onto the ask. An open item of kind `approval` is never in
+`ready`, but an item of another kind comes back there once its own ask is answered (whatever the answer) or withdrawn:
+whoever takes it from `ready` looks at its `ask_state` and reads the ask first. A refusal or a withdrawal permits
+nothing.
+
+The **asker** (the principal that opened the ask) keeps the right to revise and withdraw it while it is open, also when
+the item has gone to somebody else.
+
+**Consequences before the tap.** While an ask is open, anything that changes what the decider is shown — a conditional
 edge added onto it or removed from it, the asked item's title or body, or a dependent item's title (not its body,
 which the ask does not show) — writes a new ask revision with the same terms and evidence (an `ask.revised` event; the
 default permission resets and a relative default counts again from the new `revised_at`). A tap on the earlier card is
 then `ask_stale`. The ask shows `item_title` and `dependents` (every conditional edge on it: which item, by id and
-title, each option releases). After the acceptance the ask keeps the titles the owner saw, and protects the titles of
+title, each option releases). After the acceptance the ask keeps the titles the decider saw, and protects the titles of
 its dependents and of an approval.
 
 ### The terms digest
@@ -225,7 +259,7 @@ its dependents and of an approval.
 `digest = "sha256:" + hex(sha256(canonical(T)))` where `T` is the object
 
 ```
-{ "item_id", "item_title", "dependents", "ask_id", "revision", "owner", "tenant", "asking_agent", "recipient",
+{ "item_id", "item_title", "dependents", "ask_id", "revision", "decider", "tenant", "asking_agent", "recipient",
   …every member of the ask's "terms" except "recipient"…, "evidence": [evidence_id, …] }
 ```
 
@@ -234,11 +268,11 @@ in the ask's order, each option exactly as stored (absent fields absent), `recip
 (`{item_id, title, options}`) sorted by item id, and `evidence` the kept evidence ids in citation order. Known-answer
 vectors are in [`vectors.json`](../../contracts/ledger-api/v1/vectors.json). Canonical JSON is defined in
 [answer-authority.md](answer-authority.md#canonical-json). Anyone holding the ask can recompute its digest, so a
-client can prove which terms the owner saw.
+client can prove which terms the decider saw.
 
 The digest is computed over the terms **as received**, members the reader does not know included: a term 1.x adds is under
-the owner's signature too (1.x never names one like another member of `T`). A client that meets a member it does not
-know in the terms, in an option or in the default shows the ask but **offers no answer**: the owner would sign something
+the decider's signature too (1.x never names one like another member of `T`). A client that meets a member it does not
+know in the terms, in an option or in the default shows the ask but **offers no answer**: the decider would sign something
 they were not shown.
 
 ## Answers
@@ -250,7 +284,7 @@ failing code:
 1. the caller is an answer authority whose principal is `statement.authority` — `not_answer_authority`;
 2. `request_id == statement.request_id`, the signature verifies with that authority's key (strict encoding), and
    `answer.options` is sorted with no repeats — `statement_invalid`;
-3. the ask `statement.ask_id` exists in the tenant — `not_found`; the statement's `tenant`, `owner` and `item_id` are
+3. the ask `statement.ask_id` exists in the tenant — `not_found`; the statement's `tenant`, `decider` and `item_id` are
    the ask's — `statement_invalid`;
 4. the request id: a stored result for it replays; another body is `request_id_reused`; the ask is not withdrawn —
    `ask_closed`;
@@ -266,7 +300,7 @@ failing code:
 
 Steps 4 to 9 and the write happen in **one transaction, serialised per ask** with every other answer, revision,
 withdrawal and `default_permit` of that ask: of any number of concurrent answers to one revision, exactly one is accepted. The write records
-the **acceptance** (with the statement and signature, kept as evidence of the owner's act), the **delivery obligation**
+the **acceptance** (with the statement and signature, kept as evidence of the decider's act), the **delivery obligation**
 (a receipt in state `pending` for the recipient), the ask's state `answered`, the conditional edges' new states, and
 feed events, together.
 
@@ -275,8 +309,8 @@ A signed answer lists its options **sorted** (by code point), so one choice has 
 ### Defaults and timers
 
 A default is applied only by an answer authority (in niuu, Forge's timer) through `answer` with `basis: default`, and
-only when the owner has permitted it with `default_permit {ask_id, ask_revision, digest, permitted}`, sent by an
-answer authority from the owner's act and bound to the exact revision and digest the owner saw (`ask_stale` otherwise,
+only when the decider has permitted it with `default_permit {ask_id, ask_revision, digest, permitted}`, sent by an
+answer authority from the decider's act and bound to the exact revision and digest the decider saw (`ask_stale` otherwise,
 so a permission landing after a revise permits nothing). It needs an open ask: on an answered or withdrawn one it is
 `ask_closed`, a revocation included. The Ledger re-checks permission, due time, the current revision's default option
 and the ask's state in the same serialised transaction, so a timer racing an explicit answer, a revision or a
@@ -313,22 +347,25 @@ pending ─sent→ sent ─claim→ claimed ─ack→ done | failed | declined
 - The claiming session acknowledges its explicit outcome (`delivery_ack`): `done`, `failed` or `declined`. Another
   session is `receipt_claimed`; no claim is `receipt_state`; a settled receipt takes no second outcome
   (`receipt_state`) and is not superseded by a later revision.
-- `delivery_list`: the dispatcher, answer authorities and owners see every receipt of the tenant (owners: of their
-  items); an agent sees only receipts addressed to it.
+- `delivery_list`: the dispatcher, answer authorities and stewards see every receipt of the tenant; a person who is
+  only an `owner` those of items they own, asks they decide and receipts addressed to them; an agent sees only
+  receipts addressed to it.
 
 The promise is "one answer, delivery tracked and reconciled", not "acted on exactly once".
 
 ## Views
 
-`view {name, owner}` returns open items of one owner. Owners may read only their own views (`forbidden`); other roles
-read any owner in their tenant.
+`view {name, principal}` returns open items. `ready` and `waiting` go by the items' **owner**, a person, an agent or a
+session, so an agent finds its own work; together they hold every open item of that owner, each in exactly one.
+`awaiting_decider` and `needs_followup` go by the asks' **decider**. A person who is only an `owner` reads their own views
+(`forbidden` otherwise); everybody else reads any principal's.
 
 | View | Items |
 |---|---|
-| `ready` | carrying an open ask, Ready: the only rows a client shows answer buttons on |
-| `waiting` | carrying an open ask that is not Ready, and items of kind `waiting` |
+| `ready` | work that nothing holds: Ready, no open ask, not of kind `waiting` or `approval`. **Not a sign of approval** (see Asks) |
+| `waiting` | everything else that is open: a dependency not met, an open ask, kind `waiting`, or kind `approval` whether its ask is open, answered or withdrawn: an approval is a question, never work |
+| `awaiting_decider` | carrying an open ask, Ready or not (what a voice client reads out). A client shows answer buttons only on rows whose item is Ready (`ready: true`) |
 | `needs_followup` | carrying an answered ask whose current receipt ended `failed` or `declined`, or is `unknown` |
-| `awaiting_owner` | carrying an open ask, Ready or not (what a voice client reads out) |
 
 Order: `needed_by` (absent last), then creation, then id. Pages: `limit` (at most discovery's `max_page`) and `after`
 (an opaque cursor from `next`). A cursor the Ledger did not issue is `validation_failed` (or `cursor_expired`),
@@ -345,6 +382,9 @@ events, in 1.0 (`edge.changed` is reserved); readers re-read the dependent items
 carry the dependent (`from`) item; `delivery.changed` carries the receipt and means a dispatcher's or recipient's step.
 The receipt an acceptance writes is announced by its `ask.answered` (which carries `receipt_id`), and the receipts a
 revision supersedes by its `ask.revised`; neither gets a `delivery.changed` of its own.
+
+A credential with a scope sees the events of the items in it at the time it reads; an item that comes or goes in between
+makes no other item's event skipped or repeated.
 
 Every event type of 1.0 carries an `item_id`. A type or a receipt cause added by 1.x may name another subject instead (a
 document, a project), so a reader checks the type or cause, and skips one it does not know, before it reads `item_id`.

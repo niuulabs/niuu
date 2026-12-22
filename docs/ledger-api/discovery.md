@@ -35,6 +35,6 @@ data. Schema: `#/$defs/Discovery` in `contracts/ledger-api/v1/schemas/ledger-api
 Forge's `ledger:` configuration names the discovery URL (and the credentials). At start Forge runs
 `niuu.ledger_api.startcheck.check_ledger` (no pytest needed): the document must be `ledger-api/1` and its `rest_base`
 on the configured origin (scheme, host and port: no credential is sent anywhere else), then `whoami`, every view for
-the owner and one feed page, each answer checked against the contract, with no write. A Ledger that fails is a fatal
+one person and one feed page, each answer checked against the contract, with no write. A Ledger that fails is a fatal
 configuration error for Forge's Ledger loop, never a silent fallback to today's cards (that is the `ledger.enabled`
 switch's job). `niuu ledger conformance --read-only` runs the same reads with the suite's fuller checks.

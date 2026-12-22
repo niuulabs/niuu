@@ -21,7 +21,7 @@
     {
       "name": "ledger_item_create",
       "call": "item_create",
-      "description": "Create an item of any kind, for the person who owns it (never an agent), under the caller's scoped producer key. The same key with the same content returns the item (created false); with other content it is refused.",
+      "description": "Create an item of any kind under the caller's scoped producer key. Its owner is whoever is responsible for it: a person, an agent (another one too) or a session. reason says in one line why the task exists (\"n/a\" is valid) and never changes. The same key with the same content returns the item (created false); with other content it is refused.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/item_create.input"
       },
@@ -51,7 +51,7 @@
     {
       "name": "ledger_item_update",
       "call": "item_update",
-      "description": "Change an open item's title or body, based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (owner or answer authority).",
+      "description": "Change an open item's title or body, or hand it to another owner (item.reassigned), based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (the ask's decider or an answer authority). A new owner has no say over the ask.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/item_update.input"
       },
@@ -66,7 +66,7 @@
     {
       "name": "ledger_item_close",
       "call": "item_close",
-      "description": "Close an item done or dropped. Protected (owner or answer authority only) when it carries an open ask or is either end of a conditional edge, whatever the ask's state.",
+      "description": "Close an item done or dropped. Protected (the ask's decider, a steward or an answer authority) when it carries an open ask or is either end of a conditional edge, whatever the ask's state. Closing never answers an ask: what waits on it stays blocked.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/item_close.input"
       },
@@ -81,7 +81,7 @@
     {
       "name": "ledger_edge_add",
       "call": "edge_add",
-      "description": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (owner or answer authority).",
+      "description": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (its decider or an answer authority).",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/edge_add.input"
       },
@@ -96,7 +96,7 @@
     {
       "name": "ledger_edge_remove",
       "call": "edge_remove",
-      "description": "Remove a dependency. Removing a conditional edge is protected (owner or answer authority only), whatever the ask's state.",
+      "description": "Remove a dependency. Removing a conditional edge is protected (the decider of its ask or an answer authority), whatever the ask's state.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/edge_remove.input"
       },
@@ -111,7 +111,7 @@
     {
       "name": "ledger_ask_open",
       "call": "ask_open",
-      "description": "Open the one ask of an item: question, options with stable ids and next steps, select, declared free text, recipient, optional default. Revision 1; the Ledger computes the digest and keeps the evidence.",
+      "description": "Open the one ask of an item, for the person who decides it (decider; absent: the tenant's default): question, options with stable ids and next steps, select, declared free text, recipient, optional default. Revision 1; the Ledger computes the digest and keeps the evidence.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/ask_open.input"
       },
@@ -126,7 +126,7 @@
     {
       "name": "ledger_ask_revise",
       "call": "ask_revise",
-      "description": "A new ask revision (new terms, new digest), by the asking agent, the owner or an answer authority. Options named by a conditional edge that is not yet met keep their id, label, description and next step (option_in_use). An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
+      "description": "A new ask revision (new terms, new digest), by the asking agent, the decider or an answer authority. The decider stays the same. Options named by a conditional edge that is not yet met keep their id, label, description and next step (option_in_use). An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/ask_revise.input"
       },
@@ -141,7 +141,7 @@
     {
       "name": "ledger_ask_withdraw",
       "call": "ask_withdraw",
-      "description": "Withdraw an open ask (asking agent, owner or answer authority). Later answers are refused; conditional dependents become blocked, never released.",
+      "description": "Withdraw an open ask (asking agent, decider or answer authority). Later answers are refused; conditional dependents become blocked, never released.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/ask_withdraw.input"
       },
@@ -216,7 +216,7 @@
     {
       "name": "ledger_view",
       "call": "view",
-      "description": "An owner-scoped neutral view: ready, needs_followup, waiting, awaiting_owner.",
+      "description": "A neutral view of one principal: ready (work it owns that can start) and waiting, by item owner; awaiting_decider and needs_followup, by the asks' decider.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/view.input"
       },

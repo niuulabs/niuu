@@ -61,7 +61,7 @@ def build_statement(
     return {
         "v": STATEMENT_VERSION,
         "authority": authority,
-        "owner": ask["owner"],
+        "decider": ask["decider"],
         "tenant": ask["tenant"],
         "item_id": ask["item_id"],
         "ask_id": ask["ask_id"],

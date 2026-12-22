@@ -13,7 +13,7 @@ from tests.test_niuu.ledger_api.conftest import TOKENS, Served
 def test_start_check_passes_and_writes_nothing(serve_ledger: Callable[..., Served]) -> None:
     served = serve_ledger()
     result = check_ledger(
-        url=served.url, token=TOKENS["authority"][0], owner="person:alex", timeout_s=5
+        url=served.url, token=TOKENS["authority"][0], principal="person:alex", timeout_s=5
     )
     assert result.version == "1.0" and result.principal == "authority:forge"
     assert "answer_authority" in result.roles
@@ -23,11 +23,13 @@ def test_start_check_passes_and_writes_nothing(serve_ledger: Callable[..., Serve
 def test_start_check_refuses(serve_ledger: Callable[..., Served]) -> None:
     served = serve_ledger()
     with pytest.raises(LedgerStartCheckError, match="whoami refused"):
-        check_ledger(url=served.url, token="nope", owner="person:alex", timeout_s=5)
+        check_ledger(url=served.url, token="nope", principal="person:alex", timeout_s=5)
     with pytest.raises(LedgerStartCheckError, match="view ready failed"):
-        check_ledger(url=served.url, token=TOKENS["owner"][0], owner="person:blake", timeout_s=5)
+        check_ledger(
+            url=served.url, token=TOKENS["owner"][0], principal="person:blake", timeout_s=5
+        )
     with pytest.raises(LedgerStartCheckError, match="no ledger-api discovery"):
-        check_ledger(url=served.url + "/elsewhere", token="t", owner="person:alex", timeout_s=5)
+        check_ledger(url=served.url + "/elsewhere", token="t", principal="person:alex", timeout_s=5)
 
 
 def test_start_check_refuses_a_foreign_rest_base(
@@ -41,9 +43,9 @@ def test_start_check_refuses_a_foreign_rest_base(
         bad = {**doc, "rest_base": rest_base}
         monkeypatch.setattr(startcheck, "discover", lambda url, t, d=bad: (response, d))
         with pytest.raises(LedgerStartCheckError, match="origin"):
-            check_ledger(url=served.url, token="t", owner="person:alex", timeout_s=5)
+            check_ledger(url=served.url, token="t", principal="person:alex", timeout_s=5)
     monkeypatch.setattr(
         startcheck, "discover", lambda url, t: (response, {**doc, "version": "2.0"})
     )
     with pytest.raises(LedgerStartCheckError, match="not ledger-api/1"):
-        check_ledger(url=served.url, token="t", owner="person:alex", timeout_s=5)
+        check_ledger(url=served.url, token="t", principal="person:alex", timeout_s=5)

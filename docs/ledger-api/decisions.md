@@ -7,53 +7,53 @@ addition or, where it would break a reader, by `2`.
 1. **Transport.** `POST {rest_base}/{call}` with an `{ok, result}` / `{ok: false, code, error}` envelope, the shape
    Lexi's Ledger already serves for its native calls, so the first implementation adds routes, not a new style.
    Discovery is unauthenticated; everything else takes one Bearer credential.
-2. **Roles on credentials.** `owner`, `agent`, `answer_authority`, `dispatcher` (plus read-only). Issuing credentials
+2. **Roles on credentials.** `owner`, `steward`, `agent`, `answer_authority`, `dispatcher` (plus read-only). Issuing credentials
    stays the implementation's business; `whoami` makes the result checkable.
-3. **No `answer` for owners.** An owner's answers always go through an answer authority (Forge for the app, voice for
-   calls), so every acceptance carries a signed statement. Owners keep the protected steps (close, edge removal,
+3. **No `answer` for people.** A decider's answers always go through an answer authority (Forge for the app, voice for
+   calls), so every acceptance carries a signed statement. Deciders keep the protected steps (close, edge removal,
    revise, withdraw).
 4. **Ed25519 and RFC 8785.** One signature scheme, one canonical form (floats excluded, none are carried). The
    statement carries no expiry: the request id and the ask revision answer replay, and no clock is trusted.
 5. **Answers as option-id sets plus optional text.** `select: one | many` and `text: none | optional | required`
    cover today's single, multi-select and free-text items; options are signed sorted.
-6. **One ask per item, immutable owner.** Re-asking is a new revision of the same ask; a withdrawn ask is final (a new
+6. **One ask per item, immutable decider.** Re-asking is a new revision of the same ask; a withdrawn ask is final (a new
    question is a new item).
 7. **Conditional edges.** A dependency on any item that carries an ask must be conditional; a met edge is never
-   recalled; an edge blocked by a withdrawal is cleared only by the owner or an authority removing it; one blocked by
-   a rejection also returns to pending when the owner or an authority revises the ask. Protection covers **both ends**
+   recalled; an edge blocked by a withdrawal is cleared only by its decider or an authority removing it; one blocked by
+   a rejection also returns to pending when the decider or an authority revises the ask. Protection covers **both ends**
    of a conditional edge and items with an open ask, whatever the ask's state.
 8. **Edges only by `edge_add`.** `item_create` takes no dependencies, so "conditional at capture too" is one rule in
    one call.
-9. **Defaults permitted per revision.** `default_permit` is an authority call recorded from an owner act; a revision
+9. **Defaults permitted per revision.** `default_permit` is an authority call recorded from an act of the decider; a revision
    resets it. Agent-wide default permission is left out of 1.0.
 10. **Delivery states.** `pending → sent → claimed → done | failed | declined`, with `unknown` and `released` for the
     dispatcher's reconciliation and `superseded` for re-asks. A claim may be taken before the dispatcher records the
     send. Settled receipts are never superseded.
 11. **Views.** `needs_followup` is delivery-based (an answered ask whose current receipt ended `failed` or `declined`,
-    or is `unknown`); it needs no review flag of its own. Agents and authorities may read any owner of their tenant;
-    owners only themselves.
+    or is `unknown`); it needs no review flag of its own. It goes by decider, like `awaiting_decider`;
+    `ready` and `waiting` go by item owner and split that owner's open items. Only a person who is no steward is held to
+    their own views.
 12. **Feed.** One ordered feed per tenant with a `generation` that changes on restore (Lexi's Ledger already has one).
 13. **Evidence.** Copies inline as base64 in 1.0 (bounded by `max_evidence_bytes`); pointers only for schemes the
     Ledger declares durable. No separate upload call.
 14. **Limits in discovery.** `max_options` at least 8 (today's Forge items carry up to 8 options), at most 16.
-15. **Errors.** One flat code table; refusals carry the current ask (`ask_stale`, `ask_answered`, `ask_closed`) so a
+15. **Errors.** One flat code table; `ask_stale` and `ask_answered` carry the current ask (`ask_closed` may) so a
     client can redraw without another read.
 16. **Not in 1.0:** adoption of orphaned asks (declared capability `adoption`, not tested), agent-wide defaults,
-    multiple tenants per credential, uploads, an `assignee` (the owner is the person the work is for, never the agent
-    doing it), receipt causes other than `answer`, redaction (a call that replaces a protected title with a fixed
+    multiple tenants per credential, uploads, receipt causes other than `answer`, redaction (a call that replaces a protected title with a fixed
     neutral text is planned for 1.x), MCP transport details beyond the tool list.
 17. **Consequences bound to the revision.** The digest covers the item title and the conditional dependents; while an
     ask is open, changing either writes a new revision. Options a pending dependent names keep their meaning across
-    revisions (`option_in_use`). Only the owner or an authority reopens an answered ask.
-18. **Permissions bound to terms.** `default_permit` names the revision and digest the owner saw.
+    revisions (`option_in_use`). Only the decider or an authority reopens an answered ask.
+18. **Permissions bound to terms.** `default_permit` names the revision and digest the decider saw.
 19. **Request ids bound to their call; retried claims re-checked.** A replay never authorises acting on a claim that
     is no longer held.
 20. **Sessions.** A claim's session is checked against the credential when the credential is bound to a session;
     otherwise it is the caller's own name for it. Lexi binds agent credentials to sessions through Forge.
 21. **Every path.** The safeguards bind an implementation's native calls too; the suite tests `ledger-api/1` only.
 22. **Forge's start check without pytest** (`niuu.ledger_api.startcheck`); pytest is needed only for the full suite.
-23. **Work hung on an answer.** After an acceptance, only the owner or an authority may add a conditional edge onto
-    the ask: the owner's answer never releases work the owner was not shown. Agents file follow-up work as new items.
+23. **Work hung on an answer.** After an acceptance, only the decider or an authority may add a conditional edge
+    onto the ask: an answer never releases work the decider was not shown. Agents file follow-up work as new items.
     For the same reason only they change the title of work that depends on an answered ask, or of an answered
     `approval`; bodies stay free, and so do the titles of answered items of other kinds.
 24. **Incomplete is not conformant.** A run with skipped checks exits 6, not 0.
@@ -64,6 +64,14 @@ addition or, where it would break a reader, by `2`.
     see less than its tenant; a Ledger may protect more writes than 1.0 lists if discovery says which calls; events
     and receipts may be about something else than an item; `needs_followup` names the delivery view, so `needs_review`
     stays free.
-27. **A complete run needs six credentials and one owner name** (owner, two agents, an authority with its signing key,
-    a dispatcher, a read-only one; `other_owner`), and a pointer target when the Ledger keeps pointers. A Ledger's
+27. **Owner and decider are two people's jobs.** An item belongs to whoever is responsible for it, a person, an agent or a
+    session, and agents file work for each other. An ask has its own decider, always a person, and every protected step
+    follows the decider: handing an item over never moves a say. An agent may still put an ask to a more lenient person;
+    the card and the digest show who. This replaced "an item's owner is the person the work is for" before 1.0 was built.
+28. **`steward`.** A person who steers every item of the tenant without deciding other people's asks. `owner` stays narrow
+    (a person on their own items): 1.x may widen it, not narrow it.
+29. **A reason for every item.** Whoever creates an item says in one line why, or `"n/a"`. Asking for it later would refuse
+    input that 1.0 accepted, so it is required from the start.
+30. **A complete run needs seven credentials and one more person's name** (owner, steward, two agents, an authority with
+    its signing key, a dispatcher, a read-only one; `other_owner`), and a pointer target when the Ledger keeps pointers. A Ledger's
     test instance provisions them; the suite never needs the Ledger's own secrets.

@@ -5,37 +5,81 @@ from __future__ import annotations
 from niuu.ledger_api.conformance.harness import Harness
 
 
-def test_ready_waiting_and_awaiting(ledger: Harness) -> None:
-    """A Ready open ask is in ready and awaiting_owner; a blocked one in waiting too."""
-    ready_item, _ = ledger.item_with_ask()
-    blocker = ledger.create_item(kind="task")
-    blocked_item = ledger.create_item()
-    ledger.agent.client.call(
-        "edge_add",
-        {
-            "request_id": ledger.rid("edge"),
-            "from": blocked_item["item_id"],
-            "to": blocker["item_id"],
-        },
-    ).result
-    ledger.open_ask(blocked_item["item_id"])
-    ready, waiting, awaiting = (ledger.view_ids(n) for n in ("ready", "waiting", "awaiting_owner"))
-    assert ready_item["item_id"] in ready and blocked_item["item_id"] not in ready
-    assert blocked_item["item_id"] in waiting and ready_item["item_id"] not in waiting
-    assert {ready_item["item_id"], blocked_item["item_id"]} <= set(awaiting)
+def _block(ledger: Harness, item: dict, blocker: dict) -> None:
+    body = {"request_id": ledger.rid("edge"), "from": item["item_id"], "to": blocker["item_id"]}
+    ledger.agent.client.call("edge_add", body).result
 
 
-def test_answered_ask_leaves_ready(ledger: Harness) -> None:
-    """Once answered, an ask is in neither ready nor awaiting_owner."""
-    item, ask = ledger.item_with_ask()
-    ledger.answer(ask, ["approve"]).result
-    assert item["item_id"] not in ledger.view_ids("ready")
-    assert item["item_id"] not in ledger.view_ids("awaiting_owner")
+def test_ready_and_waiting_split_an_owners_work(ledger: Harness) -> None:
+    """ready: work that can start; waiting: blocked, asked about, or of kind waiting or approval.
+    For an agent as for a person, every open item is in exactly one."""
+    for owner in (ledger.owner.principal, ledger.other_agent.principal):
+        free = ledger.create_item(kind="task", owner=owner)
+        blocked = ledger.create_item(kind="task", owner=owner)
+        _block(ledger, blocked, free)
+        waits = ledger.create_item(kind="waiting", owner=owner)
+        asked = ledger.create_item(owner=owner)
+        ask = ledger.open_ask(asked["item_id"])
+        closed = ledger.create_item(kind="task", owner=owner)
+        close = {"request_id": ledger.rid("close"), "item_id": closed["item_id"], "state": "done"}
+        ledger.agent.client.call("item_close", close).result
+        views = {n: ledger.view_ids(n, owner, by="agent") for n in ("ready", "waiting")}
+        assert closed["item_id"] not in views["ready"] + views["waiting"]
+        assert free["item_id"] in views["ready"]
+        assert {i["item_id"] for i in (blocked, waits, asked)} <= set(views["waiting"])
+        assert not set(views["ready"]) & set(views["waiting"])
+        assert ledger.answer(ask, ["approve"]).ok
+        assert asked["item_id"] in ledger.view_ids("ready", owner, by="agent")
+        assert asked["item_id"] not in ledger.view_ids("waiting", owner, by="agent")
+
+
+def test_an_approval_is_never_ready(ledger: Harness) -> None:
+    """An open approval is a question, not work: in waiting before its ask, after a yes, a no and a
+    withdrawal. The work behind its conditional edge is ready on the permitting option only."""
+    mine = ledger.agent.principal
+    for outcome in (None, "approve", "reject", "withdrawn"):
+        approval = ledger.create_item(kind="approval", owner=mine)
+        work = None
+        if outcome is not None:
+            ask = ledger.open_ask(approval["item_id"])
+            work = ledger.create_item(kind="task", owner=mine)
+            edge = {
+                "request_id": ledger.rid("edge"),
+                "from": work["item_id"],
+                "to": approval["item_id"],
+                "condition": {"ask_id": ask["ask_id"], "options": ["approve"]},
+            }
+            ledger.agent.client.call("edge_add", edge).result
+            assert work["item_id"] in ledger.view_ids("waiting", mine, by="agent")
+        if outcome == "withdrawn":
+            withdraw = {"request_id": ledger.rid("wd"), "ask_id": ask["ask_id"]}
+            ledger.agent.client.call("ask_withdraw", withdraw).result
+        elif outcome is not None:
+            assert ledger.answer(ledger.get_ask(ask["ask_id"]), [outcome]).ok
+        ready, waiting = (ledger.view_ids(n, mine, by="agent") for n in ("ready", "waiting"))
+        assert approval["item_id"] in waiting and approval["item_id"] not in ready, outcome
+        if work is not None:
+            assert (work["item_id"] in ready) is (outcome == "approve"), outcome
+            assert (work["item_id"] in waiting) is (outcome != "approve"), outcome
+
+
+def test_awaiting_goes_by_the_decider(ledger: Harness) -> None:
+    """An agent's item with an ask awaits the ask's decider, Ready or not, until answered."""
+    mine = ledger.agent.principal
+    asked, blocked = (ledger.create_item(owner=mine) for _ in range(2))
+    _block(ledger, blocked, ledger.create_item(kind="task"))
+    asks = [ledger.open_ask(i["item_id"]) for i in (asked, blocked)]
+    awaiting = ledger.view_ids("awaiting_decider")
+    assert {asked["item_id"], blocked["item_id"]} <= set(awaiting)
+    assert asked["item_id"] not in ledger.view_ids("awaiting_decider", mine, by="agent")
+    assert ledger.answer(asks[0], ["approve"]).ok
+    assert asked["item_id"] not in ledger.view_ids("awaiting_decider")
 
 
 def test_failed_delivery_needs_followup(ledger: Harness) -> None:
-    """An answered ask whose receipt ended failed is in needs_followup."""
-    item, ask = ledger.item_with_ask()
+    """An answered ask whose receipt ended failed is in its decider's needs_followup."""
+    item = ledger.create_item(owner=ledger.agent.principal)
+    ask = ledger.open_ask(item["item_id"])
     receipt = ledger.answer(ask, ["approve"]).result["receipt"]
     session = ledger.rid("session")
     ledger.agent.client.call(
@@ -56,60 +100,36 @@ def test_failed_delivery_needs_followup(ledger: Harness) -> None:
         },
     ).result
     assert item["item_id"] in ledger.view_ids("needs_followup")
+    mine = ledger.view_ids("needs_followup", ledger.agent.principal, by="agent")
+    assert item["item_id"] not in mine
 
 
-def test_views_are_owner_scoped(ledger: Harness) -> None:
-    """Another owner's asks never appear in this owner's views; an owner cannot read another's."""
-    theirs = ledger.create_item(owner=ledger.other_owner)
-    ledger.open_ask(theirs["item_id"])
-    for name in ("ready", "awaiting_owner"):
-        assert theirs["item_id"] not in ledger.view_ids(name)
-        assert theirs["item_id"] in ledger.view_ids(name, owner=ledger.other_owner, by="agent")
-    reply = ledger.owner.client.call("view", {"name": "ready", "owner": ledger.other_owner})
-    assert reply.code == "forbidden", reply.describe()
+def test_who_reads_whose_view(ledger: Harness) -> None:
+    """A person who is no steward reads their own views only; stewards and agents read any."""
+    theirs = ledger.create_item(kind="task", owner=ledger.other_owner)
+    asked = ledger.create_item(owner=ledger.other_owner)
+    ledger.open_ask(asked["item_id"], decider=ledger.other_owner)
+    for name, item in (("ready", theirs), ("awaiting_decider", asked)):
+        assert item["item_id"] not in ledger.view_ids(name)
+        for by in ("agent", "steward"):
+            assert item["item_id"] in ledger.view_ids(name, ledger.other_owner, by=by)
+        reply = ledger.owner.client.call("view", {"name": name, "principal": ledger.other_owner})
+        assert reply.code == "forbidden", reply.describe()
 
 
 def test_views_page(ledger: Harness) -> None:
     """Paging with limit 1 returns the same rows as one read."""
     for _ in range(3):
         ledger.item_with_ask()
-    whole = ledger.view_ids("awaiting_owner")
-    paged = ledger.view_ids("awaiting_owner", limit=1)
+    whole = ledger.view_ids("awaiting_decider")
+    paged = ledger.view_ids("awaiting_decider", limit=1)
     assert paged == whole
-
-
-def _feed_from(ledger: Harness, cursor: str, limit: int | None = None) -> list[dict]:
-    events: list[dict] = []
-    seen = {cursor}
-    body: dict = {"after": cursor}
-    if limit is not None:
-        body["limit"] = limit
-    while True:
-        result = ledger.agent.client.call("feed", body).result
-        if not result["events"]:
-            return events
-        assert result["next"] not in seen, "the feed's cursor did not advance"
-        seen.add(result["next"])
-        events.extend(result["events"])
-        body = {**body, "after": result["next"]}
-
-
-def _head(ledger: Harness) -> str:
-    seen: set[str] = set()
-    body: dict = {}
-    while True:
-        result = ledger.agent.client.call("feed", body).result
-        if not result["events"]:
-            return result["next"]
-        assert result["next"] not in seen, "the feed's cursor did not advance"
-        seen.add(result["next"])
-        body = {"after": result["next"]}
 
 
 def test_feed_carries_every_change_in_order(ledger: Harness) -> None:
     """After a cursor the feed shows each change once, in commit order, and pages the same with
     limit 1."""
-    cursor = _head(ledger)
+    cursor = ledger.feed_head()
     item, ask = ledger.item_with_ask()
     acceptance = ledger.answer(ask, ["approve"]).result["acceptance"]
     receipt_id = acceptance["receipt_id"]
@@ -127,7 +147,7 @@ def test_feed_carries_every_change_in_order(ledger: Harness) -> None:
             "condition": {"ask_id": ask["ask_id"], "options": ["approve"]},
         },
     ).result
-    events = _feed_from(ledger, cursor)
+    events = ledger.feed_from(cursor)
     seqs = [e["seq"] for e in events]
     assert seqs == sorted(set(seqs))
     mine = [e for e in events if e.get("item_id") == item["item_id"]]
@@ -147,33 +167,35 @@ def test_feed_carries_every_change_in_order(ledger: Harness) -> None:
         and answered["ask_revision"] == acceptance["ask_revision"]
         and answered.get("receipt_id") == receipt_id
     )
-    assert [e["seq"] for e in _feed_from(ledger, cursor, limit=1)][: len(seqs)] == seqs
+    assert [e["seq"] for e in ledger.feed_from(cursor, limit=1)][: len(seqs)] == seqs
 
 
 def test_every_event_names_its_item(ledger: Harness) -> None:
     """Every change to items, edges, asks and receipts is an event that carries its item."""
-    cursor = _head(ledger)
+    cursor = ledger.feed_head()
     item, ask = ledger.item_with_ask()
     item_id = item["item_id"]
-    owner = ledger.owner.client
-    owner.call(
+    steward = ledger.steward.client
+    steward.call(
         "item_update",
         {
             "request_id": ledger.rid("upd"),
             "item_id": item_id,
             "if_revision": ledger.get_item(item_id)["item"]["revision"],
             "title": "Renamed while asked",
+            "owner": ledger.agent.principal,
         },
     ).result
     withdraw = {"request_id": ledger.rid("wd"), "ask_id": ask["ask_id"]}
     ledger.agent.client.call("ask_withdraw", withdraw).result
     close = {"request_id": ledger.rid("close"), "item_id": item_id, "state": "dropped"}
-    owner.call("item_close", close).result
-    types = [e["type"] for e in _feed_from(ledger, cursor) if e.get("item_id") == item_id]
+    steward.call("item_close", close).result
+    types = [e["type"] for e in ledger.feed_from(cursor) if e.get("item_id") == item_id]
     for expected in (
         "item.created",
         "ask.opened",
         "item.updated",
+        "item.reassigned",
         "ask.revised",
         "ask.withdrawn",
         "item.closed",

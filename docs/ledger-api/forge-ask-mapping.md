@@ -27,9 +27,9 @@ and its tests.
 | timestamps (anything Forge's `fromisoformat` accepts, with a zone) | RFC 3339 in UTC (`…Z`); durations pass as they are (fractional seconds included) |
 | the asking session | the asking agent, from the credential that opens the ask (never from the notification) |
 
-What the mapping does not do: it opens nothing, it does not decide the owner (Forge passes the authenticated owner),
-and it does not carry attachments; Forge cites them as evidence when it opens the asks (2A), and an attachment it
-cannot keep refuses that ask (`evidence_not_kept`).
+What the mapping does not do: it opens nothing, it does not choose the item's owner or the ask's decider (Forge passes
+the asking agent and the authenticated person), and it does not carry attachments; Forge cites them as evidence when
+it opens the asks (2A), and an attachment it cannot keep refuses that ask (`evidence_not_kept`).
 
 **Answers back to today's shape.** An acceptance's option ids map back to labels through `MappedAsk.option_ids`; Forge
 delivers the answer to the asking session as today's message, with the receipt id as the request id.

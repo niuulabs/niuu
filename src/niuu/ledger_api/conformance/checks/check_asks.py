@@ -1,4 +1,4 @@
-"""Asks: owner, asking agent, recipient, revision and digest; declared text (promise 2)."""
+"""Asks: decider, asking agent, recipient, revision and digest; declared text (promise 2)."""
 
 from __future__ import annotations
 
@@ -16,12 +16,12 @@ REBASE_GAP_S = 1.1
 
 
 def test_ask_fields_and_digest(ledger: Harness) -> None:
-    """Revision 1, open, owner from the item, asking agent from the credential, a recomputable
+    """Revision 1, open, its decider, asking agent from the credential, a recomputable
     digest."""
     item, ask = ledger.item_with_ask()
     assert ask["revision"] == 1 and ask["state"] == "open"
     assert ask["item_id"] == item["item_id"]
-    assert ask["owner"] == item["owner"] == ledger.owner.principal
+    assert ask["decider"] == ledger.owner.principal
     assert ask["asking_agent"] == ledger.agent.principal
     assert ask["recipient"] == ledger.agent.principal
     assert ask["ready"] is True and ask["acceptances"] == []
@@ -38,12 +38,49 @@ def test_named_recipient_is_kept(ledger: Harness) -> None:
     assert ask["digest"] == ledger.digest_of(ask)
 
 
+def test_the_decider_is_a_person_the_ledger_knows(ledger: Harness) -> None:
+    """An ask may name another person; an agent, or somebody unknown, is validation_failed."""
+    item = ledger.create_item(owner=ledger.agent.principal)
+    for nobody in (
+        ledger.agent.principal,
+        ledger.other_agent.principal,
+        f"person:cf-nobody-{ledger.run_id}",
+    ):
+        body = {
+            "request_id": ledger.rid("ask"),
+            "item_id": item["item_id"],
+            "decider": nobody,
+            "terms": ledger.terms(),
+        }
+        reply = ledger.agent.client.call("ask_open", body)
+        assert reply.code == "validation_failed", f"{nobody}: {reply.describe()}"
+    assert "ask_id" not in ledger.get_item(item["item_id"], by="agent")["item"]
+    ask = ledger.open_ask(item["item_id"], decider=ledger.other_owner)
+    assert ask["decider"] == ledger.other_owner and ask["digest"] == ledger.digest_of(ask)
+
+
+def test_an_ask_naming_no_decider_goes_to_the_default(ledger: Harness) -> None:
+    """whoami's default_decider answers it; a tenant without one refuses (validation_failed)."""
+    item = ledger.create_item()
+    body = {"request_id": ledger.rid("ask"), "item_id": item["item_id"], "terms": ledger.terms()}
+    reply = ledger.agent.client.call("ask_open", body)
+    if ledger.default_decider is None:
+        assert reply.code == "validation_failed", reply.describe()
+    else:
+        assert reply.result["ask"]["decider"] == ledger.default_decider
+
+
 def test_one_ask_per_item(ledger: Harness) -> None:
     """A second ask on the same item is ask_exists."""
     item, _ = ledger.item_with_ask()
     reply = ledger.agent.client.call(
         "ask_open",
-        {"request_id": ledger.rid("ask"), "item_id": item["item_id"], "terms": ledger.terms()},
+        {
+            "request_id": ledger.rid("ask"),
+            "item_id": item["item_id"],
+            "decider": ledger.owner.principal,
+            "terms": ledger.terms(),
+        },
     )
     assert reply.code == "ask_exists", reply.describe()
 
@@ -98,6 +135,7 @@ def test_invalid_terms_are_refused(ledger: Harness, case: str, over: dict) -> No
         {
             "request_id": ledger.rid("ask"),
             "item_id": item["item_id"],
+            "decider": ledger.owner.principal,
             "terms": ledger.terms(**over),
         },
     )
@@ -131,11 +169,11 @@ def test_revision_changes_the_digest(ledger: Harness) -> None:
     assert revised["revision"] == 2 and revised["state"] == "open"
     assert revised["digest"] != ask["digest"]
     assert revised["digest"] == ledger.digest_of(revised)
-    assert revised["owner"] == ask["owner"] and revised["asking_agent"] == ask["asking_agent"]
+    assert revised["decider"] == ask["decider"] and revised["asking_agent"] == ask["asking_agent"]
 
 
 def test_other_agents_cannot_revise_or_withdraw(ledger: Harness) -> None:
-    """Only the asking agent, the owner or an answer authority revises or withdraws an ask."""
+    """Only the asking agent, the decider or an answer authority revises or withdraws an ask."""
     _, ask = ledger.item_with_ask()
     revise = ledger.other_agent.client.call(
         "ask_revise",
@@ -183,7 +221,7 @@ def _default_delay_s(ask: dict) -> float:
 
 
 def _assert_rebased(now: dict, before: dict) -> None:
-    """A new revision: the owner's permission is reset and the PT1H default counts from it."""
+    """A new revision: the decider's permission is reset and the PT1H default counts from it."""
     assert now["default_permitted"] is False
     assert parse_timestamp(now["default_due_at"]) > parse_timestamp(before["default_due_at"])
     assert abs(_default_delay_s(now) - 3600) <= TIMESTAMP_ROUNDING_S
@@ -237,7 +275,7 @@ def test_consequences_are_bound_to_the_revision(ledger: Harness) -> None:
         _assert_rebased(now, previous)
         assert ledger.answer(previous, ["approve"]).code == "ask_stale"
         previous = now
-    # A dependent's body is not shown: the owner's card, permission and default stay as they are.
+    # A dependent's body is not shown: the decider's card, permission and default stay as they are.
     assert ledger.permit(previous).ok
     current = ledger.get_item(task["item_id"])["item"]
     ledger.agent.client.call(

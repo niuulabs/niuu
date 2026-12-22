@@ -25,6 +25,8 @@ from niuu.domain.notifications import (
 TITLE_MAX_CHARS = 200
 OPTION_ID_MAX_CHARS = 64
 #: What an action item with no options is answered with.
+#: Why such an item exists; the notification says no more about it.
+REASON = "An agent asked this through a Forge notification."
 ACTION_DONE_OPTION = {
     "id": "done",
     "label": "Done",
@@ -40,6 +42,8 @@ class MappedAsk:
     forge_item_id: str
     item: dict[str, Any]
     terms: dict[str, Any]
+    #: ``ask_open``'s decider: the person the notification is for.
+    decider: str
     #: Forge label -> Ledger option id, for reading old answers and defaults.
     option_ids: dict[str, str] = field(default_factory=dict)
     #: True when the title had to be shortened (the full text is the ask's question).
@@ -86,8 +90,12 @@ def _text_mode(item: AskItem, has_options: bool) -> str:
     return "optional" if item.allow_text is True else "none"
 
 
-def map_item(item: AskItem, *, notification_id: str, owner: str) -> MappedAsk:
-    """One Forge ask item as a Ledger ``item_create`` body (without request_id) and ask terms."""
+def map_item(item: AskItem, *, notification_id: str, owner: str, decider: str) -> MappedAsk:
+    """One Forge ask item as a Ledger ``item_create`` body (without request_id) and its ask.
+
+    ``owner`` is responsible for the work the question is about (the asking agent); ``decider``
+    is the person who answers.
+    """
     taken: set[str] = set()
     option_ids: dict[str, str] = {}
     options: list[dict[str, Any]] = []
@@ -132,18 +140,23 @@ def map_item(item: AskItem, *, notification_id: str, owner: str) -> MappedAsk:
         "owner": owner,
         "kind": "task" if item.kind == "action" else "decision",
         "title": title,
+        "reason": REASON,
     }
     return MappedAsk(
         forge_item_id=item.id,
         item=body,
         terms=terms,
+        decider=decider,
         option_ids=option_ids,
         title_shortened=shortened,
     )
 
 
 def map_notification_ask(
-    ask: NotificationAsk, *, notification_id: str, owner: str
+    ask: NotificationAsk, *, notification_id: str, owner: str, decider: str
 ) -> list[MappedAsk]:
     """Every item of a Forge question as its own Ledger item and ask, in order."""
-    return [map_item(item, notification_id=notification_id, owner=owner) for item in ask.items]
+    return [
+        map_item(item, notification_id=notification_id, owner=owner, decider=decider)
+        for item in ask.items
+    ]

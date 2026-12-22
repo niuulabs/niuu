@@ -46,7 +46,7 @@ def test_agents_never_answer(ledger: Harness) -> None:
 
 
 def test_owner_credential_does_not_answer_directly(ledger: Harness) -> None:
-    """The owner's own credential is not an answer authority either."""
+    """The decider's own credential is not an answer authority either."""
     _, ask = ledger.item_with_ask()
     reply = ledger.owner.client.call("answer", ledger.answer_body(ask, ["approve"]))
     assert reply.code == "not_answer_authority", reply.describe()
@@ -76,12 +76,12 @@ def test_bad_signatures_are_refused(ledger: Harness) -> None:
     assert ledger.get_ask(ask["ask_id"])["state"] == "open"
 
 
-def test_statement_for_another_owner_or_item_is_refused(ledger: Harness) -> None:
-    """Owner, tenant and item in the statement must be the ask's."""
+def test_statement_for_another_decider_or_item_is_refused(ledger: Harness) -> None:
+    """Decider, tenant and item in the statement must be the ask's."""
     _, ask = ledger.item_with_ask()
     other_item = ledger.create_item()
     for over in (
-        {"owner": ledger.other_owner},
+        {"decider": ledger.other_owner},
         {"tenant": "conformance-other-tenant"},
         {"item_id": other_item["item_id"]},
     ):

@@ -23,7 +23,7 @@ from niuu.ledger_api.client import LedgerClient, Reply, discover, rest_base_of
 from niuu.ledger_api.statement import build_statement, private_key_from_seed, sign_statement
 
 #: The parties a full run needs, by section of the credentials file.
-FULL_PARTIES = ("owner", "agent", "other_agent", "authority", "dispatcher")
+FULL_PARTIES = ("owner", "steward", "agent", "other_agent", "authority", "dispatcher")
 CREDENTIAL_KEYS = {"token", "token_file", "principal", "signing_key", "signing_key_file"}
 #: The [evidence] section: a pointer target the test instance can verify durably.
 #: The largest request body a check sends by default (--ledger-max-send-bytes): the
@@ -112,6 +112,8 @@ class Harness:
     parties: dict[str, Party]
     other_owner: str | None
     owner_principal: str | None
+    #: whoami's default_decider, when the tenant has one configured.
+    default_decider: str | None = None
     evidence_fixture: dict[str, str] | None = None
     max_send_bytes: int = DEFAULT_MAX_SEND_BYTES
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
@@ -127,6 +129,10 @@ class Harness:
     @property
     def owner(self) -> Party:
         return self.party("owner")
+
+    @property
+    def steward(self) -> Party:
+        return self.party("steward")
 
     @property
     def agent(self) -> Party:
@@ -182,6 +188,7 @@ class Harness:
             "owner": owner or self.owner.principal,
             "kind": kind,
             "title": extra.pop("title", f"conformance {self.run_id}"),
+            "reason": "The conformance suite needs an item.",
             **extra,
         }
         return self.party(by).client.call("item_create", body).result["item"]
@@ -205,11 +212,15 @@ class Harness:
         terms.update(over)
         return terms
 
-    def open_ask(self, item_id: str, by: str = "agent", **over: Any) -> dict[str, Any]:
+    def open_ask(
+        self, item_id: str, by: str = "agent", *, decider: str | None = None, **over: Any
+    ) -> dict[str, Any]:
+        """An ask [owner]'s person decides, unless ``decider`` names another."""
         evidence = over.pop("evidence", None)
         body: dict[str, Any] = {
             "request_id": self.rid("ask"),
             "item_id": item_id,
+            "decider": decider or self.owner.principal,
             "terms": self.terms(**over),
         }
         if evidence is not None:
@@ -227,20 +238,54 @@ class Harness:
         return self.party(by).client.call("item_get", {"item_id": item_id}).result
 
     def view_ids(
-        self, name: str, owner: str | None = None, by: str = "owner", **extra: Any
+        self, name: str, principal: str | None = None, by: str = "owner", **extra: Any
     ) -> list[str]:
         """The item ids of one view, every page of it."""
-        ids: list[str] = []
+        return [i["item_id"] for i in Harness.view_rows(self, name, principal, by, **extra)]
+
+    def view_rows(
+        self, name: str, principal: str | None = None, by: str = "owner", **extra: Any
+    ) -> list[dict[str, Any]]:
+        """The items of one view, every page of it."""
+        rows: list[dict[str, Any]] = []
         seen: set[str] = set()
-        body = {"name": name, "owner": owner or self.owner.principal, **extra}
+        body = {"name": name, "principal": principal or self.owner.principal, **extra}
         while True:
             result = self.party(by).client.call("view", body).result
-            ids.extend(i["item_id"] for i in result["items"])
+            rows.extend(result["items"])
             if "next" not in result:
-                return ids
+                return rows
             assert result["next"] not in seen, "the view's cursor did not advance"
             seen.add(result["next"])
             body = {**body, "after": result["next"]}
+
+    def feed_from(self, cursor: str, limit: int | None = None) -> list[dict[str, Any]]:
+        """Every event after ``cursor``, every page of it."""
+        events: list[dict[str, Any]] = []
+        seen = {cursor}
+        body: dict[str, Any] = {"after": cursor}
+        if limit is not None:
+            body["limit"] = limit
+        while True:
+            result = self.agent.client.call("feed", body).result
+            if not result["events"]:
+                return events
+            assert result["next"] not in seen, "the feed's cursor did not advance"
+            seen.add(result["next"])
+            events.extend(result["events"])
+            body = {**body, "after": result["next"]}
+
+    def feed_head(self) -> str:
+        """The cursor after the last event so far."""
+        seen: set[str] = set()
+        body: dict[str, Any] = {}
+        while True:
+            result = self.agent.client.call("feed", body).result
+            if not result["events"]:
+                return result["next"]
+            assert result["next"] not in seen, "the feed's cursor did not advance"
+            seen.add(result["next"])
+            body = {"after": result["next"]}
 
     def answer_body(
         self,
@@ -274,7 +319,7 @@ class Harness:
         }
 
     def permit(self, ask: dict[str, Any], by: str = "authority", permitted: bool = True) -> Reply:
-        """default_permit for the revision and digest of ``ask`` (what the owner saw)."""
+        """default_permit for the revision and digest of ``ask`` (what the decider saw)."""
         body = {
             "request_id": self.rid("permit"),
             "ask_id": ask["ask_id"],
@@ -332,6 +377,7 @@ def build_harness(
         raise CredentialsError(f"the credentials file has no token for: {', '.join(missing)}")
     exact = document["version"] == contract.VERSION
     parties: dict[str, Party] = {}
+    default_decider: str | None = None
     for name, creds in credentials.items():
         if creds.token is None:
             continue
@@ -352,6 +398,7 @@ def build_harness(
                 f"[{name}] is bound to one session, and the suite claims from several: use an "
                 "agent credential not bound to a session (binding is the implementation's to test)"
             )
+        default_decider = result.get("default_decider", default_decider)
         if "agent" in result["roles"]:
             client.may_protect = contract.protected_calls(document)
         parties[name] = Party(
@@ -376,6 +423,7 @@ def build_harness(
         parties=parties,
         other_owner=None if other is None else other.principal,
         owner_principal=owner_principal,
+        default_decider=default_decider,
     )
 
 

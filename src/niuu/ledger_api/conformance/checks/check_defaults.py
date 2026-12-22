@@ -1,4 +1,4 @@
-"""Defaults and timers: owner permission, due time, the exact default, races (promise 3)."""
+"""Defaults and timers: the decider's permission, due time, the exact default, races (promise 3)."""
 
 from __future__ import annotations
 
@@ -68,7 +68,7 @@ def _assert_recorded(ledger: Harness, ask: dict, *, accepted: bool) -> None:
 
 
 def test_default_needs_permission(ledger: Harness) -> None:
-    """A due default the owner has not permitted is default_not_permitted; the ask waits."""
+    """A due default the decider has not permitted is default_not_permitted; the ask waits."""
     _, ask = ledger.item_with_ask(default=_default())
     assert ask["default_permitted"] is False and "default_due_at" in ask
     reply = _default_when_due(ledger, ask, ["approve"])
