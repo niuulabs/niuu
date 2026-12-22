@@ -600,6 +600,10 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         rule is :func:`volundr.domain.log_projection.project_payload`'s. A row's blob
         references are narrowed to the tokens its projected payload still holds, so
         blobs the projection left behind are not fetched.
+
+        Do not add ``l.payload ?| $5`` to skip rows without the keys: Postgres runs that
+        cheap operator before the ``kind`` filter, so it unpacks every terminal frame of
+        the session. On a 600,000-frame session it took 27-40 s instead of 0.7-1.5 s.
         """
         rows = await self._pool.fetch(
             """SELECT session_id, seq, kind, role, request_id, ts, blob_refs, payload

@@ -112,6 +112,7 @@ from skuld.file_routes import (  # noqa: F401
 )
 from skuld.forge_mcp.integration import ForgeSessionMixin
 from skuld.history_hydration import (
+    HistoryDeadline,
     fetch_durable_history,
     fetch_durable_state_frames,
     merge_history_turns,
@@ -5042,7 +5043,8 @@ class Broker(
             "max_bytes": self._settings.history_hydration_max_bytes,
         }
         try:
-            head = await read_durable_head(client, path=path, max_bytes=budget["max_bytes"])
+            async with HistoryDeadline(budget["timeout_seconds"], "The durable history's head"):
+                head = await read_durable_head(client, path=path, max_bytes=budget["max_bytes"])
             frames = await self._fetch_durable_runtime_state(client, path, head, budget)
             self._restore_durable_runtime_state(frames)
         except Exception as exc:

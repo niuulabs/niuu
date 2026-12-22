@@ -25,6 +25,7 @@ class _HistoryFrame:
 #: The settings that bound a durable-history read, named when a read reaches them.
 MAX_BYTES_KNOB = "history_hydration_max_bytes"
 MAX_FRAMES_KNOB = "history_hydration_max_frames"
+TIMEOUT_KNOB = "history_hydration_timeout_seconds"
 
 #: Sentinels Forge writes where frames were lost or a sequence was reused.
 _GAP_KINDS = frozenset({"log_gap", "log_conflict"})
@@ -40,12 +41,50 @@ class HistoryBudgetExceededError(ValueError):
         super().__init__(message)
 
 
+class HistoryReadTimeoutError(TimeoutError):
+    """A durable-history read did not finish within the configured time."""
+
+    def __init__(self, timeout_seconds: float, what: str) -> None:
+        self.knob = TIMEOUT_KNOB
+        message = (
+            f"{what} could not be read within {TIMEOUT_KNOB}={timeout_seconds:g}; "
+            f"raise {TIMEOUT_KNOB} to wait longer"
+        )
+        record_cap_hit(TIMEOUT_KNOB, message)
+        super().__init__(message)
+
+
+class HistoryDeadline:
+    """The one time limit of a durable-history read, all its pages together.
+
+    Every read in this module runs inside one: the reads switch off the HTTP client's
+    own per-request timeout, so a slow page is bounded by
+    ``history_hydration_timeout_seconds`` and by nothing else.
+    """
+
+    def __init__(self, timeout_seconds: float, what: str) -> None:
+        self._timeout_seconds = timeout_seconds
+        self._what = what
+        self._timeout = asyncio.timeout(timeout_seconds)
+
+    async def __aenter__(self) -> None:
+        await self._timeout.__aenter__()
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        try:
+            await self._timeout.__aexit__(exc_type, exc, traceback)
+        except TimeoutError as expired:
+            # Raised only when this deadline passed; a TimeoutError of the body propagates.
+            raise HistoryReadTimeoutError(self._timeout_seconds, self._what) from expired
+
+
 async def _read_json(
     client: httpx.AsyncClient, path: str, *, remaining: int, params=None, what: str
 ):
     chunks = []
     size = 0
-    async with client.stream("GET", path, params=params) as response:
+    # The caller's HistoryDeadline is the only time limit, not the client's default.
+    async with client.stream("GET", path, params=params, timeout=None) as response:
         response.raise_for_status()
         async for chunk in response.aiter_bytes():
             size += len(chunk)
@@ -56,7 +95,10 @@ async def _read_json(
 
 
 async def read_durable_head(client: httpx.AsyncClient, *, path: str, max_bytes: int) -> int:
-    """The highest stored seq: the frozen horizon a restart reads up to."""
+    """The highest stored seq: the frozen horizon a restart reads up to.
+
+    Sets no time limit itself: call it inside a :class:`HistoryDeadline`.
+    """
     head_data, _ = await _read_json(
         client, path + "/head", remaining=max_bytes, what="Durable history head"
     )
@@ -128,7 +170,7 @@ async def fetch_durable_state_frames(
     if collapse_terminal_runs:
         # A Forge without the option returns every terminal frame: the same turns, larger.
         params.append(("collapse_terminal_runs", "true"))
-    async with asyncio.timeout(timeout_seconds):
+    async with HistoryDeadline(timeout_seconds, what):
         frames: list[_HistoryFrame] = []
         consumed = 0
         cursor = 0
