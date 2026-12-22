@@ -232,6 +232,11 @@ async def test_existing_schema_without_ledger_adopts_and_preserves_user_rows(iso
         assert await conn.fetchval("SELECT count(*) FROM volundr_schema_history") == len(files)
 
 
+#: The Work release's own number for 000103. That history has the compute tables the file
+#: changes (000066 to 000068); the released history below never had either.
+WORK_RELEASE_FILE = "000087_compute_lease_launch_mark.up.sql"
+
+
 def released_migration_stream(directory):
     """Reconstruct released filenames from their byte-identical canonical SQL."""
     directory.mkdir()
@@ -241,12 +246,29 @@ def released_migration_stream(directory):
     aliases = json.loads((MIGRATIONS / "lineage-aliases.json").read_text())
     for canonical, entries in aliases.items():
         for entry in entries:
-            shutil.copyfile(MIGRATIONS / canonical, directory / entry["filename"])
+            if entry["filename"] != WORK_RELEASE_FILE:
+                shutil.copyfile(MIGRATIONS / canonical, directory / entry["filename"])
     return sorted(directory.glob("*.up.sql"))
 
 
-async def test_released_checksum_ledger_is_preserved_during_full_upgrade(isolated_pool, tmp_path):
-    old = released_migration_stream(tmp_path / "released")
+def work_migration_stream(directory):
+    """The Work release's history: the canonical files to 000086, then its own 000087."""
+    directory.mkdir()
+    for path in MIGRATIONS.glob("*.up.sql"):
+        if path.name[:6] <= "000086":
+            shutil.copyfile(path, directory / path.name)
+    canonical = MIGRATIONS / "000103_compute_lease_launch_mark.up.sql"
+    shutil.copyfile(canonical, directory / WORK_RELEASE_FILE)
+    return sorted(directory.glob("*.up.sql"))
+
+
+@pytest.mark.parametrize(
+    "history", [released_migration_stream, work_migration_stream], ids=["released", "work"]
+)
+async def test_released_checksum_ledger_is_preserved_during_full_upgrade(
+    isolated_pool, tmp_path, history
+):
+    old = history(tmp_path / "released")
     canonical = sorted(MIGRATIONS.glob("*.up.sql"))
     async with isolated_pool.acquire() as conn:
         await apply_startup_migrations(conn, old)
@@ -266,6 +288,7 @@ async def test_released_checksum_ledger_is_preserved_during_full_upgrade(isolate
         assert await conn.fetchval("SELECT count(*) FROM sessions WHERE name='keep'") == 1
         for table in ("session_message_deliveries", "resident_runtimes", "realms"):
             assert await conn.fetchval("SELECT to_regclass($1)", table) is not None
+        assert await conn.fetchval("SELECT count(runtime_launch_mark) FROM compute_leases") == 0
 
 
 @pytest.mark.parametrize("lineage", ["released", "integration"])
