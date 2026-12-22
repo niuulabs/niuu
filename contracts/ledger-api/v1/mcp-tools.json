@@ -21,7 +21,7 @@
     {
       "name": "ledger_item_create",
       "call": "item_create",
-      "description": "Create an item of any kind under the caller's scoped producer key. The same key with the same content returns the item (created false); with other content it is refused.",
+      "description": "Create an item of any kind, for the person who owns it (never an agent), under the caller's scoped producer key. The same key with the same content returns the item (created false); with other content it is refused.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/item_create.input"
       },
@@ -51,7 +51,7 @@
     {
       "name": "ledger_item_update",
       "call": "item_update",
-      "description": "Change an open item's title or body, based on its current item revision.",
+      "description": "Change an open item's title or body, based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (owner or answer authority).",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/item_update.input"
       },
@@ -216,7 +216,7 @@
     {
       "name": "ledger_view",
       "call": "view",
-      "description": "An owner-scoped neutral view: ready, needs_review, waiting, awaiting_owner.",
+      "description": "An owner-scoped neutral view: ready, needs_followup, waiting, awaiting_owner.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/view.input"
       },

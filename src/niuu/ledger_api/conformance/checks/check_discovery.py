@@ -26,6 +26,11 @@ def test_discovery_document_matches_the_contract(ledger: Harness) -> None:
     assert contract.schema_errors("Discovery", ledger.discovery, lenient=True) == []
     assert ledger.discovery["version"].split(".")[0] == "1"
     assert CORE_KINDS <= set(ledger.discovery["kinds"])
+    declared = contract.protected_calls(ledger.discovery)
+    calls = {c.name: c.write for c in contract.calls()}
+    assert not [c for c in declared if calls.get(c) is False], "protects.{call} names a write"
+    if ledger.discovery["version"] == contract.VERSION:
+        assert declared <= set(calls), "protects.{call} names a call this version does not have"
     if "mcp" in ledger.discovery["capabilities"]:
         assert "mcp" in ledger.discovery
 
@@ -47,8 +52,8 @@ def test_every_credential_resolves_to_its_role(ledger: Harness) -> None:
         if role is not None:
             assert role in party.roles, f"[{name}] ({party.principal}) lacks role {role}"
         if "agent" in party.roles:
-            # An agent credential never also answers, permits or dispatches.
-            extra = set(party.roles) & {"answer_authority", "dispatcher"}
+            # An agent credential never also passes as an owner, answers, permits or dispatches.
+            extra = set(party.roles) & {"owner", "answer_authority", "dispatcher"}
             assert not extra, f"[{name}] ({party.principal}) is an agent with {sorted(extra)}"
 
 
@@ -71,7 +76,7 @@ def test_unknown_input_field_is_refused(ledger: Harness) -> None:
     assert reply.code == "validation_failed", reply.describe()
 
 
-@pytest.mark.parametrize("view", ["ready", "needs_review", "waiting", "awaiting_owner"])
+@pytest.mark.parametrize("view", ["ready", "needs_followup", "waiting", "awaiting_owner"])
 def test_views_read(ledger: Harness, view: str) -> None:
     """Each neutral view answers for the owner, with open items of that owner only."""
     party = ledger.parties.get("owner") or next(iter(ledger.parties.values()))

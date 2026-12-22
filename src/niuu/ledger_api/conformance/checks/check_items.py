@@ -150,6 +150,14 @@ def test_request_id_is_bound_to_its_call(ledger: Harness) -> None:
     assert ledger.get_item(a["item_id"])["item"]["depends_on"] != []
 
 
+def test_an_agent_cannot_be_an_owner(ledger: Harness) -> None:
+    """The owner is the person the work is for: naming an agent is refused, by anyone."""
+    for by in ("agent", "other_agent", "owner"):
+        body = _create_body(ledger, ledger.rid("key"), "mine") | {"owner": ledger.agent.principal}
+        reply = ledger.party(by).client.call("item_create", body)
+        assert reply.code == "validation_failed", f"{by}: {reply.describe()}"
+
+
 def test_owners_act_on_their_own_items(ledger: Harness) -> None:
     """An owner credential cannot create, change or close another owner's items (forbidden)."""
     theirs = ledger.create_item(kind="task", owner=ledger.other_owner)

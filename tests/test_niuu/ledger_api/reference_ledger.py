@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -27,6 +28,7 @@ from starlette.routing import Route
 
 from niuu.ledger_api import contract
 from niuu.ledger_api.canonical import canonical_bytes, terms_digest
+from niuu.ledger_api.contract import parse_timestamp
 from niuu.ledger_api.statement import public_key_from_b64url, verify_statement
 
 REST_BASE = "/ledger-api/v1"
@@ -45,6 +47,21 @@ MUTATIONS = frozenset(
         "options_mutable",
         "agent_reopens",
         "late_edge_release",
+        "bare_ask_answered",
+        "lost_default_receipt",
+        "rebase_on_edges_only",
+        "invented_event_type",
+        "late_retitle",
+        "late_retitle_if_blocked",
+        "retitle_locked",
+        "approval_retitle",
+        "approval_retitle_if_refused",
+        "asked_titles_locked",
+        "dependent_body_revises",
+        "agents_own_items",
+        "causeless_receipts",
+        "events_without_item",
+        "undeclared_protection",
     }
 )
 OPEN_RECEIPT_STATES = {"pending", "sent", "unknown", "claimed"}
@@ -77,11 +94,29 @@ def _duration(text: str) -> timedelta:
     return timedelta(weeks=w, days=d, hours=h, minutes=mi, seconds=seconds)
 
 
+def _due(default: dict, revised: datetime) -> datetime:
+    """When a default falls due; terms that name no date there is are refused."""
+    try:
+        if "after" in default:
+            return revised + _duration(default["after"])
+        return parse_timestamp(default["at"])
+    except OverflowError as exc:
+        raise Refusal("validation_failed", "default.after is out of range") from exc
+
+
 @dataclass
 class Credential:
     principal: str
     roles: tuple[str, ...]
     read_only: bool = False
+    #: The one session this credential is bound to, when it is.
+    session: str | None = None
+    #: The owners whose items this credential sees (None: the whole tenant).
+    scope: frozenset[str] | None = None
+
+
+#: The scope of the call being served.
+_SCOPE: ContextVar[frozenset[str] | None] = ContextVar("scope", default=None)
 
 
 @dataclass
@@ -130,6 +165,13 @@ class ReferenceLedger:
         self.generation = uuid.uuid4().hex[:8]
         self.s = State()
         self.max_page = 200
+        self.version = "1.0"
+        #: Calls whose every write by an agent is refused (declared in discovery).
+        self.protects: tuple[str, ...] = ()
+        #: Names of terms a later minor accepts.
+        self.later_terms: tuple[str, ...] = ()
+        #: Seconds a call takes before it runs, by call name (a slow Ledger).
+        self.delays: dict[str, float] = {}
         self.kinds = ["task", "decision", "approval", "waiting", "idea"]
 
     # ── plumbing ───────────────────────────────────────────────────────────
@@ -145,11 +187,11 @@ class ReferenceLedger:
         return JSONResponse(
             {
                 "api": "ledger-api",
-                "version": "1.0",
+                "version": self.version,
                 "implementation": {"name": "niuu-test-reference", "version": "0"},
                 "rest_base": REST_BASE,
                 "sign_in": {"scheme": "bearer"},
-                "capabilities": ["extra_kinds"],
+                "capabilities": ["extra_kinds", *(contract.PROTECTS + c for c in self.protects)],
                 "kinds": self.kinds,
                 "limits": {
                     "max_options": 16,
@@ -176,16 +218,27 @@ class ReferenceLedger:
             names = {c.name for c in contract.calls()}
             if name not in names:
                 raise Refusal("not_found", "no such call")
+            await asyncio.sleep(self.delays.get(name, 0))
             raw = await request.body()
             body = json.loads(raw) if raw else {}
             if not isinstance(body, dict):
                 raise Refusal("validation_failed", "the body must be an object")
-            problems = contract.schema_errors(f"{name}.input", body)
+            named = body
+            if self.later_terms and isinstance(body.get("terms"), dict):
+                terms = {k: v for k, v in body["terms"].items() if k not in self.later_terms}
+                named = {**body, "terms": terms}
+            problems = contract.schema_errors(f"{name}.input", named)
             if problems:
                 raise Refusal("validation_failed", "; ".join(problems)[:1900])
             definition = contract.call(name)
             if definition.write and cred.read_only:
                 raise Refusal("forbidden", "this credential is read-only")
+            if cred.session is not None and body.get("session", cred.session) != cred.session:
+                raise Refusal("forbidden", "this credential is bound to another session")
+            _SCOPE.set(cred.scope)
+            undeclared = "undeclared_protection" in self.mutations and name == "item_update"
+            if (undeclared or name in self.protects) and "agent" in cred.roles:
+                raise Refusal("protected", "this Ledger lets agents make no such write")
             handler = getattr(self, f"c_{name}")
             if not definition.write:
                 result = await handler(cred, body)
@@ -233,6 +286,10 @@ class ReferenceLedger:
         return self._store(cred, call, body, {**result, "replayed": False})
 
     def _event(self, type_: str, item_id: str, by: str, **extra: Any) -> None:
+        if type_ == "edge.added" and "invented_event_type" in self.mutations:
+            # About something else than an item, as a type 1.x adds may be.
+            self._event("edge.noted", item_id, by, **extra)
+            del self.s.events[-1]["item_id"]
         self.s.events.append(
             {
                 "seq": len(self.s.events) + 1,
@@ -243,22 +300,28 @@ class ReferenceLedger:
                 **extra,
             }
         )
+        if type_ == "item.closed" and "events_without_item" in self.mutations:
+            del self.s.events[-1]["item_id"]
+
+    def _seen(self, item_id: str) -> bool:
+        scope = _SCOPE.get()
+        return scope is None or self.s.items[item_id]["owner"] in scope
 
     def _item(self, item_id: str) -> dict:
         item = self.s.items.get(item_id)
-        if item is None:
+        if item is None or not self._seen(item_id):
             raise Refusal("not_found", "no such item")
         return item
 
     def _ask(self, ask_id: str) -> dict:
         ask = self.s.asks.get(ask_id)
-        if ask is None:
+        if ask is None or not self._seen(ask["item_id"]):
             raise Refusal("not_found", "no such ask")
         return ask
 
     def _receipt(self, receipt_id: str) -> dict:
         receipt = self.s.receipts.get(receipt_id)
-        if receipt is None:
+        if receipt is None or not self._seen(receipt["item_id"]):
             raise Refusal("not_found", "no such receipt")
         return receipt
 
@@ -349,11 +412,13 @@ class ReferenceLedger:
 
     # ── calls ──────────────────────────────────────────────────────────────
     async def c_whoami(self, cred: Credential, _body: dict) -> dict:
+        bound = {} if cred.session is None else {"session": cred.session}
         return {
             "principal": cred.principal,
             "tenant": self.tenant,
             "roles": list(cred.roles),
             "read_only": cred.read_only,
+            **bound,
         }
 
     def _need(self, cred: Credential, *roles: str, code: str = "forbidden") -> None:
@@ -377,10 +442,17 @@ class ReferenceLedger:
     def _may_protect(self, cred: Credential, owner: str) -> bool:
         if "answer_authority" in cred.roles:
             return True
-        return "owner" in cred.roles and cred.principal == owner
+        return "owner" in cred.roles and "agent" not in cred.roles and cred.principal == owner
+
+    def _is_agent(self, principal: str) -> bool:
+        return principal.startswith("agent:") or any(
+            c.principal == principal and "agent" in c.roles for c in self.credentials.values()
+        )
 
     async def c_item_create(self, cred: Credential, b: dict) -> dict:
         self._need(cred, "owner", "agent")
+        if self._is_agent(b["owner"]) and "agents_own_items" not in self.mutations:
+            raise Refusal("validation_failed", "an item's owner is a person, never an agent")
         self._owner_scope(cred, b["owner"])
         if b["kind"] not in self.kinds:
             raise Refusal("validation_failed", "unknown kind")
@@ -429,24 +501,53 @@ class ReferenceLedger:
         item["revision"] += 1
         item["updated_at"] = _ts(_now())
 
+    def _title_protected(self, item: dict) -> bool:
+        """The owner answered over this title: an answered approval, or a dependent of an answer."""
+        ask = self.s.asks.get(item.get("_ask") or "")
+        if ask is not None and ask["state"] == "answered":
+            if "asked_titles_locked" in self.mutations:
+                return True
+            refused = ask["_acceptances"][-1]["answer"]["options"] == ["reject"]
+            lax = "approval_retitle" in self.mutations or (
+                refused and "approval_retitle_if_refused" in self.mutations
+            )
+            if item["kind"] == "approval" and not lax:
+                return True
+        if "late_retitle" in self.mutations:
+            return False
+        return any(
+            e.condition is not None
+            and e.src == item["item_id"]
+            and self.s.asks[e.condition["ask_id"]]["state"] == "answered"
+            and (e.released or "late_retitle_if_blocked" not in self.mutations)
+            for e in self.s.edges.values()
+        )
+
     async def c_item_update(self, cred: Credential, b: dict) -> dict:
-        self._need(cred, "owner", "agent")
+        self._need(cred, "owner", "agent", "answer_authority")
         item = self._item(b["item_id"])
         self._owner_scope(cred, item["owner"])
         if item["state"] != "open":
             raise Refusal("item_closed", "the item is closed")
         if b["if_revision"] != item["revision"]:
             raise Refusal("revision_conflict", "the item changed")
-        retitled = ("title" in b and b["title"] != item["title"]) or (
-            "body" in b and b["body"] != item.get("body")
-        )
+        retitled = "title" in b and b["title"] != item["title"]
+        rewritten = "body" in b and b["body"] != item.get("body")
+        locked = "retitle_locked" in self.mutations
+        if locked or (
+            retitled and self._title_protected(item) and not self._may_protect(cred, item["owner"])
+        ):
+            raise Refusal(
+                "protected", "only the owner or an authority retitles work an answer was about"
+            )
         for k in ("title", "body"):
             if k in b:
                 item[k] = b[k]
         self._touch(item)
         self._event("item.updated", item["item_id"], cred.principal)
-        if retitled:
+        if retitled or rewritten:
             self._consequences_changed(item.get("_ask"), cred.principal)
+        if retitled or (rewritten and "dependent_body_revises" in self.mutations):
             # It may be a consequence shown on other asks too: those get a new revision.
             for e in list(self.s.edges.values()):
                 if e.condition is not None and e.src == item["item_id"]:
@@ -494,7 +595,7 @@ class ReferenceLedger:
         return False
 
     async def c_edge_add(self, cred: Credential, b: dict) -> dict:
-        self._need(cred, "owner", "agent")
+        self._need(cred, "owner", "agent", "answer_authority")
         src, dst = self._item(b["from"]), self._item(b["to"])
         if src["state"] != "open":
             raise Refusal("item_closed", "the dependent item is closed")
@@ -526,7 +627,9 @@ class ReferenceLedger:
         if (
             condition is not None
             and self.s.asks[ask_id]["state"] == "answered"
-            and not self._may_protect(cred, dst["owner"])
+            and not (
+                self._may_protect(cred, dst["owner"]) and self._may_protect(cred, src["owner"])
+            )
             and "late_edge_release" not in self.mutations
         ):
             raise Refusal(
@@ -544,7 +647,7 @@ class ReferenceLedger:
         self._touch(src)
         self._event("edge.added", b["from"], cred.principal)
         if condition is not None:
-            self._consequences_changed(ask_id, cred.principal)
+            self._consequences_changed(ask_id, cred.principal, edge=True)
         return {"edge": self._render_edge(edge)}
 
     async def c_edge_remove(self, cred: Credential, b: dict) -> dict:
@@ -567,13 +670,13 @@ class ReferenceLedger:
         self._touch(self.s.items[edge.src])
         self._event("edge.removed", edge.src, cred.principal)
         if edge.condition is not None:
-            self._consequences_changed(edge.condition["ask_id"], cred.principal)
+            self._consequences_changed(edge.condition["ask_id"], cred.principal, edge=True)
         return {"removed": rendered}
 
     def _check_terms(self, terms: dict) -> None:
         options = terms["options"]
-        if "after" in terms.get("default", {}):
-            _duration(terms["default"]["after"])
+        if "default" in terms:
+            _due(terms["default"], _now())
         if not options and terms["text"] != "required":
             raise Refusal("validation_failed", "an ask with no options must require text")
         if len({o["id"] for o in options}) != len(options) or len(
@@ -597,12 +700,7 @@ class ReferenceLedger:
         ask.pop("default_due_at", None)
         default = terms.get("default")
         if default is not None:
-            due = (
-                revised + _duration(default["after"])
-                if "after" in default
-                else datetime.fromisoformat(default["at"].replace("Z", "+00:00"))
-            )
-            ask["default_due_at"] = _ts(due)
+            ask["default_due_at"] = _ts(_due(default, revised))
         self._bind(ask)
 
     def _dependents(self, ask_id: str) -> list[dict]:
@@ -623,7 +721,7 @@ class ReferenceLedger:
         ask["dependents"] = self._dependents(ask["ask_id"])
         ask["digest"] = terms_digest(ask)
 
-    def _consequences_changed(self, ask_id: str | None, by: str) -> None:
+    def _consequences_changed(self, ask_id: str | None, by: str, *, edge: bool = False) -> None:
         """An open ask whose title or consequences changed gets a new revision (a stale tap)."""
         if ask_id is None or "unbound_consequences" in self.mutations:
             return
@@ -632,6 +730,9 @@ class ReferenceLedger:
             return
         now = _now()
         ask["revision"] += 1
+        if "rebase_on_edges_only" in self.mutations and not edge:
+            self._bind(ask)
+            return
         ask["revised_at"] = _ts(now)
         ask["default_permitted"] = False
         default = ask["terms"].get("default")
@@ -746,7 +847,12 @@ class ReferenceLedger:
         if ask["state"] == "withdrawn":
             raise Refusal("ask_closed", "already withdrawn")
         if ask["state"] == "answered":
-            raise Refusal("ask_answered", "answered asks are revised, not withdrawn")
+            raise Refusal(
+                "ask_answered",
+                "answered asks are revised, not withdrawn",
+                acceptance=self._current_acceptance(ask),
+                current=self._render_ask(ask),
+            )
         ask["state"] = "withdrawn"
         self._event(
             "ask.withdrawn",
@@ -817,7 +923,11 @@ class ReferenceLedger:
                 "ask_answered",
                 "the first answer stands",
                 acceptance=current[0],
-                current=self._render_ask(ask),
+                **(
+                    {}
+                    if "bare_ask_answered" in self.mutations
+                    else {"current": self._render_ask(ask)}
+                ),
             )
         if not self._ready(self.s.items[ask["item_id"]]):
             raise Refusal("ask_not_ready", "the item is not Ready")
@@ -849,6 +959,7 @@ class ReferenceLedger:
         }
         receipt = {
             "receipt_id": receipt_id,
+            "cause": "answer",
             "item_id": ask["item_id"],
             "ask_id": ask["ask_id"],
             "ask_revision": st["ask_revision"],
@@ -857,9 +968,12 @@ class ReferenceLedger:
             "state": "pending",
             "updated_at": now,
         }
+        if "causeless_receipts" in self.mutations:
+            del receipt["cause"]
         ask["_acceptances"].append(acceptance)
         ask["state"] = "answered"
-        self.s.receipts[receipt_id] = receipt
+        if not (st["basis"] == "default" and "lost_default_receipt" in self.mutations):
+            self.s.receipts[receipt_id] = receipt
         for e in self.s.edges.values():
             if (
                 e.condition
@@ -992,7 +1106,7 @@ class ReferenceLedger:
         return page, f"{self.generation}:{start + limit}" if more else None
 
     async def c_delivery_list(self, cred: Credential, b: dict) -> dict:
-        rows = list(self.s.receipts.values())
+        rows = [r for r in self.s.receipts.values() if self._seen(r["item_id"])]
         if "owner" in cred.roles and not set(cred.roles) & {"dispatcher", "answer_authority"}:
             rows = [
                 r
@@ -1026,7 +1140,11 @@ class ReferenceLedger:
             raise Refusal("forbidden", "an owner reads only its own views")
         rows = []
         for item in self.s.items.values():
-            if item["owner"] != b["owner"] or item["state"] != "open":
+            if (
+                item["owner"] != b["owner"]
+                or item["state"] != "open"
+                or not self._seen(item["item_id"])
+            ):
                 continue
             ask = self.s.asks.get(item.get("_ask") or "")
             ready = self._ready(item)
@@ -1059,7 +1177,8 @@ class ReferenceLedger:
         return out
 
     async def c_feed(self, _cred: Credential, b: dict) -> dict:
-        page, _ = self._page(self.s.events, b)
+        shown = [e for e in self.s.events if "item_id" not in e or self._seen(e["item_id"])]
+        page, _ = self._page(shown, b)
         start = 0 if "after" not in b else int(b["after"].partition(":")[2])
         return {
             "events": page,
@@ -1069,7 +1188,12 @@ class ReferenceLedger:
 
     async def c_evidence_get(self, _cred: Credential, b: dict) -> dict:
         kept = self.s.evidence.get(b["evidence_id"])
-        if kept is None:
+        cited = any(
+            b["evidence_id"] in [e["evidence_id"] for e in holder["evidence"]]
+            for holder in (*self.s.items.values(), *self.s.asks.values())
+            if self._seen(holder["item_id"])
+        )
+        if kept is None or not (cited or _SCOPE.get() is None):
             raise Refusal("not_found", "no such evidence")
         ref, data = kept
         out: dict[str, Any] = {"evidence": dict(ref)}

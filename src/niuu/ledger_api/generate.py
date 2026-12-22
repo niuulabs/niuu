@@ -90,7 +90,7 @@ def openapi() -> dict[str, Any]:
         "openapi": "3.1.0",
         "info": {
             "title": "ledger-api",
-            "version": "1.0",
+            "version": contract.VERSION,
             "description": "The Ledger API, generated from calls.json, errors.json and "
             f"{SCHEMA_REF}. Call paths are relative to the discovery document's rest_base.",
         },

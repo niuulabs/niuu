@@ -27,6 +27,19 @@ def test_every_call_has_schemas_and_known_errors() -> None:
     assert call_defs == set(names)
 
 
+def test_every_protected_step_is_open_to_owner_and_authority() -> None:
+    """protected means "the owner or an answer authority may": both can make the call."""
+    protected = [c for c in contract.calls() if "protected" in c.errors]
+    assert {c.name for c in protected} >= {
+        "item_close",
+        "item_update",
+        "edge_add",
+        "edge_remove",
+    }
+    for c in protected:
+        assert {"owner", "answer_authority"} <= set(c.roles), c.name
+
+
 def test_allowed_errors() -> None:
     assert "forbidden" in contract.allowed_errors("answer")
     assert "forbidden" not in contract.allowed_errors("feed")
@@ -48,6 +61,57 @@ def test_outputs_are_read_leniently() -> None:
     }
     assert contract.schema_errors("Discovery", discovery, lenient=True) == []
     assert contract.schema_errors("Discovery", discovery) != []
+
+
+def test_outputs_of_the_contracts_own_version_use_its_values() -> None:
+    event = {"seq": 1, "at": "2026-12-24T10:00:00Z", "type": "item.finished", "item_id": "I-1"}
+    assert contract.schema_errors("Event", event, lenient=True) == []
+    assert contract.schema_errors("Event", event, lenient=True, exact=True) != []
+    added = {**event, "type": "item.closed", "added": True}
+    assert contract.schema_errors("Event", added, lenient=True, exact=True) == []
+
+
+def test_receipts_name_their_cause() -> None:
+    """An answer's receipt names its ask and acceptance; a cause 1.x adds need not."""
+    base = {
+        "receipt_id": "R-1",
+        "recipient": "agent:steve",
+        "state": "sent",
+        "updated_at": "2026-12-24T10:00:00Z",
+    }
+    ids = {"item_id": "I-1", "ask_id": "A-1", "ask_revision": 1, "acceptance_id": "C-1"}
+    read = {"lenient": True, "exact": True}
+    assert contract.schema_errors("Receipt", {**base, "cause": "answer", **ids}, **read) == []
+    assert contract.schema_errors("Receipt", {**base, **ids}, **read) != []
+    for gone in ids:
+        partial = {k: v for k, v in ids.items() if k != gone}
+        for mode in (read, {"lenient": True}):
+            receipt = {**base, "cause": "answer", **partial}
+            assert contract.schema_errors("Receipt", receipt, **mode) != [], gone
+    later = {**base, "cause": "feedback"}
+    assert contract.schema_errors("Receipt", later, lenient=True) == []
+    assert contract.schema_errors("Receipt", later, **read) != []
+    claim = {"receipt": later, "replayed": False}
+    assert contract.schema_errors("delivery_claim.output", claim, lenient=True) == []
+    answered = {**claim, "receipt": {**base, "cause": "answer", **ids}}
+    assert contract.schema_errors("delivery_claim.output", answered, lenient=True) != []
+
+
+def test_events_of_1_0_name_their_item() -> None:
+    """Every 1.0 type needs an item_id; a type 1.x adds may be about something else."""
+    event = contract.schema_document()["$defs"]["Event"]
+    named = event["properties"]["type"]["enum"]
+    assert event["if"]["properties"]["type"]["enum"] == named
+    base = {"seq": 1, "at": "2026-12-24T10:00:00Z"}
+    for type_ in named:
+        for exact in (True, False):
+            without = contract.schema_errors(
+                "Event", {**base, "type": type_}, lenient=True, exact=exact
+            )
+            assert without != [], (type_, exact)
+    later = {**base, "type": "document.commented", "document_id": "D-1"}
+    assert contract.schema_errors("Event", later, lenient=True) == []
+    assert contract.schema_errors("Event", later, lenient=True, exact=True) != []
 
 
 def test_agents_get_no_answer_tools() -> None:
@@ -94,5 +158,13 @@ def test_missing_contract_is_fatal(tmp_path, monkeypatch) -> None:
 
 def test_timestamps_are_rfc3339() -> None:
     assert contract.schema_errors("Timestamp", "2026-12-24T10:00:00.5+01:00") == []
-    for bad in ("2026-12-24 10:00:00Z", "2026-12-24T10:00:00", "2026-02-30T10:00:00Z"):
+    assert contract.schema_errors("Timestamp", "2026-12-24t10:00:00z") == []
+    for bad in (
+        "2026-12-24 10:00:00Z",
+        "2026-12-24T10:00:00",
+        "2026-02-30T10:00:00Z",
+        "2026-12-24T10:00:00+01:60",
+        "2026-12-24T10:00:00+24:00",
+        "2026-12-24T10:00:0\u0660Z",
+    ):
         assert contract.schema_errors("Timestamp", bad) != [], bad

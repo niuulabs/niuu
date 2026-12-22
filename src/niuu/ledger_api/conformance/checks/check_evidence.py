@@ -34,14 +34,15 @@ def test_copy_is_kept(ledger: Harness) -> None:
 
 def test_pointer_is_kept_pinned(ledger: Harness) -> None:
     """A verifiable pointer is kept pinned; a wrong hash refuses the write."""
+    if not ledger.discovery["evidence"]["pointer_schemes"]:
+        # It keeps no pointers, as it may: test_unkept_pointer_refuses_the_write covers it.
+        return
     fixture = ledger.evidence_fixture
-    if fixture is None:
-        # A Ledger that keeps pointers must prove it verifies them: give it a target.
-        assert not ledger.discovery["evidence"]["pointer_schemes"], (
-            "discovery declares pointer_schemes: add an [evidence] pointer target to the "
-            "credentials file so pointer verification can be checked"
-        )
-        pytest.skip("this Ledger keeps no pointers")
+    # A Ledger that keeps pointers must prove it verifies them: give it a target.
+    assert fixture is not None, (
+        "discovery declares pointer_schemes: add an [evidence] pointer target to the "
+        "credentials file so pointer verification can be checked"
+    )
     pointer = {
         "kind": "pointer",
         "uri": fixture["pointer_uri"],

@@ -27,7 +27,7 @@ ASK = {
     "ask_id": "A-1",
     "item_id": "I-1",
     "item_title": "Ship the change",
-    "dependents": [{"item_id": "I-2", "options": ["yes"]}],
+    "dependents": [{"item_id": "I-2", "title": "Deploy", "options": ["yes"]}],
     "owner": "person:alex",
     "tenant": "home",
     "revision": 2,
@@ -68,6 +68,17 @@ def test_digest_covers_terms_and_ask_identity() -> None:
     assert base.startswith("sha256:") and len(base) == 71
     assert terms_digest({**ASK, "revision": 3}) != base
     assert terms_digest({**ASK, "recipient": "agent:data"}) != base
+
+
+def test_the_digest_covers_terms_it_does_not_know() -> None:
+    option = {**ASK["terms"]["options"][0], "icon": "ship"}
+    for more in ({"audience": "all"}, {"options": [option]}):
+        assert terms_digest({**ASK, "terms": {**ASK["terms"], **more}}) != terms_digest(ASK)
+
+
+def test_digest_ignores_what_a_later_minor_adds_to_a_dependent() -> None:
+    more = [{**d, "state": "open"} for d in ASK["dependents"]]
+    assert terms_digest({**ASK, "dependents": more}) == terms_digest(ASK)
 
 
 def test_answer_is_normalized() -> None:
@@ -117,12 +128,30 @@ def test_known_answer_vectors() -> None:
     d = vectors["digest"]
     assert canonical_text(digest_input(d["ask"])) == d["digest_input_text"]
     assert terms_digest(d["ask"]) == d["digest"]
+    later = vectors["digest_later_term"]
+    changed = {**d["ask"], "terms": {**d["ask"]["terms"], **later["added_terms"]}}
+    assert canonical_text(digest_input(changed)) == later["digest_input_text"]
+    assert terms_digest(changed) == later["digest"] != d["digest"]
     s = vectors["statement"]
     key = private_key_from_seed(s["seed_b64url"])
     assert public_key_b64url(key) == s["public_key_b64url"]
     assert canonical_text(s["statement"]) == s["canonical_text"]
     assert sign_statement(s["statement"], key) == s["signature"]
     assert verify_statement(s["statement"], s["signature"], key.public_key())
+
+
+def test_vector_ask_has_the_contracts_shape() -> None:
+    """Every member of the vector's ask is one the Ask schema accepts (dependents with titles)."""
+    from jsonschema import Draft202012Validator
+
+    from niuu.ledger_api import contract
+
+    defs = contract.schema_document()["$defs"]
+    ask = _vectors()["digest"]["ask"]
+    members = {k: v for k, v in defs["Ask"]["properties"].items() if k in ask}
+    assert set(members) == set(ask)
+    schema = {"type": "object", "properties": members, "$defs": defs}
+    assert [e.message for e in Draft202012Validator(schema).iter_errors(ask)] == []
 
 
 def test_integers_and_unicode_are_bounded() -> None:

@@ -22,6 +22,9 @@ def test_accepted_answer_writes_acceptance_and_receipt(ledger: Harness) -> None:
     assert acceptance["request_id"] == body["request_id"]
     assert receipt["receipt_id"] == acceptance["receipt_id"]
     assert receipt["recipient"] == ask["recipient"] and receipt["state"] == "pending"
+    assert receipt["cause"] == "answer" and receipt["acceptance_id"] == acceptance["acceptance_id"]
+    assert (receipt["ask_id"], receipt["ask_revision"]) == (ask["ask_id"], 1)
+    assert receipt["item_id"] == item["item_id"]
     after = ledger.get_ask(ask["ask_id"])
     assert after["state"] == "answered" and [a["acceptance_id"] for a in after["acceptances"]] == [
         acceptance["acceptance_id"]
@@ -94,6 +97,8 @@ def test_first_answer_stands(ledger: Harness) -> None:
     assert second.code == "ask_answered", second.describe()
     assert second.body["acceptance"]["acceptance_id"] == first["acceptance_id"]
     assert second.body["acceptance"]["answer"] == {"options": ["approve"]}
+    current = second.body.get("current") or {}
+    assert (current.get("ask_id"), current.get("state")) == (ask["ask_id"], "answered")
 
 
 def test_outcome_unknown_retry_replays(ledger: Harness) -> None:

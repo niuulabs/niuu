@@ -29,6 +29,7 @@
       "dependents": [
         {
           "item_id": "I-2",
+          "title": "Deploy to everyone",
           "options": [
             "approve"
           ]
@@ -70,10 +71,18 @@
           "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
         }
       ],
-      "digest": "sha256:edd1b549c5d7bca10d86393d117c1e8a579670301403c58c17df0987952a1857"
+      "digest": "sha256:f3f94791a53f0162c537c5de5da1080efb7b988645babbf3aeb551cefe353183"
     },
-    "digest_input_text": "{\"ask_id\":\"A-1\",\"asking_agent\":\"agent:steve\",\"default\":{\"after\":\"PT4H\",\"option\":\"approve\",\"terms\":\"If you do not answer, it ships.\"},\"dependents\":[{\"item_id\":\"I-2\",\"options\":[\"approve\"]}],\"evidence\":[\"E-1\"],\"item_id\":\"I-1\",\"item_title\":\"Ship the release\",\"needed_by\":\"2026-12-24T10:00:00Z\",\"options\":[{\"id\":\"approve\",\"label\":\"Approve\",\"next_step\":\"The agent ships it.\",\"recommended\":true},{\"id\":\"reject\",\"label\":\"Reject\",\"next_step\":\"The agent drops it.\"}],\"owner\":\"person:alex\",\"question\":\"Ship it?\\nTonight — or tomorrow?\",\"recipient\":\"agent:steve\",\"revision\":2,\"select\":\"one\",\"tenant\":\"home\",\"text\":\"optional\"}",
-    "digest": "sha256:edd1b549c5d7bca10d86393d117c1e8a579670301403c58c17df0987952a1857"
+    "digest_input_text": "{\"ask_id\":\"A-1\",\"asking_agent\":\"agent:steve\",\"default\":{\"after\":\"PT4H\",\"option\":\"approve\",\"terms\":\"If you do not answer, it ships.\"},\"dependents\":[{\"item_id\":\"I-2\",\"options\":[\"approve\"],\"title\":\"Deploy to everyone\"}],\"evidence\":[\"E-1\"],\"item_id\":\"I-1\",\"item_title\":\"Ship the release\",\"needed_by\":\"2026-12-24T10:00:00Z\",\"options\":[{\"id\":\"approve\",\"label\":\"Approve\",\"next_step\":\"The agent ships it.\",\"recommended\":true},{\"id\":\"reject\",\"label\":\"Reject\",\"next_step\":\"The agent drops it.\"}],\"owner\":\"person:alex\",\"question\":\"Ship it?\\nTonight — or tomorrow?\",\"recipient\":\"agent:steve\",\"revision\":2,\"select\":\"one\",\"tenant\":\"home\",\"text\":\"optional\"}",
+    "digest": "sha256:f3f94791a53f0162c537c5de5da1080efb7b988645babbf3aeb551cefe353183"
+  },
+  "digest_later_term": {
+    "description": "digest.ask with added_terms in its terms: a term this version does not know is under the digest too.",
+    "added_terms": {
+      "audience": "The whole team"
+    },
+    "digest_input_text": "{\"ask_id\":\"A-1\",\"asking_agent\":\"agent:steve\",\"audience\":\"The whole team\",\"default\":{\"after\":\"PT4H\",\"option\":\"approve\",\"terms\":\"If you do not answer, it ships.\"},\"dependents\":[{\"item_id\":\"I-2\",\"options\":[\"approve\"],\"title\":\"Deploy to everyone\"}],\"evidence\":[\"E-1\"],\"item_id\":\"I-1\",\"item_title\":\"Ship the release\",\"needed_by\":\"2026-12-24T10:00:00Z\",\"options\":[{\"id\":\"approve\",\"label\":\"Approve\",\"next_step\":\"The agent ships it.\",\"recommended\":true},{\"id\":\"reject\",\"label\":\"Reject\",\"next_step\":\"The agent drops it.\"}],\"owner\":\"person:alex\",\"question\":\"Ship it?\\nTonight — or tomorrow?\",\"recipient\":\"agent:steve\",\"revision\":2,\"select\":\"one\",\"tenant\":\"home\",\"text\":\"optional\"}",
+    "digest": "sha256:fe7bf86f634b5d4d979087f5a29b67a0a42592d4a931a5b9bf6f4cd6cf196f05"
   },
   "statement": {
     "seed_b64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
@@ -86,7 +95,7 @@
       "item_id": "I-1",
       "ask_id": "A-1",
       "ask_revision": 2,
-      "digest": "sha256:edd1b549c5d7bca10d86393d117c1e8a579670301403c58c17df0987952a1857",
+      "digest": "sha256:f3f94791a53f0162c537c5de5da1080efb7b988645babbf3aeb551cefe353183",
       "answer": {
         "options": [
           "approve"
@@ -97,7 +106,7 @@
       "request_id": "app:0001",
       "signed_at": "2026-12-21T12:00:00Z"
     },
-    "canonical_text": "{\"answer\":{\"options\":[\"approve\"],\"text\":\"Ship it after the train. \\\"Quoted\\\" é 😀\"},\"ask_id\":\"A-1\",\"ask_revision\":2,\"authority\":\"authority:forge\",\"basis\":\"explicit\",\"digest\":\"sha256:edd1b549c5d7bca10d86393d117c1e8a579670301403c58c17df0987952a1857\",\"item_id\":\"I-1\",\"owner\":\"person:alex\",\"request_id\":\"app:0001\",\"signed_at\":\"2026-12-21T12:00:00Z\",\"tenant\":\"home\",\"v\":1}",
-    "signature": "56S0Y1NPEPwGWzz1Rj71blszmRNeuFlrJYjSlGBLaGpqTwjcyGsiZ9nUvYm1RNdF6zm652x2chrntCf7HNAtDQ"
+    "canonical_text": "{\"answer\":{\"options\":[\"approve\"],\"text\":\"Ship it after the train. \\\"Quoted\\\" é 😀\"},\"ask_id\":\"A-1\",\"ask_revision\":2,\"authority\":\"authority:forge\",\"basis\":\"explicit\",\"digest\":\"sha256:f3f94791a53f0162c537c5de5da1080efb7b988645babbf3aeb551cefe353183\",\"item_id\":\"I-1\",\"owner\":\"person:alex\",\"request_id\":\"app:0001\",\"signed_at\":\"2026-12-21T12:00:00Z\",\"tenant\":\"home\",\"v\":1}",
+    "signature": "q21O_Y1AUR4gsV3XL9-T4nr3kHTJx8OvMLR3mmjp7TjIUbqXbLwzh0hq6rFAFOgd30l07QmBuf4mWdv5T480Bg"
   }
 }

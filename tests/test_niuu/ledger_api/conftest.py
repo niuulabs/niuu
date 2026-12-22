@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -70,14 +70,17 @@ def serve_ledger(tmp_path: Path) -> Iterator[Callable[..., Served]]:
     servers: list[tuple[uvicorn.Server, threading.Thread]] = []
 
     def start(
-        mutations: frozenset[str] = frozenset(), sections: tuple[str, ...] = tuple(TOKENS)
+        mutations: frozenset[str] = frozenset(),
+        sections: tuple[str, ...] = tuple(TOKENS),
+        pointer_schemes: tuple[str, ...] = ("artifact",),
     ) -> Served:
         key = Ed25519PrivateKey.generate()
         ledger = ReferenceLedger(
             tenant="home",
-            credentials={tok: cred for tok, cred in TOKENS.values()},
+            credentials={tok: replace(cred) for tok, cred in TOKENS.values()},
             authorities={"authority:forge": public_key_b64url(key)},
             mutations=mutations,
+            pointer_schemes=pointer_schemes,
             pointer_targets=POINTER_TARGETS,
         )
         port = _free_port()

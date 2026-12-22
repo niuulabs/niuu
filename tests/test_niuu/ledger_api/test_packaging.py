@@ -38,3 +38,20 @@ def test_binary_maps_the_contract_to_the_wheel_layout() -> None:
     assert (
         mapped["contracts/ledger-api/v1/schemas/*.json"] == "niuu/ledger_api/_contract/v1/schemas/"
     )
+
+
+def test_cli_reference_names_every_option() -> None:
+    """docs/site is generated (scripts/generate_cli_docs.py): rerun it when an option changes."""
+    import typer
+    from typer.main import get_command
+
+    from cli.commands.ledger import create_ledger_commands
+
+    page = (ROOT / "docs/site/reference/cli-niuu.md").read_text()
+    section = page.split("`niuu ledger conformance`\n", 1)[1].split("\n#", 1)[0]
+    niuu = typer.Typer()
+    niuu.add_typer(create_ledger_commands(), name="ledger")  # as cli.app does
+    options = get_command(niuu).commands["ledger"].commands["conformance"].params
+    assert len(options) > 5
+    missing = [o.opts[0] for o in options if f"`{o.opts[0]}`" not in section]
+    assert missing == []

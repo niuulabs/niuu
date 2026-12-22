@@ -7,6 +7,12 @@ import time
 import pytest
 
 from niuu.ledger_api.conformance.harness import Harness
+from niuu.ledger_api.contract import parse_timestamp
+
+#: A Ledger may write its timestamps to the second: two of them may be that far off.
+TIMESTAMP_ROUNDING_S = 1.0
+#: Between two revisions, so the later one shows a later time even at second precision.
+REBASE_GAP_S = 1.1
 
 
 def test_ask_fields_and_digest(ledger: Harness) -> None:
@@ -171,13 +177,25 @@ def test_withdrawn_ask_is_final(ledger: Harness) -> None:
     assert again.code == "ask_closed", again.describe()
 
 
+def _default_delay_s(ask: dict) -> float:
+    due, revised = parse_timestamp(ask["default_due_at"]), parse_timestamp(ask["revised_at"])
+    return (due - revised).total_seconds()
+
+
+def _assert_rebased(now: dict, before: dict) -> None:
+    """A new revision: the owner's permission is reset and the PT1H default counts from it."""
+    assert now["default_permitted"] is False
+    assert parse_timestamp(now["default_due_at"]) > parse_timestamp(before["default_due_at"])
+    assert abs(_default_delay_s(now) - 3600) <= TIMESTAMP_ROUNDING_S
+
+
 def test_consequences_are_bound_to_the_revision(ledger: Harness) -> None:
     """Open ask: a new dependent, its title, or the item's title or body makes a new revision."""
     default = {"option": "approve", "after": "PT1H", "terms": "t"}
     item, ask = ledger.item_with_ask(default=default)
     assert ledger.permit(ask).ok
     task = ledger.create_item(kind="task", title="Ship to everyone")
-    time.sleep(1.1)  # so the re-based default falls due visibly later, even at second precision
+    time.sleep(REBASE_GAP_S)
     ledger.agent.client.call(
         "edge_add",
         {
@@ -192,9 +210,7 @@ def test_consequences_are_bound_to_the_revision(ledger: Harness) -> None:
     assert bound["dependents"] == [
         {"item_id": task["item_id"], "title": "Ship to everyone", "options": ["approve"]}
     ]
-    # A new revision: the owner's permission is reset and the default counts from it.
-    assert bound["default_permitted"] is False
-    assert bound["default_due_at"] > ask["default_due_at"]
+    _assert_rebased(bound, ask)
     assert ledger.answer(ask, ["approve"]).code == "ask_stale"
     steps = [
         (task["item_id"], {"title": "Ship to everyone, now"}),
@@ -203,6 +219,8 @@ def test_consequences_are_bound_to_the_revision(ledger: Harness) -> None:
     ]
     previous = bound
     for target, change in steps:
+        assert ledger.permit(previous).ok
+        time.sleep(REBASE_GAP_S)
         current = ledger.get_item(target)["item"]
         ledger.agent.client.call(
             "item_update",
@@ -216,8 +234,25 @@ def test_consequences_are_bound_to_the_revision(ledger: Harness) -> None:
         now = ledger.get_ask(ask["ask_id"])
         assert now["revision"] == previous["revision"] + 1, change
         assert now["digest"] == ledger.digest_of(now)
+        _assert_rebased(now, previous)
         assert ledger.answer(previous, ["approve"]).code == "ask_stale"
         previous = now
+    # A dependent's body is not shown: the owner's card, permission and default stay as they are.
+    assert ledger.permit(previous).ok
+    current = ledger.get_item(task["item_id"])["item"]
+    ledger.agent.client.call(
+        "item_update",
+        {
+            "request_id": ledger.rid("upd"),
+            "item_id": task["item_id"],
+            "if_revision": current["revision"],
+            "body": "Progress so far",
+        },
+    ).result
+    kept = ledger.get_ask(ask["ask_id"])
+    for member in ("revision", "digest", "default_due_at"):
+        assert kept[member] == previous[member], member
+    assert kept["default_permitted"] is True
     assert previous["item_title"] == "Renamed while asked"
     assert previous["dependents"][0]["title"] == "Ship to everyone, now"
     assert ledger.answer(previous, ["approve"]).ok
@@ -226,7 +261,8 @@ def test_consequences_are_bound_to_the_revision(ledger: Harness) -> None:
 def test_fractional_default_durations(ledger: Harness) -> None:
     """A default after PT0.5S is accepted and falls due from the revision."""
     _, ask = ledger.item_with_ask(default={"option": "approve", "after": "PT0.5S", "terms": "t"})
-    assert ask["terms"]["default"]["after"] == "PT0.5S" and "default_due_at" in ask
+    assert ask["terms"]["default"]["after"] == "PT0.5S"
+    assert abs(_default_delay_s(ask) - 0.5) <= TIMESTAMP_ROUNDING_S
 
 
 def test_options_named_by_dependents_keep_their_meaning(ledger: Harness) -> None:
