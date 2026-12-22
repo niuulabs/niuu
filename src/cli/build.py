@@ -85,6 +85,12 @@ DATA_FILE_MAPPINGS = [
     (REPO_ROOT / "migrations" / "*.sql", "cli/migrations/"),
     (REPO_ROOT / "migrations" / "lineage-aliases.json", "cli/migrations/"),
     (REPO_ROOT / "migrations" / "ting" / "*.sql", "cli/migrations/ting/"),
+    # The Ledger API contract, where an installed niuu.ledger_api reads it (the wheel's layout).
+    (REPO_ROOT / "contracts" / "ledger-api" / "v1" / "*.json", "niuu/ledger_api/_contract/v1/"),
+    (
+        REPO_ROOT / "contracts" / "ledger-api" / "v1" / "schemas" / "*.json",
+        "niuu/ledger_api/_contract/v1/schemas/",
+    ),
 ]
 
 # Imports to exclude from the binary

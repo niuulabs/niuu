@@ -134,6 +134,7 @@ ravn [OPTIONS] COMMAND [ARGS]...
 | [`gateway`](#ravn-gateway) | Start the Ravn gateway (Telegram polling + local HTTP server). |
 | [`inbox-migrate`](#ravn-inbox-migrate) | Move flat resident inbox signal files into the archive and slot queue. |
 | [`join`](#ravn-join) | Put a persona-typed Ravn into a room as an addressable member. |
+| [`learnings-curate`](#ravn-learnings-curate) | Run one learning-curation pass now, outside the dream schedule. |
 | [`leave`](#ravn-leave) | Stop a member's daemon and remove it from the room. |
 | [`listen`](#ravn-listen) | Listen for remotely dispatched tasks via Sleipnir (NIU-505). |
 | [`memory-backfill-embeddings`](#ravn-memory-backfill-embeddings) | Embed indexed episodes that predate embeddings being enabled. |
@@ -248,6 +249,7 @@ ravn flock init --discovery static   # use cluster.yaml instead of mDNS
 ravn flock init --base-port 8480 coordinator coding-agent
 ravn flock init --force   # regenerate from defaults
 ravn flock init --room desk reviewer coder   # nodes join room 'desk'
+ravn flock init --llm-config ./local-model.yaml   # llm: from that file
 ```
 
 | Argument | Required | Description |
@@ -264,7 +266,8 @@ ravn flock init --room desk reviewer coder   # nodes join room 'desk'
 | `--http-gateway`, `--no-http-gateway` | flag | `True` | Enable per-node HTTP/WebSocket gateways. |
 | `--room` | STR |  | Join every node to this room (see 'ravn room ls'). Env: `RAVN_ROOM` |
 | `--rooms-dir` | STR |  | Override the rooms state directory. |
-| `--autonomous`, `--responsive` | flag |  | With --room, keep the self-driving triggers on. Responsive (the default) makes room nodes answer what is addressed to them. |
+| `--autonomous`, `--responsive` | flag |  | Keep or disable self-driving triggers. By default, standalone flocks are autonomous and room flocks are responsive. |
+| `--llm-config` | STR |  | Ravn config file whose llm: section every node uses. Defaults to ~/.ravn/config.yaml when it exists. |
 
 ##### `ravn flock list`
 
@@ -410,6 +413,22 @@ ravn join --persona coder --room desk --here
 | `--here` | flag |  | Run the member in this terminal instead of detaching. |
 | `--force`, `-f` | flag |  | Replace an existing member with the same handle. |
 | `--autonomous` | flag |  | Also enable the self-driving triggers (cron, staleness, wakefulness). |
+
+#### `ravn learnings-curate`
+
+Run one learning-curation pass now, outside the dream schedule.
+
+```bash
+ravn learnings-curate [OPTIONS]
+```
+
+The dream pass judges a bounded number of lesson pairs per run, so a resident with hundreds of candidates recorded before curation existed would take many dreams to consolidate them. This runs the same pass once with a larger budget — the backfill — and prints what it changed. Every change is also recorded on a Mímir audit page. Safe to repeat: pairs it already resolved are retired and not judged again.
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--config` | STR |  | Path to the ravn config file. |
+| `--max-judgments` | INT | `0` | Lesson pairs to judge this run; 0 uses reflection.curation.max_judgments. |
+| `--max-rewrites` | INT | `-1` | Learnings to rewrite procedurally; -1 uses reflection.curation.max_rewrites. |
 
 #### `ravn leave`
 

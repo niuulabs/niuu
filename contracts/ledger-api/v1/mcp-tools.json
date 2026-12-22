@@ -1,0 +1,262 @@
+{
+  "api": "ledger-api",
+  "major": 1,
+  "description": "The MCP tools of a Ledger that declares the mcp capability: one per call marked mcp in calls.json, named ledger_{call}, same input and result. Writes are idempotent by request_id. answer, default_permit and delivery_record are never offered: agents never answer, permit defaults or record deliveries.",
+  "tools": [
+    {
+      "name": "ledger_whoami",
+      "call": "whoami",
+      "description": "The calling credential: principal, tenant, roles, read-only.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/whoami.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/whoami.output"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_item_create",
+      "call": "item_create",
+      "description": "Create an item of any kind under the caller's scoped producer key. The same key with the same content returns the item (created false); with other content it is refused.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/item_create.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/item_create.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_item_get",
+      "call": "item_get",
+      "description": "One item, with its ask when it carries one.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/item_get.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/item_get.output"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_item_update",
+      "call": "item_update",
+      "description": "Change an open item's title or body, based on its current item revision.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/item_update.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/item_update.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_item_close",
+      "call": "item_close",
+      "description": "Close an item done or dropped. Protected (owner or answer authority only) when it carries an open ask or is either end of a conditional edge, whatever the ask's state.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/item_close.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/item_close.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_edge_add",
+      "call": "edge_add",
+      "description": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (owner or answer authority).",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/edge_add.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/edge_add.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_edge_remove",
+      "call": "edge_remove",
+      "description": "Remove a dependency. Removing a conditional edge is protected (owner or answer authority only), whatever the ask's state.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/edge_remove.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/edge_remove.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_ask_open",
+      "call": "ask_open",
+      "description": "Open the one ask of an item: question, options with stable ids and next steps, select, declared free text, recipient, optional default. Revision 1; the Ledger computes the digest and keeps the evidence.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/ask_open.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/ask_open.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_ask_revise",
+      "call": "ask_revise",
+      "description": "A new ask revision (new terms, new digest), by the asking agent, the owner or an answer authority. Options named by a conditional edge that is not yet met keep their id, label, description and next step (option_in_use). An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/ask_revise.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/ask_revise.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_ask_withdraw",
+      "call": "ask_withdraw",
+      "description": "Withdraw an open ask (asking agent, owner or answer authority). Later answers are refused; conditional dependents become blocked, never released.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/ask_withdraw.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/ask_withdraw.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_ask_get",
+      "call": "ask_get",
+      "description": "One ask, with its terms, digest, readiness, default state and every acceptance.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/ask_get.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/ask_get.output"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_delivery_claim",
+      "call": "delivery_claim",
+      "description": "The recipient claims a receipt for one session before acting. Exclusive: another session is refused until the dispatcher releases the claim.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_claim.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_claim.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_delivery_ack",
+      "call": "delivery_ack",
+      "description": "The claiming session reports its explicit outcome: done, failed or declined.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_ack.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_ack.output"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_delivery_list",
+      "call": "delivery_list",
+      "description": "Receipts by state, ask or recipient, for the dispatcher's recovery and reconciliation (an agent sees only its own).",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_list.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/delivery_list.output"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_view",
+      "call": "view",
+      "description": "An owner-scoped neutral view: ready, needs_review, waiting, awaiting_owner.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/view.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/view.output"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_feed",
+      "call": "feed",
+      "description": "The tenant's ordered feed of changes, from a cursor.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/feed.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/feed.output"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "ledger_evidence_get",
+      "call": "evidence_get",
+      "description": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash.",
+      "inputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/evidence_get.input"
+      },
+      "outputSchema": {
+        "$ref": "schemas/ledger-api.schema.json#/$defs/evidence_get.output"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      }
+    }
+  ]
+}

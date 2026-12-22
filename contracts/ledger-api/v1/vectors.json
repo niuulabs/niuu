@@ -1,0 +1,103 @@
+{
+  "description": "Known-answer vectors for ledger-api/1: canonical JSON (RFC 8785, no floats), the terms digest and the Ed25519 statement signature. Implementations in other languages must reproduce every value exactly.",
+  "canonical": [
+    {
+      "value": {
+        "b": 1,
+        "a": [
+          true,
+          null,
+          "x"
+        ],
+        "é": "\u0001\n"
+      },
+      "text": "{\"a\":[true,null,\"x\"],\"b\":1,\"é\":\"\\u0001\\n\"}"
+    },
+    {
+      "value": {
+        "": 1,
+        "😀": 2
+      },
+      "text": "{\"😀\":2,\"\":1}"
+    }
+  ],
+  "digest": {
+    "ask": {
+      "ask_id": "A-1",
+      "item_id": "I-1",
+      "item_title": "Ship the release",
+      "dependents": [
+        {
+          "item_id": "I-2",
+          "options": [
+            "approve"
+          ]
+        }
+      ],
+      "owner": "person:alex",
+      "tenant": "home",
+      "revision": 2,
+      "asking_agent": "agent:steve",
+      "recipient": "agent:steve",
+      "terms": {
+        "question": "Ship it?\nTonight — or tomorrow?",
+        "options": [
+          {
+            "id": "approve",
+            "label": "Approve",
+            "next_step": "The agent ships it.",
+            "recommended": true
+          },
+          {
+            "id": "reject",
+            "label": "Reject",
+            "next_step": "The agent drops it."
+          }
+        ],
+        "select": "one",
+        "text": "optional",
+        "default": {
+          "option": "approve",
+          "after": "PT4H",
+          "terms": "If you do not answer, it ships."
+        },
+        "needed_by": "2026-12-24T10:00:00Z"
+      },
+      "evidence": [
+        {
+          "evidence_id": "E-1",
+          "kind": "copy",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "digest": "sha256:edd1b549c5d7bca10d86393d117c1e8a579670301403c58c17df0987952a1857"
+    },
+    "digest_input_text": "{\"ask_id\":\"A-1\",\"asking_agent\":\"agent:steve\",\"default\":{\"after\":\"PT4H\",\"option\":\"approve\",\"terms\":\"If you do not answer, it ships.\"},\"dependents\":[{\"item_id\":\"I-2\",\"options\":[\"approve\"]}],\"evidence\":[\"E-1\"],\"item_id\":\"I-1\",\"item_title\":\"Ship the release\",\"needed_by\":\"2026-12-24T10:00:00Z\",\"options\":[{\"id\":\"approve\",\"label\":\"Approve\",\"next_step\":\"The agent ships it.\",\"recommended\":true},{\"id\":\"reject\",\"label\":\"Reject\",\"next_step\":\"The agent drops it.\"}],\"owner\":\"person:alex\",\"question\":\"Ship it?\\nTonight — or tomorrow?\",\"recipient\":\"agent:steve\",\"revision\":2,\"select\":\"one\",\"tenant\":\"home\",\"text\":\"optional\"}",
+    "digest": "sha256:edd1b549c5d7bca10d86393d117c1e8a579670301403c58c17df0987952a1857"
+  },
+  "statement": {
+    "seed_b64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "public_key_b64url": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+    "statement": {
+      "v": 1,
+      "authority": "authority:forge",
+      "owner": "person:alex",
+      "tenant": "home",
+      "item_id": "I-1",
+      "ask_id": "A-1",
+      "ask_revision": 2,
+      "digest": "sha256:edd1b549c5d7bca10d86393d117c1e8a579670301403c58c17df0987952a1857",
+      "answer": {
+        "options": [
+          "approve"
+        ],
+        "text": "Ship it after the train. \"Quoted\" é 😀"
+      },
+      "basis": "explicit",
+      "request_id": "app:0001",
+      "signed_at": "2026-12-21T12:00:00Z"
+    },
+    "canonical_text": "{\"answer\":{\"options\":[\"approve\"],\"text\":\"Ship it after the train. \\\"Quoted\\\" é 😀\"},\"ask_id\":\"A-1\",\"ask_revision\":2,\"authority\":\"authority:forge\",\"basis\":\"explicit\",\"digest\":\"sha256:edd1b549c5d7bca10d86393d117c1e8a579670301403c58c17df0987952a1857\",\"item_id\":\"I-1\",\"owner\":\"person:alex\",\"request_id\":\"app:0001\",\"signed_at\":\"2026-12-21T12:00:00Z\",\"tenant\":\"home\",\"v\":1}",
+    "signature": "56S0Y1NPEPwGWzz1Rj71blszmRNeuFlrJYjSlGBLaGpqTwjcyGsiZ9nUvYm1RNdF6zm652x2chrntCf7HNAtDQ"
+  }
+}
