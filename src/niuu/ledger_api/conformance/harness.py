@@ -188,6 +188,7 @@ class Harness:
             "owner": owner or self.owner.principal,
             "kind": kind,
             "title": extra.pop("title", f"conformance {self.run_id}"),
+            "reason": "The conformance suite needs an item.",
             **extra,
         }
         return self.party(by).client.call("item_create", body).result["item"]
@@ -240,14 +241,20 @@ class Harness:
         self, name: str, principal: str | None = None, by: str = "owner", **extra: Any
     ) -> list[str]:
         """The item ids of one view, every page of it."""
-        ids: list[str] = []
+        return [i["item_id"] for i in Harness.view_rows(self, name, principal, by, **extra)]
+
+    def view_rows(
+        self, name: str, principal: str | None = None, by: str = "owner", **extra: Any
+    ) -> list[dict[str, Any]]:
+        """The items of one view, every page of it."""
+        rows: list[dict[str, Any]] = []
         seen: set[str] = set()
         body = {"name": name, "principal": principal or self.owner.principal, **extra}
         while True:
             result = self.party(by).client.call("view", body).result
-            ids.extend(i["item_id"] for i in result["items"])
+            rows.extend(result["items"])
             if "next" not in result:
-                return ids
+                return rows
             assert result["next"] not in seen, "the view's cursor did not advance"
             seen.add(result["next"])
             body = {**body, "after": result["next"]}

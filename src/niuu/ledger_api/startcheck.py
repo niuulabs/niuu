@@ -53,6 +53,11 @@ def check_ledger(*, url: str, token: str, principal: str, timeout_s: float) -> S
         who = client.call("whoami", {})
         if not who.ok:
             raise LedgerStartCheckError(f"whoami refused the credential: {who.describe()}")
+        misplaced = contract.misplaced_roles(who.result["principal"], who.result["roles"])
+        if misplaced:
+            raise LedgerStartCheckError(
+                f"{who.result['principal']} holds {', '.join(misplaced)}: no agent or session may"
+            )
         page = min(CHECK_PAGE, document["limits"]["max_page"])
         for view in VIEWS:
             reply = client.call("view", {"name": view, "principal": principal, "limit": page})

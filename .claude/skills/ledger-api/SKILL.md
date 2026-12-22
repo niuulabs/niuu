@@ -19,6 +19,8 @@ work around an open question. The contract: `docs/ledger-api/README.md`; tools: 
 
 - Give each write a fresh `request_id` you generate (not derived from text). If a call times out or the Ledger is
   unavailable, **retry with the same `request_id` and the same body**, nothing else, until you get an answer.
+- Give each item a `reason`: one line on why the task exists, for whoever finds it later ("The nightly backup failed
+  twice"). `"n/a"` only when the title says it all. It can't be changed afterwards.
 - Give each item a `producer_key` that is stable for the thing you are recording (re-sending it returns the same item).
 
 ## Work for you and for others

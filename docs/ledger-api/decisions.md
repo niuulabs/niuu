@@ -70,6 +70,8 @@ addition or, where it would break a reader, by `2`.
     the card and the digest show who. This replaced "an item's owner is the person the work is for" before 1.0 was built.
 28. **`steward`.** A person who steers every item of the tenant without deciding other people's asks. `owner` stays narrow
     (a person on their own items): 1.x may widen it, not narrow it.
-29. **A complete run needs seven credentials and one more person's name** (owner, steward, two agents, an authority with
+29. **A reason for every item.** Whoever creates an item says in one line why, or `"n/a"`. Asking for it later would refuse
+    input that 1.0 accepted, so it is required from the start.
+30. **A complete run needs seven credentials and one more person's name** (owner, steward, two agents, an authority with
     its signing key, a dispatcher, a read-only one; `other_owner`), and a pointer target when the Ledger keeps pointers. A Ledger's
     test instance provisions them; the suite never needs the Ledger's own secrets.

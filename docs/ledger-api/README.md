@@ -73,7 +73,8 @@ withdraw the ask while it is open, revise it also once answered. It does **not**
 through an answer authority.
 
 A credential with the `agent` role never also holds `owner`, `steward`, `answer_authority` or `dispatcher`: an agent
-never decides, whatever an item's fields say.
+never decides, whatever an item's fields say. A credential whose principal is an `agent:` or a `session:` never holds
+`owner`, `steward` or `answer_authority` either, whatever its other roles.
 
 When a credential is bound to one session (an agent's Forge session credential; `whoami` shows `session`), every
 `session` it sends in a claim or acknowledgement must be that one (`forbidden` otherwise). A credential not bound to a
@@ -114,10 +115,17 @@ and whitespace do not matter.
 
 ## Items
 
-An item has a tenant, an owner, a kind, a title, an optional body, a state (`open`, `done`, `dropped`), an **item
+An item has a tenant, an owner, a kind, a title, a reason, an optional body, a state (`open`, `done`, `dropped`), an **item
 revision** (bumped by any change to it) and its producer (`principal` and `key`). The core kinds are `task`,
 `decision`, `approval` and `waiting`; discovery lists any others. An implementation may keep more on an item (its own
 layer); nothing here requires it.
+
+An item's **reason** says in one line why it exists: 1 to 500 characters, not only spaces. `item_create` requires it; a
+missing or blank one is `validation_failed`, with a message that says what to send. `"n/a"` is valid where the title says
+it all. It is the reason given at creation and never changes, neither by `item_update` nor by a hand-over. It is part of
+the content a producer key names: the same key with another reason is `producer_key_conflict`. An item from before reasons
+were asked for shows none, and a Ledger never makes one up. One from before 1.0 may be longer, up to 2,000 characters: it
+is shown whole, never cut. One line is the advice; a line break is not refused.
 
 An item's **owner** is whoever is responsible for it: a **person, an agent or a session**. `item_create` names the owner,
 and an agent may file work for another agent, which finds it in its `ready` view. `item_update {owner}` hands an open item

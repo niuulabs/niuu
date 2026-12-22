@@ -82,6 +82,9 @@ MUTANTS = {
     ),
     "asked_titles_locked": ("check_protection", {"test_other_answered_items_may_be_retitled"}),
     "dependent_body_revises": ("check_asks", {"test_consequences_are_bound_to_the_revision"}),
+    "reason_optional": ("check_items", {"test_every_item_says_why_it_exists"}),
+    "reason_outside_key": ("check_items", {"test_the_reason_stays_as_it_was_given"}),
+    "reason_follows_updates": ("check_items", {"test_the_reason_stays_as_it_was_given"}),
     "agents_own_nothing": ("check_items", {"test_an_agent_files_work_for_another_agent"}),
     "item_owner_protects": (
         "check_protection",
@@ -377,6 +380,7 @@ def test_echoed_credential_is_redacted(serve_ledger: Callable[..., Served]) -> N
                 "owner": "person:alex",
                 "kind": "task",
                 "title": "tok-agent",
+                "reason": "n/a",
             },
         )
     finally:
@@ -479,6 +483,7 @@ def _asked(client: LedgerClient, **terms: object) -> tuple[dict, dict]:
         owner="person:alex",
         kind="decision",
         title="Asked",
+        reason="n/a",
     ).result["item"]
     ask = _write(client, "ask_open", item_id=item["item_id"], terms=_terms(**terms)).result["ask"]
     return item, ask
@@ -705,7 +710,7 @@ def test_reference_scope_follows_a_hand_over(serve_ledger: Callable[..., Served]
     other = LedgerClient(served.url + "/ledger-api/v1", "tok-other", 5.0)
     served.ledger.credentials["tok-agent"].scope = frozenset({"agent:steve"})
     try:
-        body = {"owner": "agent:steve", "kind": "task", "title": "T"}
+        body = {"owner": "agent:steve", "kind": "task", "title": "T", "reason": "n/a"}
         gone, kept = (
             _write(mine, "item_create", producer_key=key, **body).result["item"]
             for key in ("scope-gone", "scope-kept")
@@ -732,6 +737,39 @@ def test_reference_scope_follows_a_hand_over(serve_ledger: Callable[..., Served]
     finally:
         mine.close()
         other.close()
+
+
+def test_an_old_item_shows_no_reason(serve_ledger: Callable[..., Served]) -> None:
+    """An item from before reasons were asked for has none, and nothing fills it in."""
+    served = serve_ledger()
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0, exact=True)
+    try:
+        item, _ = _asked(client)
+        del served.ledger.s.items[item["item_id"]]["reason"]
+        update = {"item_id": item["item_id"], "if_revision": 2, "body": "news", "owner": "agent:x"}
+        assert "reason" not in _write(client, "item_update", **update).result["item"]
+        assert "reason" not in client.call("item_get", {"item_id": item["item_id"]}).result["item"]
+        old = "x" * 2000
+        served.ledger.s.items[item["item_id"]]["reason"] = old
+        assert client.call("item_get", {"item_id": item["item_id"]}).result["item"]["reason"] == old
+        assert client.violations == []
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("principal", ["agent:forge", "session:s-1"])
+def test_no_agent_or_session_is_an_authority(
+    serve_ledger: Callable[..., Served], tmp_path: Path, principal: str
+) -> None:
+    """The suite and Forge's start check refuse such a credential, whatever its other roles."""
+    from niuu.ledger_api.startcheck import LedgerStartCheckError, check_ledger
+
+    served = serve_ledger()
+    served.ledger.credentials["tok-authority"].principal = principal
+    code, report = _run(served, tmp_path, select="test_every_credential_resolves_to_its_role")
+    assert code == 1 and principal in report["results"][0]["detail"]
+    with pytest.raises(LedgerStartCheckError, match="answer_authority"):
+        check_ledger(url=served.url, token="tok-authority", principal="person:alex", timeout_s=5)
 
 
 def test_start_check_reads_past_a_later_event(serve_ledger: Callable[..., Served]) -> None:

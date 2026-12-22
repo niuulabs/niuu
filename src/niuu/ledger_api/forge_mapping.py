@@ -25,6 +25,8 @@ from niuu.domain.notifications import (
 TITLE_MAX_CHARS = 200
 OPTION_ID_MAX_CHARS = 64
 #: What an action item with no options is answered with.
+#: Why such an item exists; the notification says no more about it.
+REASON = "An agent asked this through a Forge notification."
 ACTION_DONE_OPTION = {
     "id": "done",
     "label": "Done",
@@ -138,6 +140,7 @@ def map_item(item: AskItem, *, notification_id: str, owner: str, decider: str) -
         "owner": owner,
         "kind": "task" if item.kind == "action" else "decision",
         "title": title,
+        "reason": REASON,
     }
     return MappedAsk(
         forge_item_id=item.id,

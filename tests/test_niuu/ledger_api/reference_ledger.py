@@ -79,6 +79,9 @@ MUTATIONS = frozenset(
         "causeless_receipts",
         "events_without_item",
         "undeclared_protection",
+        "reason_optional",
+        "reason_outside_key",
+        "reason_follows_updates",
     }
 )
 OPEN_RECEIPT_STATES = {"pending", "sent", "unknown", "claimed"}
@@ -249,7 +252,11 @@ class ReferenceLedger:
             if self.later_terms and isinstance(body.get("terms"), dict):
                 terms = {k: v for k, v in body["terms"].items() if k not in self.later_terms}
                 named = {**body, "terms": terms}
+            if "reason_optional" in self.mutations and name == "item_create":
+                named = {"reason": "n/a", **named}
             problems = contract.schema_errors(f"{name}.input", named)
+            if name == "item_create" and any("reason" in p for p in problems):
+                problems.insert(0, 'send reason: one line on why this task exists, or "n/a"')
             if problems:
                 raise Refusal("validation_failed", "; ".join(problems)[:1900])
             definition = contract.call(name)
@@ -506,9 +513,10 @@ class ReferenceLedger:
         self._own_items_only(cred, b["owner"])
         if b["kind"] not in self.kinds:
             raise Refusal("validation_failed", "unknown kind")
-        content = canonical_bytes(
-            {k: b.get(k) for k in ("owner", "kind", "title", "body", "evidence")}
-        )
+        named = ("owner", "kind", "title", "reason", "body", "evidence")
+        if "reason_outside_key" in self.mutations:
+            named = tuple(k for k in named if k != "reason")
+        content = canonical_bytes({k: b.get(k) for k in named})
         known = self.s.producer_keys.get((cred.principal, b["producer_key"]))
         if known is not None:
             self._item(known[0])  # not_found once it is outside the scope, whatever is sent
@@ -534,8 +542,9 @@ class ReferenceLedger:
             "updated_at": now,
             "evidence": evidence,
         }
-        if "body" in b:
-            item["body"] = b["body"]
+        for k in ("reason", "body"):
+            if k in b:
+                item[k] = b[k]
         self.s.items[item_id] = item
         self.s.producer_keys[(cred.principal, b["producer_key"])] = (item_id, content)
         self._event("item.created", item_id, cred.principal)
@@ -595,6 +604,8 @@ class ReferenceLedger:
         for k in ("title", "body"):
             if k in b:
                 item[k] = b[k]
+        if "reason_follows_updates" in self.mutations:
+            item["reason"] = b.get("body", item.get("reason"))
         before, after = item["owner"], b.get("owner", item["owner"])
         item["owner"] = after
         self._touch(item)

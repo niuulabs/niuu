@@ -157,7 +157,7 @@
     "/item_create": {
       "post": {
         "operationId": "item_create",
-        "summary": "Create an item of any kind under the caller's scoped producer key. Its owner is whoever is responsible for it: a person, an agent (another one too) or a session. The same key with the same content returns the item (created false); with other content it is refused.",
+        "summary": "Create an item of any kind under the caller's scoped producer key. Its owner is whoever is responsible for it: a person, an agent (another one too) or a session. reason says in one line why the task exists (\"n/a\" is valid) and never changes. The same key with the same content returns the item (created false); with other content it is refused.",
         "x-ledger-roles": [
           "owner",
           "steward",

@@ -17,6 +17,7 @@ def _create_body(ledger: Harness, key: str, title: str) -> dict:
         "owner": ledger.owner.principal,
         "kind": "task",
         "title": title,
+        "reason": "The conformance suite needs an item.",
     }
 
 
@@ -39,6 +40,43 @@ def test_producer_key_with_other_content_is_refused(ledger: Harness) -> None:
     reply = ledger.agent.client.call("item_create", _create_body(ledger, key, "two"))
     assert reply.code == "producer_key_conflict", reply.describe()
     assert reply.body.get("item_id") == first["item"]["item_id"]
+
+
+def test_every_item_says_why_it_exists(ledger: Harness) -> None:
+    """A missing, blank or overlong reason is refused with a message that names it; "n/a" is one."""
+    for reason in (None, "", " \t ", "x" * 501):
+        body = _create_body(ledger, ledger.rid("key"), "why")
+        body = {k: v for k, v in body.items() if k != "reason"}
+        if reason is not None:
+            body["reason"] = reason
+        reply = ledger.agent.client.call("item_create", body)
+        assert reply.code == "validation_failed", f"{reason!r}: {reply.describe()}"
+        assert "reason" in reply.body["error"].lower(), reply.describe()
+    for reason in ("n/a", "x" * 500):
+        body = _create_body(ledger, ledger.rid("key"), "why") | {"reason": reason}
+        assert ledger.agent.client.call("item_create", body).result["item"]["reason"] == reason
+
+
+def test_the_reason_stays_as_it_was_given(ledger: Harness) -> None:
+    """Every read shows it; an update or a hand-over keeps it, and no update can set it."""
+    why = "The customer asked for it on Monday."
+    key = ledger.rid("key")
+    body = _create_body(ledger, key, "why") | {"reason": why}
+    item = ledger.agent.client.call("item_create", body).result["item"]
+    # Only the reason differs here: nothing else may be what makes it a conflict.
+    other = {**body, "request_id": ledger.rid("item"), "reason": "Another reason"}
+    reply = ledger.agent.client.call("item_create", other)
+    assert reply.code == "producer_key_conflict", reply.describe()
+    revision = {"item_id": item["item_id"], "if_revision": item["revision"]}
+    rewrite = {"request_id": ledger.rid("upd"), **revision, "reason": "Something else"}
+    reply = ledger.agent.client.call("item_update", rewrite)
+    assert reply.code == "validation_failed", reply.describe()
+    owner = ledger.other_agent.principal
+    moved = _hand_over(ledger, "agent", item, owner, title="Renamed", body="Progress")
+    assert moved.result["item"]["reason"] == why
+    assert ledger.get_item(item["item_id"], by="agent")["item"]["reason"] == why
+    rows = ledger.view_rows("ready", owner, by="agent")
+    assert [r["reason"] for r in rows if r["item_id"] == item["item_id"]] == [why]
 
 
 def test_producer_keys_are_scoped_to_the_producer(ledger: Harness) -> None:

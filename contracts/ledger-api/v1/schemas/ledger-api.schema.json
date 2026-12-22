@@ -51,6 +51,10 @@
       "pattern": "^sha256:[0-9a-f]{64}$"
     },
     "Title": {"type": "string", "minLength": 1, "maxLength": 200},
+    "Reason": {
+      "description": "One line: why this task exists. \"n/a\" is valid when the title says it all. Blank is refused.",
+      "type": "string", "minLength": 1, "maxLength": 500, "pattern": "\\S"
+    },
     "Body": {"type": "string", "maxLength": 20000},
     "ItemState": {"type": "string", "enum": ["open", "done", "dropped"]},
     "Role": {"type": "string", "enum": ["owner", "steward", "agent", "answer_authority", "dispatcher"]},
@@ -258,6 +262,7 @@
         "owner": {"description": "Who is responsible for the item: a person, an agent or a session. It gives no say over an ask.", "$ref": "#/$defs/Principal"},
         "kind": {"$ref": "#/$defs/Kind"},
         "title": {"$ref": "#/$defs/Title"},
+        "reason": {"description": "Why the item was created, as given then; it never changes. Absent on an item from before reasons were asked for: a Ledger never makes one up. Longer than item_create takes (500), because a reason from before 1.0 may be and is never cut.", "type": "string", "minLength": 1, "maxLength": 2000},
         "body": {"$ref": "#/$defs/Body"},
         "state": {"$ref": "#/$defs/ItemState"},
         "revision": {"description": "The item's own revision: any change bumps it. Not the ask revision.", "type": "integer", "minimum": 1},
@@ -427,13 +432,14 @@
     "item_create.input": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["request_id", "producer_key", "owner", "kind", "title"],
+      "required": ["request_id", "producer_key", "owner", "kind", "title", "reason"],
       "properties": {
         "request_id": {"$ref": "#/$defs/RequestId"},
         "producer_key": {"description": "The producer's own key for this item, unique per producing principal (scoped producer key).", "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,200}$"},
         "owner": {"description": "Who is responsible for the item: a person, an agent or a session; an agent may name another.", "$ref": "#/$defs/Principal"},
         "kind": {"$ref": "#/$defs/Kind"},
         "title": {"$ref": "#/$defs/Title"},
+        "reason": {"$ref": "#/$defs/Reason"},
         "body": {"$ref": "#/$defs/Body"},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/EvidenceInput"}, "maxItems": 16}
       }

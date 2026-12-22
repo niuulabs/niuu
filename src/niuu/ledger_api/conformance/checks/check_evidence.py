@@ -67,6 +67,7 @@ def test_pointer_is_kept_pinned(ledger: Harness) -> None:
             "owner": ledger.owner.principal,
             "kind": "task",
             "title": "wrong pointer",
+            "reason": "n/a",
             "evidence": [wrong],
         }
         reply = ledger.agent.client.call("item_create", body)
@@ -83,6 +84,7 @@ def test_unkept_pointer_refuses_the_write(ledger: Harness) -> None:
         "owner": ledger.owner.principal,
         "kind": "task",
         "title": "unkept",
+        "reason": "n/a",
         "evidence": [
             {"kind": "pointer", "uri": "conformance-unkept:x", "version": "1", "sha256": "0" * 64}
         ],

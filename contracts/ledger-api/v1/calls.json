@@ -7,7 +7,7 @@
      "summary": "The calling credential: principal, tenant, roles, read-only.",
      "errors": ["validation_failed", "unauthenticated"]},
     {"name": "item_create", "write": true, "mcp": true, "roles": ["owner", "steward", "agent"],
-     "summary": "Create an item of any kind under the caller's scoped producer key. Its owner is whoever is responsible for it: a person, an agent (another one too) or a session. The same key with the same content returns the item (created false); with other content it is refused.",
+     "summary": "Create an item of any kind under the caller's scoped producer key. Its owner is whoever is responsible for it: a person, an agent (another one too) or a session. reason says in one line why the task exists (\"n/a\" is valid) and never changes. The same key with the same content returns the item (created false); with other content it is refused.",
      "errors": ["validation_failed", "unauthenticated", "forbidden", "not_found", "request_id_reused", "producer_key_conflict", "evidence_not_kept"]},
     {"name": "item_get", "write": false, "mcp": true, "roles": ["owner", "steward", "agent", "answer_authority", "dispatcher"],
      "summary": "One item, with its ask when it carries one.",

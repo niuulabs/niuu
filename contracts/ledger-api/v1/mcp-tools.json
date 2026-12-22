@@ -21,7 +21,7 @@
     {
       "name": "ledger_item_create",
       "call": "item_create",
-      "description": "Create an item of any kind under the caller's scoped producer key. Its owner is whoever is responsible for it: a person, an agent (another one too) or a session. The same key with the same content returns the item (created false); with other content it is refused.",
+      "description": "Create an item of any kind under the caller's scoped producer key. Its owner is whoever is responsible for it: a person, an agent (another one too) or a session. reason says in one line why the task exists (\"n/a\" is valid) and never changes. The same key with the same content returns the item (created false); with other content it is refused.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/item_create.input"
       },

@@ -52,6 +52,8 @@ def test_every_credential_resolves_to_its_role(ledger: Harness) -> None:
         role = EXPECTED_ROLE.get(name)
         if role is not None:
             assert role in party.roles, f"[{name}] ({party.principal}) lacks role {role}"
+        misplaced = contract.misplaced_roles(party.principal, party.roles)
+        assert not misplaced, f"[{name}] ({party.principal}) holds {misplaced}"
         if "agent" in party.roles:
             # An agent credential never also acts as a person, answers, permits or dispatches.
             extra = set(party.roles) & {"owner", "steward", "answer_authority", "dispatcher"}
