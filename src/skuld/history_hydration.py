@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -107,6 +108,7 @@ async def fetch_durable_state_frames(
     collapse_terminal_runs: bool = False,
     payload_keys: frozenset[str] = frozenset(),
     what: str = "Durable session state",
+    latest_by: Callable[[_HistoryFrame], str | None] | None = None,
 ) -> list[_HistoryFrame]:
     """Every frame of *kinds* up to *head*, read with Forge's kind filter.
 
@@ -121,6 +123,14 @@ async def fetch_durable_state_frames(
     output that makes up the rest of it. Such a read leaves out the gap and conflict
     sentinels (they carry none of the keys), so it is only ever made alongside a whole
     read of the same horizon that includes them.
+
+    With *latest_by*, a state that is logged again at every change (a peer message is
+    written whole each time it is accepted, handed over or taken) is folded as it
+    streams: the function names the identity of a frame (``None`` for a frame that is
+    kept as it is), and a later frame replaces the earlier one of the same identity.
+    The budget then counts what is *kept*, the state itself, not every rewrite of it,
+    so a long-lived session's restart is bounded by its state and not by how often that
+    state changed. The frames come back in the order of their latest write.
     """
     wanted = kinds if payload_keys else kinds | _GAP_KINDS
     params = [("show_internal", "true"), *(("kind", k) for k in sorted(wanted))]
@@ -130,25 +140,29 @@ async def fetch_durable_state_frames(
         params.append(("collapse_terminal_runs", "true"))
     async with asyncio.timeout(timeout_seconds):
         frames: list[_HistoryFrame] = []
+        latest: dict[str, tuple[_HistoryFrame, int]] = {}
         consumed = 0
         cursor = 0
         while cursor < head:
+            # With latest_by, a page may be as large as what is left of the budget on its
+            # own; what counts against it is what is kept (below).
             page, size = await _read_json(
                 client,
                 path,
-                remaining=max_bytes - consumed,
+                remaining=max_bytes if latest_by else max_bytes - consumed,
                 params=[*params, ("after", cursor), ("limit", page_size)],
                 what=what,
             )
-            consumed += size
+            if not latest_by:
+                consumed += size
             if not isinstance(page, list):
                 raise ValueError("Durable history page must be an array")
             if not page:
-                return frames
+                return _in_log_order(frames, latest)
             for row in page:
                 cursor = _row_seq(row, session_id=session_id, previous=cursor)
                 if cursor > head:
-                    return frames
+                    return _in_log_order(frames, latest)
                 if row.get("kind") not in wanted:
                     raise ValueError(
                         f"Forge answered a kind-filtered log read with a {row.get('kind')!r} "
@@ -157,10 +171,32 @@ async def fetch_durable_state_frames(
                     )
                 if payload_keys:
                     _require_projected(row, payload_keys)
-                frames.append(_history_frame(row, session_id=session_id))
-                if len(frames) > max_frames:
+                frame = _history_frame(row, session_id=session_id)
+                identity = latest_by(frame) if latest_by else None
+                if identity is not None:
+                    row_bytes = len(json.dumps(row))
+                    previous = latest.pop(identity, None)
+                    if previous is not None:
+                        consumed -= previous[1]
+                    # Re-inserted last: the dict keeps the order of the latest writes.
+                    latest[identity] = (frame, row_bytes)
+                    consumed += row_bytes
+                    if consumed > max_bytes:
+                        raise HistoryBudgetExceededError(MAX_BYTES_KNOB, what)
+                else:
+                    frames.append(frame)
+                if len(frames) + len(latest) > max_frames:
                     raise HistoryBudgetExceededError(MAX_FRAMES_KNOB, what)
+        return _in_log_order(frames, latest)
+
+
+def _in_log_order(
+    frames: list[_HistoryFrame], latest: dict[str, tuple[_HistoryFrame, int]]
+) -> list[_HistoryFrame]:
+    """The kept frames and the latest frame of each folded identity, by seq."""
+    if not latest:
         return frames
+    return sorted([*frames, *(frame for frame, _ in latest.values())], key=lambda f: f.seq)
 
 
 def _require_projected(row: dict, payload_keys: frozenset[str]) -> None:

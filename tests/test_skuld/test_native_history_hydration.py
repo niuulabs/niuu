@@ -532,3 +532,60 @@ async def test_state_read_refuses_an_invalid_head():
     ) as client:
         with pytest.raises(ValueError, match="invalid head"):
             await read_durable_head(client, path="/log", max_bytes=1024)
+
+
+def _peer_row(seq, message_id, *, injected, body="x" * 2000):
+    return _row(
+        seq,
+        "peer_message",
+        {"type": "peer_message", "envelope": {"message_id": message_id, "body": body}},
+    ) | {"payload": {"envelope": {"message_id": message_id, "body": body}, "injected": injected}}
+
+
+def _latest_message(frame):
+    return frame.payload["envelope"]["message_id"] if frame.kind == "peer_message" else None
+
+
+async def _read_peers(client, *, max_bytes, latest_by=_latest_message, max_frames=100):
+    return await fetch_durable_state_frames(
+        client,
+        session_id=_SID,
+        path=f"/api/v1/forge/sessions/{_SID}/log",
+        kinds=frozenset({"peer_message", "result"}),
+        head=1000,
+        timeout_seconds=5,
+        page_size=1000,
+        max_frames=max_frames,
+        max_bytes=max_bytes,
+        latest_by=latest_by,
+    )
+
+
+async def test_a_message_logged_again_at_every_change_counts_once_against_the_budget():
+    rewrites = [_peer_row(10 + n, "m1", injected=n > 40) for n in range(60)]
+    other = [_peer_row(100, "m2", injected=False)]
+    rows = [*rewrites, *other, _history()[2] | {"seq": 101}]
+    # Forge pages the log: five rows at a time, each page keyed by the cursor it follows.
+    pages = {0: rows[:5]} | {rows[i - 1]["seq"]: rows[i : i + 5] for i in range(5, len(rows), 5)}
+    async with _state_client(pages) as client:
+        frames = await _read_peers(client, max_bytes=16 * 1024)
+
+    assert [(f.seq, f.kind) for f in frames] == [
+        (69, "peer_message"),
+        (100, "peer_message"),
+        (101, "result"),
+    ]
+    assert frames[0].payload["injected"] is True
+    # 61 rewrites of 2 KB would be 120 KB read whole: the bytes read are not what is budgeted.
+    async with _state_client(pages) as client:
+        with pytest.raises(HistoryBudgetExceededError, match="history_hydration_max_bytes"):
+            await _read_peers(client, max_bytes=16 * 1024, latest_by=None)
+
+
+async def test_the_state_that_is_kept_still_has_a_budget_that_names_its_knob():
+    page = [_peer_row(10 + n, f"m{n}", injected=True) for n in range(20)]
+    async with _state_client({0: page}) as client:
+        with pytest.raises(HistoryBudgetExceededError, match="raise history_hydration_max_bytes"):
+            await _read_peers(client, max_bytes=16 * 1024)
+        with pytest.raises(HistoryBudgetExceededError, match="raise history_hydration_max_frames"):
+            await _read_peers(client, max_bytes=1 << 20, max_frames=5)
