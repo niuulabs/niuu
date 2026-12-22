@@ -273,6 +273,7 @@ class Inspector(HostInspector):
         self.error = error
         self.leave_error: Exception | None = None
         self.prune_error: Exception | None = None
+        self.audit_error: Exception | None = None
         self.audits: list[tuple[UUID, tuple[int, ...], bool]] = []
         self.pruned: list[UUID] = []
         self.order: list[str] = []
@@ -286,6 +287,8 @@ class Inspector(HostInspector):
     async def audit(self, host, *, live_slots, clean):
         if self.error is not None:
             raise self.error
+        if self.audit_error is not None:
+            raise self.audit_error
         self.audits.append((host.id, tuple(live_slots), clean))
         self.order.append("audit")
         return self.findings

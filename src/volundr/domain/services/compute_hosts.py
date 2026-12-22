@@ -735,9 +735,14 @@ class ComputeHostService:
                 pruned: tuple[str, ...] = ()
             except (RuntimeError, OSError) as exc:
                 pruned = (f"Forge could not prune the host's image cache: {_reason(exc)}",)
-            findings = await self._inspector.audit(
-                host, live_slots=[binding.slot for binding in live], clean=False
-            )
+            # Reached already here too: an audit that runs out of time is a finding. It
+            # proved nothing about the slots, so the host takes no sessions.
+            try:
+                findings = await self._inspector.audit(
+                    host, live_slots=[binding.slot for binding in live], clean=False
+                )
+            except TimeoutError as exc:
+                findings = (f"Forge could not finish the host's audit: {_reason(exc)}",)
             findings = (*pruned, *findings)
             observed = facts.get("platform")
             if observed != platform.value:
