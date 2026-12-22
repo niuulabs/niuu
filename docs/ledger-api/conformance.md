@@ -23,8 +23,10 @@ TOML, one section per party. A secret may be inline (`token`, `signing_key`) or 
 `signing_key_file`). The suite never prints them.
 
 ```toml
-[owner]          # role owner: the person the asks are for
+[owner]          # role owner (no steward): the person who decides the suite's asks
 token_file = "owner.token"
+[steward]        # role steward: another person, who decides none of them
+token_file = "steward.token"
 [agent]          # role agent: files items and asks; the recipient
 token_file = "agent.token"
 [other_agent]    # a second agent, for scoping and refusals
@@ -34,7 +36,7 @@ token_file = "authority.token"
 signing_key_file = "authority.seed"   # the Ed25519 32-byte seed, base64url
 [dispatcher]     # role dispatcher
 token_file = "dispatcher.token"
-[other_owner]    # a second owner in the same tenant: a principal only
+[other_owner]    # a third person the Ledger knows in the same tenant: a principal only
 principal = "person:someone-else"
 [read_only]      # a read-only credential (one check; without it the run is incomplete, exit 6)
 token_file = "reader.token"
@@ -44,20 +46,20 @@ pointer_version = "v3"
 pointer_sha256 = "<the target's sha256, hex>"
 ```
 
-All parties must be in one tenant and see all of it (no narrower scope), no `agent` credential may also hold `owner`, `answer_authority` or `dispatcher`, and the
-agent credentials must not be bound to one session (the suite claims from several sessions; session binding is for
-the implementation's own tests; `--read-only` accepts a bound one). When discovery declares `pointer_schemes`,
-`[evidence]` is required; a Ledger that keeps no pointers leaves it out and misses nothing.
-The suite reads discovery first and sends no credential unless the document is `ledger-api/1` and its `rest_base` is on
-the origin given with `--url`. `niuu.ledger_api.statement.public_key_b64url` gives the public key to list for the
-authority.
+All parties must be in one tenant and see all of it (no narrower scope), no `agent` credential may also hold `owner`,
+`steward`, `answer_authority` or `dispatcher`, and the agent credentials must not be bound to one session (the suite
+claims from several sessions; session binding is for the implementation's own tests; `--read-only` accepts a bound
+one). When discovery declares `pointer_schemes`, `[evidence]` is required; a Ledger that keeps no pointers leaves it
+out and misses nothing. The suite reads discovery first and sends no credential unless the document is `ledger-api/1`
+and its `rest_base` is on the origin given with `--url`. `niuu.ledger_api.statement.public_key_b64url` gives the
+public key to list for the authority.
 
 ## `--read-only`: Forge's start checks
 
 Only the checks marked read-only run: discovery, `whoami` for every credential given, unauthenticated refusals, an
-unknown field on `whoami`, every view for the owner and the feed. They make no write call, so they may run against a
-live Ledger with one credential; `[owner]` must give at least `principal = …` (for the views). Forge's own start check
-is the pytest-free `niuu.ledger_api.startcheck` ([discovery.md](discovery.md)).
+unknown field on `whoami`, every view for `[owner]`'s person and the feed. They make no write call, so they may run
+against a live Ledger with one credential; `[owner]` must give at least `principal = …` (for the views). Forge's own
+start check is the pytest-free `niuu.ledger_api.startcheck` ([discovery.md](discovery.md)).
 
 `--max-send-bytes` (default 16 MiB) bounds the largest body a
 check sends; the oversized-evidence check is skipped, and says why, when `max_evidence_bytes` needs more.
@@ -66,14 +68,14 @@ check sends; the oversized-evidence check is skipped, and says why, when `max_ev
 
 | Module | Promise | Checks |
 |---|---|---|
-| `check_discovery` | discovery, identity, read profile | document and schema, no credential needed, roles (agents hold no owner, authority or dispatcher role), 401s, closed inputs, views, feed order |
-| `check_items` | 1 items | scoped producer keys (same, conflict, per producer), request-id replay and reuse (key order ignored, per caller, bound to its call), item revision, not found, closed items, read-only writes, owners act on their own items only, no agent as an owner, unknown calls |
-| `check_asks` | 2 asks | fields, asking agent from the credential, recipient, recomputed digest, one ask per item, invalid terms write nothing (a default where text is required included), revisions and their digest, who may revise or withdraw, withdrawal is final, consequences (a new dependent, a new title) make a new revision, options named by dependents keep their meaning |
-| `check_answers` | 3 answers | acceptance and receipt together, agents and owners never answer, foreign authority, wrong key, tampering, mismatched request id, unsorted options, other owner, tenant or item, first answer stands, outcome-unknown retry replays, retry with another answer refused, stale taps (revision and digest), withdrawn, Ready only, answers that do not fit, declared text and many options, one acceptance under concurrency, concurrent retries agree |
-| `check_protection` | 4 conditional edges | protected close with an open ask, conditional edge required (both orders, and after an answer or a withdrawal), condition names the ask and its options, protected while pending, released by a permitting answer and not recalled, blocked by rejection and by withdrawal with every bypass protected, only the owner or an authority reopens an answer, a revision reopens a blocked edge, edges added after an answer follow it, titles of an answered ask's dependents and of answered approvals (other answered items stay free), cycles, plain edges stay free |
+| `check_discovery` | discovery, identity, read profile | document and schema, no credential needed, roles (agents hold no owner, steward, authority or dispatcher role), 401s, closed inputs, views, feed order |
+| `check_items` | 1 items | scoped producer keys (same, conflict, per producer), request-id replay and reuse (key order ignored, per caller, bound to its call), item revision, not found, closed items, read-only writes, agents file work for each other and hand it over (`item.reassigned`), an owner who is no steward acts on their own items only, a steward on all, unknown calls |
+| `check_asks` | 2 asks | fields, asking agent from the credential, the decider (a person the Ledger knows, or the default), recipient, recomputed digest, one ask per item, invalid terms write nothing (a default where text is required included), revisions and their digest, who may revise or withdraw, withdrawal is final, consequences (a new dependent, a new title) make a new revision, options named by dependents keep their meaning |
+| `check_answers` | 3 answers | acceptance and receipt together, agents and people never answer, foreign authority, wrong key, tampering, mismatched request id, unsorted options, other decider, tenant or item, first answer stands, outcome-unknown retry replays, retry with another answer refused, stale taps (revision and digest), withdrawn, Ready only, answers that do not fit, declared text and many options, one acceptance under concurrency, concurrent retries agree |
+| `check_protection` | 4 conditional edges | protected close with an open ask, conditional edge required (both orders, and after an answer or a withdrawal), condition names the ask and its options, protected while pending, released by a permitting answer and not recalled, blocked by rejection and by withdrawal with every bypass protected, only the decider or an authority reopens an answer, a revision reopens a blocked edge, edges added after an answer follow it, titles of an answered ask's dependents and of answered approvals (other answered items stay free), owning an item or being handed it gives no say (agent and person), a steward closes and decides nothing, the decider acts on items others own, cycles, plain edges stay free |
 | `check_defaults` | 3 defaults and timers | permission needed, only authorities permit, permission bound to the revision and digest seen, not due, exact default, due and permitted, stale timer after a revision (permission reset), a default racing an explicit answer and a withdrawal, after withdrawal |
 | `check_delivery` | 5 delivery | dispatcher lists and records, recipient-only claims, exclusive claim and single outcome, the claim carries the acceptance, ack needs a claim, concurrent claims, unknown then released (naming the claim), retried claims re-checked, supersession of every outstanding state, a claim racing a revision, settled receipts kept, agents see their own |
-| `check_views_feed` | 6, 7 views and feed | ready, waiting, awaiting_owner, needs_followup, owner scoping, paging, every change exactly once and in order, foreign cursors, every event names its item |
+| `check_views_feed` | 6, 7 views and feed | ready and waiting split an owner's items, an approval is never ready while the work behind it is on the right option only, awaiting_decider and needs_followup by decider, who reads whose view, paging, every change exactly once and in order, foreign cursors, every event names its item |
 | `check_evidence` | 8 evidence | copies kept byte for byte and digested, verifiable pointers pinned and wrong hashes refused, unkept pointers and oversized copies refuse the write |
 
 Every answer of every check is also checked against the contract: its output schema (extra fields are allowed), and for
@@ -84,7 +86,7 @@ A race is judged on every request's answer: a request that got none fails the ch
 start only once the Ledger itself accepted a probe default opened after the raced ask, so neither a lagging clock nor
 a slow Ledger can turn a race into a sequence; a default due more than 60 s away fails the check.
 
-Added in review round 2: an owner's edge onto an answered ask follows it while an agent's is protected; dependent
+Added in review round 2: the decider's edge onto an answered ask follows it while an agent's is protected; dependent
 titles and item bodies make new revisions and the relative default re-counts; fractional default durations;
 cross-owner edge removal; a blocked dependent waits and refuses answers; revocation, digest-only mismatch, and
 defaults racing revisions and revocations; a released claim's replay; correlated delivery and edge events; cursors
@@ -103,4 +105,7 @@ dependent, agents reopening answers, agents hanging work on answers, `ask_answer
 default's receipt lost, defaults counted again only for new edges, an extra event type the contract does not name,
 dependents of an answered ask retitled (every one, or only the blocked ones), an answered approval retitled (every
 one, or only the refused ones), titles and bodies protected too widely, a dependent's body making a new revision, an
-agent as an item's owner, receipts without a cause, events without their item. Each must turn the named checks red.
+agent refused as an item's owner, receipts without a cause, events without their item. For ownership: the item's owner
+deciding, a steward deciding or unable to close, a closing that releases, any name as decider, a hand-over that moves
+the decider, makes a revision or leaves no event, the old meanings of `ready` and `awaiting`, approvals in `ready` or
+in neither view, an owner steering every item. Each must turn the named checks red.

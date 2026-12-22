@@ -61,6 +61,7 @@
         "summary": "The calling credential: principal, tenant, roles, read-only.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority",
           "dispatcher"
@@ -156,9 +157,10 @@
     "/item_create": {
       "post": {
         "operationId": "item_create",
-        "summary": "Create an item of any kind, for the person who owns it (never an agent), under the caller's scoped producer key. The same key with the same content returns the item (created false); with other content it is refused.",
+        "summary": "Create an item of any kind under the caller's scoped producer key. Its owner is whoever is responsible for it: a person, an agent (another one too) or a session. The same key with the same content returns the item (created false); with other content it is refused.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent"
         ],
         "x-ledger-write": true,
@@ -226,6 +228,16 @@
               }
             }
           },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
           "409": {
             "description": "producer_key_conflict | request_id_reused",
             "content": {
@@ -285,6 +297,7 @@
         "summary": "One item, with its ask when it carries one.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority",
           "dispatcher"
@@ -390,9 +403,10 @@
     "/item_update": {
       "post": {
         "operationId": "item_update",
-        "summary": "Change an open item's title or body, based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (owner or answer authority).",
+        "summary": "Change an open item's title or body, or hand it to another owner (item.reassigned), based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (the ask's decider or an answer authority). A new owner has no say over the ask.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority"
         ],
@@ -527,9 +541,10 @@
     "/item_close": {
       "post": {
         "operationId": "item_close",
-        "summary": "Close an item done or dropped. Protected (owner or answer authority only) when it carries an open ask or is either end of a conditional edge, whatever the ask's state.",
+        "summary": "Close an item done or dropped. Protected (the ask's decider, a steward or an answer authority) when it carries an open ask or is either end of a conditional edge, whatever the ask's state. Closing never answers an ask: what waits on it stays blocked.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority"
         ],
@@ -664,9 +679,10 @@
     "/edge_add": {
       "post": {
         "operationId": "edge_add",
-        "summary": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (owner or answer authority).",
+        "summary": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (its decider or an answer authority).",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority"
         ],
@@ -801,9 +817,10 @@
     "/edge_remove": {
       "post": {
         "operationId": "edge_remove",
-        "summary": "Remove a dependency. Removing a conditional edge is protected (owner or answer authority only), whatever the ask's state.",
+        "summary": "Remove a dependency. Removing a conditional edge is protected (the decider of its ask or an answer authority), whatever the ask's state.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority"
         ],
@@ -928,9 +945,10 @@
     "/ask_open": {
       "post": {
         "operationId": "ask_open",
-        "summary": "Open the one ask of an item: question, options with stable ids and next steps, select, declared free text, recipient, optional default. Revision 1; the Ledger computes the digest and keeps the evidence.",
+        "summary": "Open the one ask of an item, for the person who decides it (decider; absent: the tenant's default): question, options with stable ids and next steps, select, declared free text, recipient, optional default. Revision 1; the Ledger computes the digest and keeps the evidence.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent"
         ],
         "x-ledger-write": true,
@@ -1064,9 +1082,10 @@
     "/ask_revise": {
       "post": {
         "operationId": "ask_revise",
-        "summary": "A new ask revision (new terms, new digest), by the asking agent, the owner or an answer authority. Options named by a conditional edge that is not yet met keep their id, label, description and next step (option_in_use). An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
+        "summary": "A new ask revision (new terms, new digest), by the asking agent, the decider or an answer authority. The decider stays the same. Options named by a conditional edge that is not yet met keep their id, label, description and next step (option_in_use). An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority"
         ],
@@ -1201,9 +1220,10 @@
     "/ask_withdraw": {
       "post": {
         "operationId": "ask_withdraw",
-        "summary": "Withdraw an open ask (asking agent, owner or answer authority). Later answers are refused; conditional dependents become blocked, never released.",
+        "summary": "Withdraw an open ask (asking agent, decider or answer authority). Later answers are refused; conditional dependents become blocked, never released.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority"
         ],
@@ -1331,6 +1351,7 @@
         "summary": "One ask, with its terms, digest, readiness, default state and every acceptance.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority",
           "dispatcher"
@@ -1436,7 +1457,7 @@
     "/answer": {
       "post": {
         "operationId": "answer",
-        "summary": "Record the owner's answer from a signed statement. Accepted only while the ask is open, current (revision and digest) and Ready; one acceptance per ask revision, written in one transaction with its delivery obligation.",
+        "summary": "Record the decider's answer from a signed statement. Accepted only while the ask is open, current (revision and digest) and Ready; one acceptance per ask revision, written in one transaction with its delivery obligation.",
         "x-ledger-roles": [
           "answer_authority"
         ],
@@ -1571,7 +1592,7 @@
     "/default_permit": {
       "post": {
         "operationId": "default_permit",
-        "summary": "Permit (or revoke) the default of an open ask, for the exact revision and digest the owner saw, from the owner's act. Without it a default answer is refused and the ask waits.",
+        "summary": "Permit (or revoke) the default of an open ask, for the exact revision and digest the decider saw, from the decider's act. Without it a default answer is refused and the ask waits.",
         "x-ledger-roles": [
           "answer_authority"
         ],
@@ -1824,7 +1845,8 @@
         "summary": "The recipient claims a receipt for one session before acting. Exclusive: another session is refused until the dispatcher releases the claim.",
         "x-ledger-roles": [
           "agent",
-          "owner"
+          "owner",
+          "steward"
         ],
         "x-ledger-write": true,
         "x-ledger-mcp": true,
@@ -1950,7 +1972,8 @@
         "summary": "The claiming session reports its explicit outcome: done, failed or declined.",
         "x-ledger-roles": [
           "agent",
-          "owner"
+          "owner",
+          "steward"
         ],
         "x-ledger-write": true,
         "x-ledger-mcp": true,
@@ -2077,6 +2100,7 @@
         "x-ledger-roles": [
           "dispatcher",
           "owner",
+          "steward",
           "agent",
           "answer_authority"
         ],
@@ -2191,9 +2215,10 @@
     "/view": {
       "post": {
         "operationId": "view",
-        "summary": "An owner-scoped neutral view: ready, needs_followup, waiting, awaiting_owner.",
+        "summary": "A neutral view of one principal: ready (work it owns that can start) and waiting, by item owner; awaiting_decider and needs_followup, by the asks' decider.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority",
           "dispatcher"
@@ -2312,6 +2337,7 @@
         "summary": "The tenant's ordered feed of changes, from a cursor.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority",
           "dispatcher"
@@ -2420,6 +2446,7 @@
         "summary": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash.",
         "x-ledger-roles": [
           "owner",
+          "steward",
           "agent",
           "answer_authority",
           "dispatcher"

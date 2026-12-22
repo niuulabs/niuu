@@ -19,6 +19,7 @@ from tests.test_niuu.ledger_api.reference_ledger import Credential, ReferenceLed
 
 TOKENS = {
     "owner": ("tok-owner", Credential("person:alex", ("owner",))),
+    "steward": ("tok-steward", Credential("person:sam", ("steward",))),
     "agent": ("tok-agent", Credential("agent:steve", ("agent",))),
     "other_agent": ("tok-other", Credential("agent:data", ("agent",))),
     "authority": ("tok-authority", Credential("authority:forge", ("answer_authority",))),
@@ -82,6 +83,8 @@ def serve_ledger(tmp_path: Path) -> Iterator[Callable[..., Served]]:
             mutations=mutations,
             pointer_schemes=pointer_schemes,
             pointer_targets=POINTER_TARGETS,
+            persons=frozenset({"person:alex", "person:blake", "person:sam"}),
+            default_decider="person:alex",
         )
         port = _free_port()
         server = uvicorn.Server(

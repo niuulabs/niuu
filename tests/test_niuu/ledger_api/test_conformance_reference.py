@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 from cli.commands.ledger import create_ledger_commands
 from niuu.ledger_api import contract
 from niuu.ledger_api.canonical import terms_digest
-from niuu.ledger_api.client import LedgerClient, Reply
+from niuu.ledger_api.client import LedgerCallError, LedgerClient, Reply
 from niuu.ledger_api.conformance.harness import CredentialsError, Harness, load_credentials
 from niuu.ledger_api.conformance.runner import run_conformance
 from tests.test_niuu.ledger_api.conftest import Served
@@ -54,7 +54,7 @@ MUTANTS = {
     "unbound_consequences": ("check_asks", {"test_consequences_are_bound_to_the_revision"}),
     "replay_stale_claim": ("check_delivery", {"test_replayed_claim_is_rechecked"}),
     "options_mutable": ("check_asks", {"test_options_named_by_dependents_keep_their_meaning"}),
-    "agent_reopens": ("check_protection", {"test_only_owner_or_authority_reopens_an_answer"}),
+    "agent_reopens": ("check_protection", {"test_only_decider_or_authority_reopens_an_answer"}),
     "late_edge_release": ("check_protection", {"test_edge_added_after_the_answer"}),
     "bare_ask_answered": ("check_answers", {"test_first_answer_stands"}),
     "lost_default_receipt": (
@@ -71,7 +71,7 @@ MUTANTS = {
     "retitle_locked": (
         "check_protection",
         {
-            "test_owner_and_authority_retitle_dependents_of_an_answer",
+            "test_decider_and_authority_retitle_dependents_of_an_answer",
             "test_only_titles_of_dependents_are_protected",
         },
     ),
@@ -82,7 +82,57 @@ MUTANTS = {
     ),
     "asked_titles_locked": ("check_protection", {"test_other_answered_items_may_be_retitled"}),
     "dependent_body_revises": ("check_asks", {"test_consequences_are_bound_to_the_revision"}),
-    "agents_own_items": ("check_items", {"test_an_agent_cannot_be_an_owner"}),
+    "agents_own_nothing": ("check_items", {"test_an_agent_files_work_for_another_agent"}),
+    "item_owner_protects": (
+        "check_protection",
+        {
+            "test_an_agent_that_owns_the_items_decides_nothing",
+            "test_a_person_who_owns_the_items_decides_nothing",
+            "test_handing_items_over_moves_no_say",
+        },
+    ),
+    "steward_decides": (
+        "check_protection",
+        {"test_handing_items_over_moves_no_say", "test_a_steward_closes_but_does_not_decide"},
+    ),
+    "steward_cannot_close": (
+        "check_protection",
+        {"test_a_steward_closes_but_does_not_decide"},
+    ),
+    "close_releases": ("check_protection", {"test_a_steward_closes_but_does_not_decide"}),
+    "first_ask_only": (
+        "check_protection",
+        {"test_a_step_on_several_asks_needs_the_decider_of_each"},
+    ),
+    "owner_protects_after_answer": (
+        "check_protection",
+        {"test_a_person_who_owns_the_items_decides_nothing"},
+    ),
+    "reassign_resets_default": ("check_protection", {"test_handing_items_over_moves_no_say"}),
+    "any_decider": ("check_asks", {"test_the_decider_is_a_person_the_ledger_knows"}),
+    "reassign_moves_decider": ("check_protection", {"test_handing_items_over_moves_no_say"}),
+    "reassign_revises": ("check_protection", {"test_handing_items_over_moves_no_say"}),
+    "reassign_silent": ("check_items", {"test_an_agent_hands_an_item_over"}),
+    "ready_lists_asks": (
+        "check_views_feed or check_items",
+        {
+            "test_ready_and_waiting_split_an_owners_work",
+            "test_an_agent_files_work_for_another_agent",
+        },
+    ),
+    "approvals_are_work": ("check_views_feed", {"test_an_approval_is_never_ready"}),
+    "approvals_lost": ("check_views_feed", {"test_an_approval_is_never_ready"}),
+    "awaiting_by_owner": (
+        "check_views_feed",
+        {"test_awaiting_goes_by_the_decider", "test_failed_delivery_needs_followup"},
+    ),
+    "owners_steer_all": (
+        "check_items or check_protection",
+        {
+            "test_owners_act_on_their_own_items",
+            "test_the_decider_acts_on_items_others_own",
+        },
+    ),
     "causeless_receipts": (
         "check_answers or check_delivery",
         {
@@ -296,7 +346,7 @@ def test_no_credential_leaves_for_a_foreign_or_bad_discovery(
 def test_skips_make_a_run_incomplete(serve_ledger: Callable[..., Served], tmp_path: Path) -> None:
     from niuu.ledger_api.conformance.runner import INCOMPLETE_EXIT
 
-    sections = ("owner", "agent", "other_agent", "authority", "dispatcher")
+    sections = ("owner", "steward", "agent", "other_agent", "authority", "dispatcher")
     served = serve_ledger(sections=sections)
     code, report = _run(served, tmp_path, select="test_read_only_credential_cannot_write")
     assert code == INCOMPLETE_EXIT
@@ -394,8 +444,6 @@ def test_session_bound_agents_read_but_do_not_run_the_suite(
 
 
 def test_cycling_cursors_fail_instead_of_hanging() -> None:
-    from niuu.ledger_api.conformance.checks import check_views_feed as checks
-
     calls = itertools.count()
 
     def call(name: str, body: dict) -> Reply:
@@ -408,8 +456,8 @@ def test_cycling_cursors_fail_instead_of_hanging() -> None:
     ledger = SimpleNamespace(party=lambda _name: party, owner=party, agent=party)
     for read in (
         lambda: Harness.view_ids(ledger, "ready"),
-        lambda: checks._feed_from(ledger, "start"),
-        lambda: checks._head(ledger),
+        lambda: Harness.feed_from(ledger, "start"),
+        lambda: Harness.feed_head(ledger),
     ):
         calls = itertools.count()
         with pytest.raises(AssertionError, match="did not advance"):
@@ -462,7 +510,9 @@ def test_reference_revises_whole_or_not_at_all(serve_ledger: Callable[..., Serve
         client.close()
 
 
-def test_reference_revises_for_what_the_owner_is_shown(serve_ledger: Callable[..., Served]) -> None:
+def test_reference_revises_for_what_the_decider_is_shown(
+    serve_ledger: Callable[..., Served],
+) -> None:
     """A dependent's title is shown (new revision); its body is not (the same card stays valid)."""
     served = serve_ledger()
     client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
@@ -502,31 +552,45 @@ def test_reference_binds_sessions(serve_ledger: Callable[..., Served]) -> None:
         client.close()
 
 
-def test_an_agent_role_never_passes_as_owner() -> None:
-    """Whatever roles a credential adds up to, and whatever an item's owner field says."""
+def test_an_agent_role_never_decides() -> None:
+    """Whatever roles a credential adds up to, and whatever an ask's decider field says."""
     ledger = ReferenceLedger(tenant="home", credentials={}, authorities={})
-    for roles, may in ((("owner",), True), (("agent",), False), (("owner", "agent"), False)):
+    for roles, may in (
+        (("owner",), True),
+        (("steward",), True),
+        (("agent",), False),
+        (("owner", "agent"), False),
+        (("steward", "agent"), False),
+    ):
         for principal in ("person:alex", "agent:steve"):
-            assert ledger._may_protect(Credential(principal, roles), principal) is may, roles
+            asks = [{"decider": principal}]
+            assert ledger._decides(Credential(principal, roles), asks) is may, roles
+            assert not ledger._decides(Credential("person:other", roles), asks)
 
 
-def test_an_edge_onto_an_answer_needs_both_owners(serve_ledger: Callable[..., Served]) -> None:
+def test_several_asks_need_the_decider_of_each() -> None:
+    ledger = ReferenceLedger(tenant="home", credentials={}, authorities={})
+    alex = Credential("person:alex", ("owner",))
+    asks = [{"decider": "person:alex"}, {"decider": "person:blake"}]
+    assert ledger._decides(alex, asks[:1]) and not ledger._decides(alex, asks)
+    assert ledger._decides(Credential("authority:forge", ("answer_authority",)), asks)
+
+
+def test_a_tenant_without_a_default_decider(
+    serve_ledger: Callable[..., Served], tmp_path: Path
+) -> None:
+    """whoami then shows none, and an ask that names nobody is refused."""
     served = serve_ledger()
-    served.ledger.credentials["tok-both"] = Credential("person:alex", ("owner", "dispatcher"))
+    served.ledger.default_decider = None
+    code, report = _run(served, tmp_path, select="check_asks")
+    assert code == 0, _failed(report)
     client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
-    both = LedgerClient(served.url + "/ledger-api/v1", "tok-both", 5.0)
     try:
-        item, ask = _asked(client)
-        task, _ = _asked(client)
-        served.ledger.s.asks[ask["ask_id"]]["state"] = "answered"
-        served.ledger.s.items[task["item_id"]]["owner"] = "person:blake"
-        condition = {"ask_id": ask["ask_id"], "options": ["yes"]}
-        ends = {"from": task["item_id"], "to": item["item_id"]}
-        reply = _write(both, "edge_add", condition=condition, **ends)
-        assert reply.code == "protected", reply.describe()
+        assert "default_decider" not in client.call("whoami").result
+        with pytest.raises(LedgerCallError, match="validation_failed"):
+            _asked(client)
     finally:
         client.close()
-        both.close()
 
 
 def test_a_later_term_is_under_the_digest(serve_ledger: Callable[..., Served]) -> None:
@@ -603,7 +667,7 @@ def test_reference_scope_leaves_out_what_it_does_not_hold(
     try:
         item, ask = _asked(client)
         reads = (("item_get", {"item_id": item["item_id"]}), ("ask_get", {"ask_id": ask["ask_id"]}))
-        view = {"name": "ready", "owner": "person:alex"}
+        view = {"name": "awaiting_decider", "principal": "person:alex"}
         served.ledger.s.receipts["R-1"] = {
             "receipt_id": "R-1",
             "cause": "answer",
@@ -618,14 +682,56 @@ def test_reference_scope_leaves_out_what_it_does_not_hold(
         assert client.call("delivery_list").result["receipts"]
         assert all(client.call(*read).ok for read in reads)
         assert client.call("view", view).result["items"] and client.call("feed").result["events"]
-        served.ledger.credentials["tok-agent"].scope = frozenset({"person:blake"})
+        served.ledger.credentials["tok-agent"].scope = frozenset({"person:nobody"})
         assert [client.call(*read).code for read in reads] == ["not_found", "not_found"]
         assert client.call("view", view).result["items"] == []
         assert client.call("feed").result["events"] == []
         assert client.call("delivery_list").result["receipts"] == []
+        # In scope as the item's owner, or as the decider of its ask.
+        served.ledger.s.items[item["item_id"]]["owner"] = "agent:data"
+        for principal in ("agent:data", "person:alex"):
+            served.ledger.credentials["tok-agent"].scope = frozenset({principal})
+            assert all(client.call(*read).ok for read in reads), principal
         assert client.violations == []
     finally:
         client.close()
+
+
+def test_reference_scope_follows_a_hand_over(serve_ledger: Callable[..., Served]) -> None:
+    """An item leaving the scope is not_found, by its producer key too, and the feed's cursor
+    skips nothing of what stays."""
+    served = serve_ledger()
+    mine = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    other = LedgerClient(served.url + "/ledger-api/v1", "tok-other", 5.0)
+    served.ledger.credentials["tok-agent"].scope = frozenset({"agent:steve"})
+    try:
+        body = {"owner": "agent:steve", "kind": "task", "title": "T"}
+        gone, kept = (
+            _write(mine, "item_create", producer_key=key, **body).result["item"]
+            for key in ("scope-gone", "scope-kept")
+        )
+        cursor = mine.call("feed").result["next"]
+        moved = _write(
+            other,
+            "item_update",
+            item_id=gone["item_id"],
+            if_revision=1,
+            owner="agent:data",
+            body="private",
+        )
+        assert moved.ok, moved.describe()
+        update = {"item_id": kept["item_id"], "if_revision": 1, "body": "news"}
+        assert _write(mine, "item_update", **update).ok
+        events = mine.call("feed", {"after": cursor}).result["events"]
+        assert [(e["type"], e["item_id"]) for e in events] == [("item.updated", kept["item_id"])]
+        for sent in (body, {**body, "title": "Other"}):
+            again = _write(mine, "item_create", producer_key="scope-gone", **sent)
+            assert again.code == "not_found", again.describe()
+            assert "private" not in again.describe() and gone["item_id"] not in again.describe()
+        assert mine.violations == []
+    finally:
+        mine.close()
+        other.close()
 
 
 def test_start_check_reads_past_a_later_event(serve_ledger: Callable[..., Served]) -> None:
@@ -637,4 +743,4 @@ def test_start_check_reads_past_a_later_event(serve_ledger: Callable[..., Served
     served.ledger.s.events.append(
         {"seq": 1, "at": "2026-12-24T10:00:00Z", "type": "project.created", "project_id": "P-1"}
     )
-    check_ledger(url=served.url, token="tok-authority", owner="person:alex", timeout_s=5)
+    check_ledger(url=served.url, token="tok-authority", principal="person:alex", timeout_s=5)

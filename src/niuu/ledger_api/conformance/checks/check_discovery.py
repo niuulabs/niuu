@@ -14,6 +14,7 @@ pytestmark = pytest.mark.readonly
 CORE_KINDS = {"task", "decision", "approval", "waiting"}
 EXPECTED_ROLE = {
     "owner": "owner",
+    "steward": "steward",
     "agent": "agent",
     "other_agent": "agent",
     "authority": "answer_authority",
@@ -52,8 +53,8 @@ def test_every_credential_resolves_to_its_role(ledger: Harness) -> None:
         if role is not None:
             assert role in party.roles, f"[{name}] ({party.principal}) lacks role {role}"
         if "agent" in party.roles:
-            # An agent credential never also passes as an owner, answers, permits or dispatches.
-            extra = set(party.roles) & {"owner", "answer_authority", "dispatcher"}
+            # An agent credential never also acts as a person, answers, permits or dispatches.
+            extra = set(party.roles) & {"owner", "steward", "answer_authority", "dispatcher"}
             assert not extra, f"[{name}] ({party.principal}) is an agent with {sorted(extra)}"
 
 
@@ -76,14 +77,15 @@ def test_unknown_input_field_is_refused(ledger: Harness) -> None:
     assert reply.code == "validation_failed", reply.describe()
 
 
-@pytest.mark.parametrize("view", ["ready", "needs_followup", "waiting", "awaiting_owner"])
+@pytest.mark.parametrize("view", ["ready", "needs_followup", "waiting", "awaiting_decider"])
 def test_views_read(ledger: Harness, view: str) -> None:
-    """Each neutral view answers for the owner, with open items of that owner only."""
+    """Each neutral view answers for [owner]'s person, with open items only."""
     party = ledger.parties.get("owner") or next(iter(ledger.parties.values()))
-    result = party.client.call("view", {"name": view, "owner": ledger.owner_principal}).result
-    assert result["name"] == view and result["owner"] == ledger.owner_principal
+    result = party.client.call("view", {"name": view, "principal": ledger.owner_principal}).result
+    assert result["name"] == view and result["principal"] == ledger.owner_principal
     for item in result["items"]:
-        assert item["owner"] == ledger.owner_principal
+        if view in ("ready", "waiting"):
+            assert item["owner"] == ledger.owner_principal
         assert item["state"] == "open"
 
 

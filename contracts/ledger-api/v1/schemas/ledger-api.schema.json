@@ -15,7 +15,7 @@
       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
     },
     "Principal": {
-      "description": "Who: a namespace, a colon, a name. person:… for owners, agent:… for agents, authority:… for answer authorities; implementations may use other namespaces.",
+      "description": "Who: a namespace, a colon, a name. person:… for people, agent:… for agents, session:… for sessions, authority:… for answer authorities; implementations may use other namespaces.",
       "type": "string",
       "pattern": "^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._@-]{1,128}$"
     },
@@ -53,7 +53,7 @@
     "Title": {"type": "string", "minLength": 1, "maxLength": 200},
     "Body": {"type": "string", "maxLength": 20000},
     "ItemState": {"type": "string", "enum": ["open", "done", "dropped"]},
-    "Role": {"type": "string", "enum": ["owner", "agent", "answer_authority", "dispatcher"]},
+    "Role": {"type": "string", "enum": ["owner", "steward", "agent", "answer_authority", "dispatcher"]},
 
     "Option": {
       "type": "object",
@@ -64,14 +64,14 @@
         "label": {"type": "string", "minLength": 1, "maxLength": 120},
         "description": {"type": "string", "minLength": 1, "maxLength": 500},
         "next_step": {
-          "description": "What happens if this option is accepted, in one sentence the owner reads before answering.",
+          "description": "What happens if this option is accepted, in one sentence the decider reads before answering.",
           "type": "string", "minLength": 1, "maxLength": 500
         },
         "recommended": {"type": "boolean"}
       }
     },
     "Default": {
-      "description": "What an unanswered ask resolves to, and when. Applied only by an answer authority's signed default answer, and only once the owner has permitted it (default_permit). Exactly one of after or at.",
+      "description": "What an unanswered ask resolves to, and when. Applied only by an answer authority's signed default answer, and only once the decider has permitted it (default_permit). Exactly one of after or at.",
       "type": "object",
       "additionalProperties": false,
       "required": ["option", "terms"],
@@ -79,7 +79,7 @@
         "option": {"$ref": "#/$defs/OptionId"},
         "after": {"$ref": "#/$defs/Duration"},
         "at": {"$ref": "#/$defs/Timestamp"},
-        "terms": {"description": "The default's terms as the owner reads them.", "type": "string", "minLength": 1, "maxLength": 500}
+        "terms": {"description": "The default's terms as the decider reads them.", "type": "string", "minLength": 1, "maxLength": 500}
       },
       "oneOf": [{"required": ["after"]}, {"required": ["at"]}]
     },
@@ -112,11 +112,11 @@
       "description": "The signed answer statement (docs/ledger-api/answer-authority.md). Signed over its canonical form.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["v", "authority", "owner", "tenant", "item_id", "ask_id", "ask_revision", "digest", "answer", "basis", "request_id", "signed_at"],
+      "required": ["v", "authority", "decider", "tenant", "item_id", "ask_id", "ask_revision", "digest", "answer", "basis", "request_id", "signed_at"],
       "properties": {
         "v": {"const": 1},
         "authority": {"$ref": "#/$defs/Principal"},
-        "owner": {"$ref": "#/$defs/Principal"},
+        "decider": {"description": "The person who answered: the ask's decider.", "$ref": "#/$defs/Principal"},
         "tenant": {"$ref": "#/$defs/Tenant"},
         "item_id": {"$ref": "#/$defs/Id"},
         "ask_id": {"$ref": "#/$defs/Id"},
@@ -191,7 +191,7 @@
         "type": {"const": "depends_on"},
         "condition": {"$ref": "#/$defs/Condition"},
         "state": {
-          "description": "pending: not met yet; met: released (a released conditional edge is never recalled); blocked: a conditional edge whose ask was withdrawn (blocked until the owner or an answer authority removes the edge) or whose current acceptance chose no permitting option (until then, or until the owner or an authority revises the ask, which makes it pending again).",
+          "description": "pending: not met yet; met: released (a released conditional edge is never recalled); blocked: a conditional edge whose ask was withdrawn (blocked until its decider or an answer authority removes the edge) or whose current acceptance chose no permitting option (until then, or until the decider or an authority revises the ask, which makes it pending again).",
           "type": "string", "enum": ["pending", "met", "blocked"]
         }
       }
@@ -216,13 +216,13 @@
     "Ask": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["ask_id", "item_id", "item_title", "owner", "tenant", "revision", "state", "asking_agent", "recipient", "terms", "digest", "dependents", "evidence", "opened_at", "revised_at", "default_permitted", "acceptances"],
+      "required": ["ask_id", "item_id", "item_title", "decider", "tenant", "revision", "state", "asking_agent", "recipient", "terms", "digest", "dependents", "evidence", "opened_at", "revised_at", "default_permitted", "acceptances"],
       "properties": {
         "ask_id": {"$ref": "#/$defs/Id"},
         "item_id": {"$ref": "#/$defs/Id"},
         "item_title": {"description": "The asked item's title, as the digest covers it.", "$ref": "#/$defs/Title"},
         "dependents": {
-          "description": "Every conditional edge on this ask: what each option releases. Sorted by item_id. Covered by the digest, so the owner's answer is bound to the consequences shown.",
+          "description": "Every conditional edge on this ask: what each option releases. Sorted by item_id. Covered by the digest, so the decider's answer is bound to the consequences shown.",
           "type": "array",
           "items": {
             "type": "object",
@@ -231,7 +231,7 @@
             "properties": {"item_id": {"$ref": "#/$defs/Id"}, "title": {"$ref": "#/$defs/Title"}, "options": {"type": "array", "items": {"$ref": "#/$defs/OptionId"}}}
           }
         },
-        "owner": {"description": "Who answers; immutable, the item's owner.", "$ref": "#/$defs/Principal"},
+        "decider": {"description": "The person who answers; set by ask_open, fixed for the ask's life, never an agent. Not the item's owner.", "$ref": "#/$defs/Principal"},
         "tenant": {"$ref": "#/$defs/Tenant"},
         "revision": {"type": "integer", "minimum": 1},
         "state": {"type": "string", "enum": ["open", "answered", "withdrawn"]},
@@ -255,7 +255,7 @@
       "properties": {
         "item_id": {"$ref": "#/$defs/Id"},
         "tenant": {"$ref": "#/$defs/Tenant"},
-        "owner": {"$ref": "#/$defs/Principal"},
+        "owner": {"description": "Who is responsible for the item: a person, an agent or a session. It gives no say over an ask.", "$ref": "#/$defs/Principal"},
         "kind": {"$ref": "#/$defs/Kind"},
         "title": {"$ref": "#/$defs/Title"},
         "body": {"$ref": "#/$defs/Body"},
@@ -317,23 +317,30 @@
         "type": "object",
         "properties": {
           "type": {
-            "enum": ["item.created", "item.updated", "item.closed", "edge.added", "edge.removed", "edge.changed", "ask.opened", "ask.revised", "ask.withdrawn", "ask.answered", "ask.default_permitted", "delivery.changed"]
+            "enum": ["item.created", "item.updated", "item.reassigned", "item.closed", "edge.added", "edge.removed", "edge.changed", "ask.opened", "ask.revised", "ask.withdrawn", "ask.answered", "ask.default_permitted", "delivery.changed"]
           }
         }
       },
-      "then": {"type": "object", "required": ["item_id"]},
+      "then": {
+        "type": "object",
+        "required": ["item_id"],
+        "if": {"type": "object", "properties": {"type": {"const": "item.reassigned"}}},
+        "then": {"type": "object", "required": ["by", "from_owner", "owner"]}
+      },
       "properties": {
         "seq": {"description": "Strictly increasing within one generation.", "type": "integer", "minimum": 1},
         "at": {"$ref": "#/$defs/Timestamp"},
         "type": {
           "type": "string",
-          "enum": ["item.created", "item.updated", "item.closed", "edge.added", "edge.removed", "edge.changed", "ask.opened", "ask.revised", "ask.withdrawn", "ask.answered", "ask.default_permitted", "delivery.changed"]
+          "enum": ["item.created", "item.updated", "item.reassigned", "item.closed", "edge.added", "edge.removed", "edge.changed", "ask.opened", "ask.revised", "ask.withdrawn", "ask.answered", "ask.default_permitted", "delivery.changed"]
         },
         "item_id": {"description": "Present on every type 1.0 names. A type added by 1.x may name another subject instead: check type first.", "$ref": "#/$defs/Id"},
         "ask_id": {"$ref": "#/$defs/Id"},
         "ask_revision": {"type": "integer", "minimum": 1},
         "receipt_id": {"$ref": "#/$defs/Id"},
-        "by": {"$ref": "#/$defs/Principal"}
+        "by": {"$ref": "#/$defs/Principal"},
+        "from_owner": {"description": "item.reassigned: the owner before.", "$ref": "#/$defs/Principal"},
+        "owner": {"description": "item.reassigned: the owner from now on.", "$ref": "#/$defs/Principal"}
       }
     },
     "Error": {
@@ -412,7 +419,8 @@
         "tenant": {"$ref": "#/$defs/Tenant"},
         "roles": {"type": "array", "items": {"$ref": "#/$defs/Role"}, "uniqueItems": true, "minItems": 1},
         "read_only": {"type": "boolean"},
-        "session": {"$ref": "#/$defs/Id"}
+        "session": {"$ref": "#/$defs/Id"},
+        "default_decider": {"description": "Who decides an ask of this tenant that names no decider. Absent: none is configured, and ask_open must name one.", "$ref": "#/$defs/Principal"}
       }
     },
 
@@ -423,7 +431,7 @@
       "properties": {
         "request_id": {"$ref": "#/$defs/RequestId"},
         "producer_key": {"description": "The producer's own key for this item, unique per producing principal (scoped producer key).", "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,200}$"},
-        "owner": {"description": "The person the work is for, never the agent carrying it out: naming an agent is validation_failed.", "$ref": "#/$defs/Principal"},
+        "owner": {"description": "Who is responsible for the item: a person, an agent or a session; an agent may name another.", "$ref": "#/$defs/Principal"},
         "kind": {"$ref": "#/$defs/Kind"},
         "title": {"$ref": "#/$defs/Title"},
         "body": {"$ref": "#/$defs/Body"},
@@ -455,7 +463,8 @@
         "item_id": {"$ref": "#/$defs/Id"},
         "if_revision": {"description": "The item revision the change is based on (revision_conflict otherwise).", "type": "integer", "minimum": 1},
         "title": {"$ref": "#/$defs/Title"},
-        "body": {"$ref": "#/$defs/Body"}
+        "body": {"$ref": "#/$defs/Body"},
+        "owner": {"description": "Hands the item to another person, agent or session (item.reassigned). It changes nothing about its ask.", "$ref": "#/$defs/Principal"}
       }
     },
     "item_update.output": {
@@ -507,6 +516,7 @@
       "properties": {
         "request_id": {"$ref": "#/$defs/RequestId"},
         "item_id": {"$ref": "#/$defs/Id"},
+        "decider": {"description": "The person who answers. Absent: the tenant's default_decider (whoami). An agent, or nobody the Ledger knows as a person in this tenant, is validation_failed.", "$ref": "#/$defs/Principal"},
         "terms": {"$ref": "#/$defs/AskTerms"},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/EvidenceInput"}, "maxItems": 16}
       }
@@ -575,8 +585,8 @@
       "properties": {
         "request_id": {"$ref": "#/$defs/RequestId"},
         "ask_id": {"$ref": "#/$defs/Id"},
-        "ask_revision": {"description": "The revision the owner permitted (ask_stale otherwise).", "type": "integer", "minimum": 1},
-        "digest": {"description": "The terms the owner permitted (ask_stale otherwise).", "$ref": "#/$defs/Digest"},
+        "ask_revision": {"description": "The revision the decider permitted (ask_stale otherwise).", "type": "integer", "minimum": 1},
+        "digest": {"description": "The terms the decider permitted (ask_stale otherwise).", "$ref": "#/$defs/Digest"},
         "permitted": {"type": "boolean"}
       }
     },
@@ -651,19 +661,19 @@
     },
 
     "view.input": {
-      "type": "object", "additionalProperties": false, "required": ["name", "owner"],
+      "type": "object", "additionalProperties": false, "required": ["name", "principal"],
       "properties": {
-        "name": {"type": "string", "enum": ["ready", "needs_followup", "waiting", "awaiting_owner"]},
-        "owner": {"$ref": "#/$defs/Principal"},
+        "name": {"type": "string", "enum": ["ready", "needs_followup", "waiting", "awaiting_decider"]},
+        "principal": {"description": "Whose view. ready, waiting: the items' owner, a person, an agent or a session; awaiting_decider, needs_followup: the asks' decider.", "$ref": "#/$defs/Principal"},
         "after": {"type": "string", "maxLength": 512},
         "limit": {"type": "integer", "minimum": 1}
       }
     },
     "view.output": {
-      "type": "object", "additionalProperties": false, "required": ["name", "owner", "items"],
+      "type": "object", "additionalProperties": false, "required": ["name", "principal", "items"],
       "properties": {
         "name": {"type": "string"},
-        "owner": {"$ref": "#/$defs/Principal"},
+        "principal": {"$ref": "#/$defs/Principal"},
         "items": {"type": "array", "items": {"$ref": "#/$defs/Item"}},
         "next": {"type": "string", "maxLength": 512}
       }

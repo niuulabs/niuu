@@ -22,13 +22,13 @@ def test_every_call_has_schemas_and_known_errors() -> None:
     for c in contract.calls():
         assert f"{c.name}.input" in defs and f"{c.name}.output" in defs
         assert set(c.errors) <= set(errors), c.name
-        assert set(c.roles) <= {"owner", "agent", "answer_authority", "dispatcher"}
+        assert set(c.roles) <= {"owner", "steward", "agent", "answer_authority", "dispatcher"}
     call_defs = {d.rsplit(".", 1)[0] for d in defs if d.endswith((".input", ".output"))}
     assert call_defs == set(names)
 
 
-def test_every_protected_step_is_open_to_owner_and_authority() -> None:
-    """protected means "the owner or an answer authority may": both can make the call."""
+def test_every_protected_step_is_open_to_people_and_authorities() -> None:
+    """protected means "the ask's decider or an answer authority may": a person or an authority."""
     protected = [c for c in contract.calls() if "protected" in c.errors]
     assert {c.name for c in protected} >= {
         "item_close",
@@ -37,7 +37,7 @@ def test_every_protected_step_is_open_to_owner_and_authority() -> None:
         "edge_remove",
     }
     for c in protected:
-        assert {"owner", "answer_authority"} <= set(c.roles), c.name
+        assert {"owner", "steward", "answer_authority"} <= set(c.roles), c.name
 
 
 def test_allowed_errors() -> None:
@@ -105,10 +105,15 @@ def test_events_of_1_0_name_their_item() -> None:
     base = {"seq": 1, "at": "2026-12-24T10:00:00Z"}
     for type_ in named:
         for exact in (True, False):
+            extra = {"by": "agent:a", "from_owner": "agent:a", "owner": "agent:b"}
             without = contract.schema_errors(
-                "Event", {**base, "type": type_}, lenient=True, exact=exact
+                "Event", {**base, **extra, "type": type_}, lenient=True, exact=exact
             )
             assert without != [], (type_, exact)
+    moved = {**base, "type": "item.reassigned", "item_id": "I-1", "by": "agent:steve"}
+    assert contract.schema_errors("Event", moved, lenient=True) != []
+    ends = {"from_owner": "agent:steve", "owner": "session:s-1"}
+    assert contract.schema_errors("Event", {**moved, **ends}, lenient=True, exact=True) == []
     later = {**base, "type": "document.commented", "document_id": "D-1"}
     assert contract.schema_errors("Event", later, lenient=True) == []
     assert contract.schema_errors("Event", later, lenient=True, exact=True) != []

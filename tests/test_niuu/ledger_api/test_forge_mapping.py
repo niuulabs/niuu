@@ -27,7 +27,9 @@ def test_multi_item_becomes_one_ask_per_item() -> None:
         },
         {"id": "note", "kind": "question", "text": "Anything else?"},
     )
-    mapped = map_notification_ask(ask, notification_id="n-1", owner="person:alex")
+    mapped = map_notification_ask(
+        ask, notification_id="n-1", owner="agent:steve", decider="person:alex"
+    )
     assert [m.forge_item_id for m in mapped] == ["ship", "note"]
     first, second = mapped
     assert first.item["producer_key"] == "forge/n-1/ship" and first.item["kind"] == "decision"
@@ -37,6 +39,7 @@ def test_multi_item_becomes_one_ask_per_item() -> None:
     assert second.terms["options"] == [] and second.terms["text"] == "required"
     for m in mapped:
         _valid(m)
+        assert m.item["owner"] == "agent:steve" and m.decider == "person:alex"
 
 
 def test_declared_text_multi_select_default_and_deadline() -> None:
@@ -53,7 +56,7 @@ def test_declared_text_multi_select_default_and_deadline() -> None:
             "deadline": "2026-12-24T10:00:00Z",
         }
     )
-    [m] = map_notification_ask(ask, notification_id="n", owner="person:alex")
+    [m] = map_notification_ask(ask, notification_id="n", owner="agent:steve", decider="person:alex")
     assert m.terms["select"] == "many" and m.terms["text"] == "optional"
     assert (
         m.terms["options"][0]["next_step"] == "Do A"
@@ -86,14 +89,16 @@ def test_default_at_a_time_and_none() -> None:
             "default": {"option": "none", "after": "PT1H"},
         },
     )
-    x, y = map_notification_ask(ask, notification_id="n", owner="person:alex")
+    x, y = map_notification_ask(
+        ask, notification_id="n", owner="agent:steve", decider="person:alex"
+    )
     assert x.terms["default"]["at"] == "2026-12-24T10:00:00Z"
     assert "default" not in y.terms
 
 
 def test_action_items() -> None:
     ask = _ask({"id": "do", "kind": "action", "text": "Restart the router", "allow_text": True})
-    [m] = map_notification_ask(ask, notification_id="n", owner="person:alex")
+    [m] = map_notification_ask(ask, notification_id="n", owner="agent:steve", decider="person:alex")
     assert m.item["kind"] == "task"
     assert [o["id"] for o in m.terms["options"]] == ["done"] and m.terms["text"] == "optional"
     assert m.option_ids == {"Done": "done"}
@@ -106,7 +111,9 @@ def test_long_and_multiline_titles_are_marked() -> None:
         {"id": "a", "kind": "question", "text": long_text},
         {"id": "b", "kind": "question", "text": "First line\nmore"},
     )
-    a, b = map_notification_ask(ask, notification_id="n", owner="person:alex")
+    a, b = map_notification_ask(
+        ask, notification_id="n", owner="agent:steve", decider="person:alex"
+    )
     assert len(a.item["title"]) == 200 and a.item["title"].endswith("…") and a.title_shortened
     assert a.terms["question"] == long_text
     assert b.item["title"] == "First line" and b.title_shortened
@@ -142,7 +149,9 @@ def test_forge_times_and_durations_become_contract_values() -> None:
             "default": {"option": "Later", "after": "2026-12-24T12:00:00.250+01:00"},
         },
     )
-    t, u = map_notification_ask(ask, notification_id="n", owner="person:alex")
+    t, u = map_notification_ask(
+        ask, notification_id="n", owner="agent:steve", decider="person:alex"
+    )
     assert t.terms["default"]["after"] == "PT1.5S"
     assert t.terms["needed_by"] == "2026-12-24T10:00:00Z"
     assert u.terms["default"]["at"] == "2026-12-24T11:00:00.250000Z"

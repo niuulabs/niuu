@@ -107,6 +107,7 @@ def test_oversized_copy_refuses_the_ask(ledger: Harness) -> None:
         {
             "request_id": ledger.rid("ask"),
             "item_id": item["item_id"],
+            "decider": ledger.owner.principal,
             "terms": ledger.terms(),
             "evidence": [_copy(b"x" * (limit + 1))],
         },

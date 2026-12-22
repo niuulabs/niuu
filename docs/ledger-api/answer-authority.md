@@ -1,15 +1,16 @@
 # Answer authorities and the signed answer statement
 
-Only the owner answers an ask. The owner never calls the Ledger to answer; an **answer authority** does it for them,
-after proving to itself that the owner acted, and signs a statement saying so. The Ledger accepts an answer only from
-a listed authority, only with a valid signature, and only for the exact terms the statement names.
+Only an ask's **decider** answers it: a person, whoever owns the item. The decider never calls the Ledger to answer;
+an **answer authority** does it for them, after proving to itself that the decider acted, and signs a statement saying
+so. The Ledger accepts an answer only from a listed authority, only with a valid signature, and only for the exact
+terms the statement names.
 
 ## The authority model
 
 - An **answer authority** is a principal with the `answer_authority` role, its own credential and its own **Ed25519
   key pair**. The Ledger's configuration lists each authority: principal, tenant(s), public key. The private key never
   leaves the authority.
-- In niuu, **Forge** is an answer authority: it signs only for an authenticated, tenant-scoped owner credential (the
+- In niuu, **Forge** is an answer authority: it signs only for an authenticated, tenant-scoped credential of the decider (the
   person signed in on the app), and only for the ask revision and digest its card was bound to on the server. A
   **voice** service is its own authority: it signs only for a credential-backed live call with a confirming turn bound
   to the exact offer read out. Each signs as itself; neither signs for the other.
@@ -18,7 +19,7 @@ a listed authority, only with a valid signature, and only for the exact terms th
   remove a conditional edge or close either end of one.
 - Revoking an authority is a configuration change in the Ledger: remove it or rotate its key. Acceptances it signed
   stay valid history.
-- The Ledger keeps every accepted statement and its signature with the acceptance. They are the record that the owner
+- The Ledger keeps every accepted statement and its signature with the acceptance. They are the record that the decider
   acted, checkable later by anyone holding the authority's public key.
 
 ## The statement
@@ -27,7 +28,7 @@ a listed authority, only with a valid signature, and only for the exact terms th
 {
   "v": 1,
   "authority": "authority:forge",
-  "owner": "person:alex",
+  "decider": "person:alex",
   "tenant": "home",
   "item_id": "I-123",
   "ask_id": "A-77",
@@ -41,8 +42,8 @@ a listed authority, only with a valid signature, and only for the exact terms th
 ```
 
 - `answer` is the **complete** answer: the chosen option ids, **sorted** ascending (by code point) with no repeats
-  (unsorted is `statement_invalid`), and the free text if any. Nothing the owner chose is outside the signature.
-- `basis` is `explicit` (the owner chose) or `default` (a permitted default fell due; signed by the authority that runs
+  (unsorted is `statement_invalid`), and the free text if any. Nothing the decider chose is outside the signature.
+- `basis` is `explicit` (the decider chose) or `default` (a permitted default fell due; signed by the authority that runs
   the timer).
 - `request_id` is the id the authority uses for this answer at the Ledger; the `answer` call's `request_id` must equal
   it. Retrying an answer whose outcome is unknown re-sends the **same** statement and signature.
@@ -84,7 +85,7 @@ withdrawal check on, inside one transaction serialised per ask.
 
 ## Defaults
 
-`default_permit {ask_id, ask_revision, digest, permitted}` is also an authority call: the owner's permission to let
-that revision's default apply, recorded only from an owner act the authority verified (an explicit setting in the app,
-for example) and bound to the revision and digest the owner saw: a permission for terms that are no longer current is
+`default_permit {ask_id, ask_revision, digest, permitted}` is also an authority call: the decider's permission to let
+that revision's default apply, recorded only from an act of the decider the authority verified (an explicit setting in the app,
+for example) and bound to the revision and digest the decider saw: a permission for terms that are no longer current is
 `ask_stale` and permits nothing. A new revision resets it. Agents cannot permit defaults.
