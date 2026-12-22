@@ -528,7 +528,9 @@ host whose last check was clean is claimed:
   checks that no slot user is in `sudo`, `wheel`, `docker` or `adm`, that Nix
   `trusted-users` is root only, and that free space on `/` is at least
   `min_free_disk_mib`. When an allocation ends, the audit first clears that
-  allocation's bootstrap markers.
+  allocation's bootstrap markers. A Mac's audit looks for files in one walk of each
+  folder for all its free slots, and does not enter the storage of slots that run
+  sessions (`/var/lib/niuu/slots/<n>`): it goes with its session.
 
 A finding is an error log, a count on `volundr.compute.host.quarantined` (or
 `volundr.compute.host.unreachable`), and a red row with the finding. There is no
@@ -543,7 +545,7 @@ is retried. Capacity is never freed on a host nobody checked.
 | `compute.hosts.pairing_code_ttl_seconds` | 600 | How long a minted code can be used. Also bounded by the workload token's own lifetime | The join is refused (401); mint a new code |
 | `compute.hosts.check_interval_seconds` | 300 | How often every host is audited | — |
 | `compute.hosts.pending_check_interval_seconds` | 5 | How often a pending or unreachable host is retried; also the maintenance tick | — |
-| `compute.hosts.command_timeout_seconds` | 120 | One facts read or audit on a host | The check fails: the host is unreachable, with the reason |
+| `compute.hosts.command_timeout_seconds` | 120 | One facts read or audit on a host | The host ends the check and everything it started. An audit that runs out of time quarantines the host with that finding (it answered, so it is not unreachable); a facts read makes it unreachable, with the reason |
 | `compute.hosts.reserved_cpu` / `reserved_memory_mib` | required | What slot sizing leaves for the host itself | Too many slots is refused (422) or quarantines the host, with the arithmetic |
 | `compute.hosts.min_free_disk_mib` | required | Free space on `/` | Quarantined until space is freed |
 | `context` / `contexts` (CLI) | `local` | The Niuu host every CLI command talks to (`niuu context`); `--url` per run on `niuu remote` | An unconfigured active context fails every such command, naming `niuu context use` |

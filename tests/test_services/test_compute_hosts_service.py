@@ -642,6 +642,34 @@ class TestChecks:
             "volundr.compute.host.unreachable", attributes={"pool": POOL}
         )
 
+    async def test_an_audit_out_of_time_is_a_finding_of_a_host_that_answered(self):
+        host = make_host()
+        inspector = Inspector()
+        inspector.prune_error = RuntimeError("busy")
+        inspector.audit_error = TimeoutError("no result within 120 s")
+        service, *_ = _service(host, inspector=inspector)
+        checked = await service.check(host)
+        # Not unreachable, and not healthy either: nothing about its slots was proven.
+        assert checked.health is HostHealth.QUARANTINED
+        assert checked.accepting is False
+        assert checked.findings == (
+            "Forge could not prune the host's image cache: RuntimeError: busy",
+            "Forge could not finish the host's audit: TimeoutError: no result within 120 s",
+        )
+        # The facts it answered with are kept.
+        assert checked.facts["cpus"] == 32
+
+    async def test_an_audit_that_loses_the_host_is_unreachable(self):
+        host = make_host()
+        inspector = Inspector()
+        inspector.audit_error = RuntimeError("connection closed")
+        service, *_ = _service(host, inspector=inspector)
+        checked = await service.check(host)
+        assert checked.health is HostHealth.UNREACHABLE
+        assert checked.findings == (
+            "Forge could not reach the host: RuntimeError: connection closed",
+        )
+
     async def test_a_repeated_state_is_not_counted_again(self):
         host = make_host(health=HostHealth.UNREACHABLE)
         service, *_ = _service(host, inspector=Inspector(error=RuntimeError()))

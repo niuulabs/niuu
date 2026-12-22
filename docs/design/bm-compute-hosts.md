@@ -740,7 +740,8 @@ same arguments, and reports when the slot is not live:
 - a process of the slot's uid (`ps`);
 - files of the slot's uid under `/private/tmp`, `/private/var/tmp`,
   `/private/var/folders` (per-user temp and caches outlive the user),
-  `/Users/Shared`, `/var/lib/niuu/slots` and `/var/run/niuu/slots`;
+  `/Users/Shared`, `/var/lib/niuu/slots` and `/var/run/niuu/slots`, in one walk of
+  each for all the slots audited, past the storage of live slots;
 - `/var/lib/niuu/slots/0` or `/var/run/niuu/slots/0` still there;
 - the session's launchd job still loaded or its plist still in
   `/Library/LaunchDaemons`, and any job other than Apple's in the uid's `user/`
