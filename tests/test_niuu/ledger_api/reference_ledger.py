@@ -209,8 +209,8 @@ class ReferenceLedger:
         self.protects: tuple[str, ...] = ()
         #: Names of terms a later minor accepts.
         self.later_terms: tuple[str, ...] = ()
-        #: Two things the contract leaves open: refusing done for an unanswered decision, and the
-        #: revision a new item starts at.
+        #: Three things the contract leaves open: refusing done for an unanswered decision, the
+        #: revision a new item starts at, and refusing an answer authority as an owner.
         self.decisions_need_answers = False
         self.first_revision = 1
         self.authorities_own_nothing = False

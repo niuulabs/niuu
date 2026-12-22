@@ -431,8 +431,10 @@ Evidence is cited on `item_create`, `ask_open` and `ask_revise`:
   is in discovery's `evidence.pointer_schemes` **and** the Ledger verifies that the target exists at that version with
   that hash.
 
-A copy larger than `max_evidence_bytes`, a pointer with another scheme, or one that does not verify, is
-`evidence_not_kept` and nothing is written. Kept evidence is never changed or deleted while an item or acceptance cites it.
+A copy larger than `max_evidence_bytes`, a copy for an item the Ledger holds as private, a pointer with another
+scheme, or one that does not verify, is `evidence_not_kept` and nothing is written. Kept evidence is never changed or
+deleted while an item or acceptance cites it, except when its content is removed for privacy: the citation and its
+hash stay, and `evidence_get` says that it was removed (`evidence_not_kept`).
 
 ## What is not in the contract
 

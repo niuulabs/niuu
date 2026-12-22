@@ -61,7 +61,7 @@
      "summary": "The tenant's ordered feed of changes, from a cursor.",
      "errors": ["validation_failed", "unauthenticated", "cursor_expired"]},
     {"name": "evidence_get", "write": false, "mcp": true, "roles": ["owner", "steward", "agent", "answer_authority", "dispatcher"],
-     "summary": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash.",
-     "errors": ["validation_failed", "unauthenticated", "not_found"]}
+     "summary": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash. evidence_not_kept: its content was removed for privacy.",
+     "errors": ["validation_failed", "unauthenticated", "not_found", "evidence_not_kept"]}
   ]
 }

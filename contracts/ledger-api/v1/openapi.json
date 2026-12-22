@@ -2443,7 +2443,7 @@
     "/evidence_get": {
       "post": {
         "operationId": "evidence_get",
-        "summary": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash.",
+        "summary": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash. evidence_not_kept: its content was removed for privacy.",
         "x-ledger-roles": [
           "owner",
           "steward",
@@ -2508,6 +2508,16 @@
           },
           "404": {
             "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/ledger-api.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "evidence_not_kept",
             "content": {
               "application/json": {
                 "schema": {

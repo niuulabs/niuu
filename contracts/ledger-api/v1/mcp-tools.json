@@ -246,7 +246,7 @@
     {
       "name": "ledger_evidence_get",
       "call": "evidence_get",
-      "description": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash.",
+      "description": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash. evidence_not_kept: its content was removed for privacy.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/evidence_get.input"
       },

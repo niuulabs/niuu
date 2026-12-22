@@ -30,7 +30,7 @@
     "answer_invalid": {"status": 422, "meaning": "The answer does not fit the ask: an unknown option, the wrong number of options for select, text where none is declared, or missing required text."},
     "item_closed": {"status": 422, "meaning": "The item is closed; the call needs an open item."},
     "dependency_cycle": {"status": 422, "meaning": "The edge would make a cycle."},
-    "evidence_not_kept": {"status": 422, "meaning": "Cited evidence cannot be kept (too large, a pointer scheme it does not keep durably, bytes that do not match): nothing was written."},
+    "evidence_not_kept": {"status": 422, "meaning": "Cited evidence cannot be kept (too large, a pointer scheme it does not keep durably, bytes that do not match, a copy for an item the Ledger holds as private): nothing was written. From evidence_get: the content was kept and has been removed for privacy; the citation and its hash stay."},
     "rate_limited": {"status": 429, "meaning": "Too many calls; retry_after_ms says when."},
     "internal": {"status": 500, "meaning": "The Ledger failed. A write's outcome is unknown: retry with the same request id."},
     "unsupported": {"status": 501, "meaning": "An optional capability this implementation does not declare."},
