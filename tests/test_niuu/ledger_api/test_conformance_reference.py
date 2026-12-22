@@ -111,6 +111,57 @@ MUTANTS = {
         "check_protection",
         {"test_a_person_who_owns_the_items_decides_nothing"},
     ),
+    "close_protected_for_good": (
+        "check_protection",
+        {
+            "test_an_answer_releases_the_work_for_good",
+            "test_dropping_after_a_withdrawal",
+            "test_rejecting_answer_blocks_and_stays_protected",
+        },
+    ),
+    "done_after_a_no": (
+        "check_protection",
+        {
+            "test_rejecting_answer_blocks_and_stays_protected",
+            "test_work_under_two_asks_needs_both",
+        },
+    ),
+    "done_after_a_withdrawal": (
+        "check_protection",
+        {"test_withdrawal_blocks_and_stays_protected"},
+    ),
+    "one_yes_is_enough": ("check_protection", {"test_work_under_two_asks_needs_both"}),
+    "changed_answer_undelivered": (
+        "check_delivery",
+        {"test_a_changed_answer_is_delivered_too"},
+    ),
+    "withdrawn_item_locked": (
+        "check_protection",
+        {"test_an_asked_item_closes_after_its_ask_is_withdrawn"},
+    ),
+    "one_decider_closes": (
+        "check_protection",
+        {"test_a_step_on_several_asks_needs_the_decider_of_each"},
+    ),
+    "decider_shut_out": ("check_protection", {"test_the_decider_acts_on_items_others_own"}),
+    "released_retitle": ("check_protection", {"test_released_work_keeps_its_title"}),
+    "authority_edits": (
+        "check_protection",
+        {"test_an_answer_authority_makes_no_ordinary_edits"},
+    ),
+    "authority_edits_its_own": (
+        "check_protection",
+        {"test_an_answer_authority_makes_no_ordinary_edits"},
+    ),
+    "approval_retitle_in_revision": (
+        "check_protection",
+        {"test_a_revised_approval_keeps_its_title"},
+    ),
+    "earlier_yes_releases": (
+        "check_protection",
+        {"test_an_earlier_yes_releases_no_later_work"},
+    ),
+    "close_during_a_revision": ("check_protection", {"test_a_revision_protects_again"}),
     "reassign_resets_default": ("check_protection", {"test_handing_items_over_moves_no_say"}),
     "any_decider": ("check_asks", {"test_the_decider_is_a_person_the_ledger_knows"}),
     "reassign_moves_decider": ("check_protection", {"test_handing_items_over_moves_no_say"}),
@@ -188,6 +239,19 @@ def test_full_suite_passes(serve_ledger: Callable[..., Served], tmp_path: Path) 
     assert code == 0, _failed(report)
     assert report["summary"] == {"passed": len(report["results"])}
     assert len(report["results"]) >= 80
+
+
+@pytest.mark.parametrize(
+    ("left_open", "value"),
+    [("decisions_need_answers", True), ("first_revision", 40), ("authorities_own_nothing", True)],
+)
+def test_the_suite_accepts_what_the_contract_leaves_open(
+    serve_ledger: Callable[..., Served], tmp_path: Path, left_open: str, value: object
+) -> None:
+    served = serve_ledger()
+    setattr(served.ledger, left_open, value)
+    code, report = _run(served, tmp_path)
+    assert code == 0, _failed(report)
 
 
 def test_read_only_profile_writes_nothing(

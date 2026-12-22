@@ -16,7 +16,7 @@ terms the statement names.
   to the exact offer read out. Each signs as itself; neither signs for the other.
 - **Agents are never answer authorities.** An agent credential calling `answer` is `not_answer_authority`, whatever it
   signs. Agents cannot record an answer by any other call either: they cannot close an item carrying an open ask,
-  remove a conditional edge or close either end of one.
+  remove a conditional edge, or close the work behind one as done before the ask permits it.
 - Revoking an authority is a configuration change in the Ledger: remove it or rotate its key. Acceptances it signed
   stay valid history.
 - The Ledger keeps every accepted statement and its signature with the acceptance. They are the record that the decider

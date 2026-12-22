@@ -41,13 +41,14 @@ work around an open question. The contract: `docs/ledger-api/README.md`; tools: 
    condition: {ask_id, options: [<the ids that permit it>]}}`. A plain dependency on an item with an ask is refused.
    Add these edges before the decider looks: each one is a consequence they must see, so it makes a new ask
    revision, and a card drawn earlier goes stale.
-4. Stop and wait. Do not close the decision item, remove the edge or record the answer yourself: those steps are
-   protected and refused for agents; the edge stays, even after you withdraw the ask.
+4. Stop and wait. While the ask is open, do not close the decision item or the waiting work, remove the edge or record
+   the answer yourself: those steps are protected and refused for agents. The edge stays, even after you withdraw the ask.
 5. The edge of step 3 is what holds work back. `ready` is no approval: when a row there has an `ask_state` (`answered`
    or `withdrawn`), read its ask with `ledger_ask_get` first, and act only on an answer that permits it.
 
-If the approval depends on something (a build, an amount, a place), put it in the question before you ask: the item's
-body does not count as approved.
+**A decider is shown the title and the question.** What they should decide on belongs there, not in the item's body,
+which may change after the answer. If the approval depends on something (a build, an amount, a place), put it in the
+question before you ask: the item's body does not count as approved.
 
 ## When the answer arrives
 
@@ -60,7 +61,13 @@ The answer reaches your session as a message whose request id is the receipt id.
 2. Act on exactly the claim's `acceptance.answer` (option ids and any text) and the answered revision: its title,
    question and terms. The item's current body, or a later edit of anything else, never widens what was approved.
 3. `ledger_delivery_ack {receipt_id, session, outcome: done | failed | declined}`.
-4. Record follow-up work as new items; your conditional dependents become Ready on their own if the option permits.
+4. Close what is settled yourself: the decision item, and the work once it is done (`ledger_item_close`, `done`). Work
+   whose edge was never met you close as `dropped`; `done` is refused.
+   **If a yes is later changed to a no, the new answer is delivered like any other. Stop: drop work you haven't finished; close
+   as `done` only what was finished before the new answer reached you, and say so in the note.**
+   **A yes covers the work once.** A Ledger that can reopen closed work protects reopening it from `done` when it
+   waited for an answer: only the decider of every ask concerned, or an answer authority. To do it again, ask again.
+5. Record follow-up work as new items; your conditional dependents become Ready on their own if the option permits.
    Once the decider has answered, you cannot hang new dependencies on that answer or
    change the title of work that depends on it, or of an answered `approval` (`protected`): file new items. Status and progress go in the body,
    which stays yours to edit, never in the title.
@@ -80,7 +87,7 @@ on `cursor_expired` read the views again and restart), `ledger_item_get`, `ledge
 ## Errors you will meet
 
 `ask_stale` (the ask changed: read `current`), `ask_answered` (the first answer stands), `protected` (only the ask's decider or
-an answer authority may), `conditional_edge_required`, `producer_key_conflict` (same key, different content: pick the
+an answer authority may; a steward may close), `conditional_edge_required`, `producer_key_conflict` (same key, different content: pick the
 right key), `request_id_reused` (you reused an id for a different body: never do that).
 
 ## Checking a Ledger

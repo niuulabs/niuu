@@ -20,8 +20,8 @@ addition or, where it would break a reader, by `2`.
    question is a new item).
 7. **Conditional edges.** A dependency on any item that carries an ask must be conditional; a met edge is never
    recalled; an edge blocked by a withdrawal is cleared only by its decider or an authority removing it; one blocked by
-   a rejection also returns to pending when the decider or an authority revises the ask. Protection covers **both ends**
-   of a conditional edge and items with an open ask, whatever the ask's state.
+   a rejection also returns to pending when the decider or an authority revises the ask. Removing the edge is
+   protected whatever the ask's state; closing follows decision 31.
 8. **Edges only by `edge_add`.** `item_create` takes no dependencies, so "conditional at capture too" is one rule in
    one call.
 9. **Defaults permitted per revision.** `default_permit` is an authority call recorded from an act of the decider; a revision
@@ -75,3 +75,8 @@ addition or, where it would break a reader, by `2`.
 30. **A complete run needs seven credentials and one more person's name** (owner, steward, two agents, an authority with
     its signing key, a dispatcher, a read-only one; `other_owner`), and a pointer target when the Ledger keeps pointers. A Ledger's
     test instance provisions them; the suite never needs the Ledger's own secrets.
+31. **An answer settles the work.** Closing is protected while an ask concerned is open, on both ends. Afterwards `dropped`
+    is free, and `done` too where every condition is `met`: a yes needs no second yes to be ticked off, and a no can't be
+    reported as done. Released work keeps its title, also through a revision or a withdrawal, and an earlier yes never
+    releases work added later: otherwise a yes could be spent on other work. This replaced "closing either end is protected whatever the ask's state", which sent every approved
+    piece of work back to the decider.

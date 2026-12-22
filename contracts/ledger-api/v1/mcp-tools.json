@@ -51,7 +51,7 @@
     {
       "name": "ledger_item_update",
       "call": "item_update",
-      "description": "Change an open item's title or body, or hand it to another owner (item.reassigned), based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (the ask's decider or an answer authority). A new owner has no say over the ask.",
+      "description": "Change an open item's title or body, or hand it to another owner (item.reassigned), based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (the ask's decider or an answer authority). Once a conditional edge is met, or an approval has been answered, that title stays protected, also when the ask is revised or withdrawn later. A new owner has no say over the ask.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/item_update.input"
       },
@@ -66,7 +66,7 @@
     {
       "name": "ledger_item_close",
       "call": "item_close",
-      "description": "Close an item done or dropped. Protected (the ask's decider, a steward or an answer authority) when it carries an open ask or is either end of a conditional edge, whatever the ask's state. Closing never answers an ask: what waits on it stays blocked.",
+      "description": "Close an item done or dropped. Protected (the ask's decider, a steward or an answer authority) while its own ask, or an ask it has a conditional edge onto, is open; a revised ask is open again. Once none is open, dropped is free, and done too unless a conditional edge of the item is not met. Closing never answers an ask: what waits on it stays blocked.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/item_close.input"
       },
@@ -81,7 +81,7 @@
     {
       "name": "ledger_edge_add",
       "call": "edge_add",
-      "description": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (its decider or an answer authority).",
+      "description": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (its decider or an answer authority). An answer to an earlier revision never meets an edge added later.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/edge_add.input"
       },
@@ -126,7 +126,7 @@
     {
       "name": "ledger_ask_revise",
       "call": "ask_revise",
-      "description": "A new ask revision (new terms, new digest), by the asking agent, the decider or an answer authority. The decider stays the same. Options named by a conditional edge that is not yet met keep their id, label, description and next step (option_in_use). An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
+      "description": "A new ask revision (new terms, new digest), by the asking agent while the ask is open, or by the decider or an answer authority, also once it is answered. The decider stays the same. Options named by a conditional edge that is not yet met keep their id, label, description and next step (option_in_use). An answered ask reopens; the earlier acceptance stays in history and released work is not recalled; outstanding receipts of the earlier revision are superseded in the same commit; default permission resets.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/ask_revise.input"
       },
@@ -141,7 +141,7 @@
     {
       "name": "ledger_ask_withdraw",
       "call": "ask_withdraw",
-      "description": "Withdraw an open ask (asking agent, decider or answer authority). Later answers are refused; conditional dependents become blocked, never released.",
+      "description": "Withdraw an open ask (asking agent, decider or answer authority). Later answers are refused; conditional edges not yet met become blocked, never released.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/ask_withdraw.input"
       },
@@ -246,7 +246,7 @@
     {
       "name": "ledger_evidence_get",
       "call": "evidence_get",
-      "description": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash.",
+      "description": "Kept evidence: a copy's bytes, or a pointer pinned to its version and hash. evidence_not_kept: its content was removed for privacy.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/evidence_get.input"
       },

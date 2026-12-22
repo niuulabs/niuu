@@ -168,6 +168,26 @@ def test_new_revision_supersedes_receipts(ledger: Harness) -> None:
     assert fresh["receipt_id"] != receipt["receipt_id"] and fresh["ask_revision"] == 2
 
 
+def test_a_changed_answer_is_delivered_too(ledger: Harness) -> None:
+    """A yes the recipient has settled, then a no: the no has its own receipt, to list and claim."""
+    ask, receipt = _answered(ledger)
+    s1 = _session(ledger, "1")
+    _claim(ledger, receipt, s1).result
+    _ack(ledger, receipt, s1, "done").result
+    revised = _revise(ledger, ask)["ask"]
+    assert ledger.answer(revised, ["reject"]).ok
+    mine, page = [], {}
+    while page is not None:
+        listed = ledger.agent.client.call("delivery_list", {"ask_id": ask["ask_id"], **page}).result
+        mine += listed["receipts"]
+        page = {"after": listed["next"]} if "next" in listed else None
+    answers = [r for r in mine if r["cause"] == "answer"]  # a 1.x Ledger may list others
+    [second] = [r for r in answers if r["ask_revision"] == revised["revision"]]
+    assert second["state"] == "pending"
+    claimed = _claim(ledger, second, s1).result
+    assert claimed["acceptance"]["answer"] == {"options": ["reject"]}
+
+
 def test_settled_receipts_are_not_superseded(ledger: Harness) -> None:
     """A receipt the recipient already settled keeps its outcome when the ask is revised."""
     ask, receipt = _answered(ledger)
