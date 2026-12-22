@@ -184,20 +184,30 @@ def processes(uid):
 #: What find says of a directory root may not read: TCC keeps some per-user caches from
 #: root over SSH unless sshd has Full Disk Access. The slot user cannot write there either.
 UNREADABLE = ('Operation not permitted', 'Permission denied')
-def remove_owned(base, uid):
-    # Remove what uid owns under base, but not the folder skeleton macOS keeps for every
-    # user (flagged sunlnk: not even root may remove it); what is in the skeleton goes. A
-    # directory root may not read is no failure: the darwin audit that follows lists
-    # anything uid still owns. Any other error is.
+def find_owned(base, uid, doing, *action):
+    # Run action on what uid owns under base (the topmost paths), but not on the folder
+    # skeleton macOS keeps for every user (flagged sunlnk: not even root may remove it);
+    # what is in the skeleton counts. A directory root may not read is no failure: the
+    # darwin audit that follows a slot's end lists anything uid still owns. Any other is.
     r = subprocess.run(['find', base, '-xdev', '-uid', str(uid), '!', '-flags', '+sunlnk',
-        '-prune', '-exec', 'rm', '-rf', '{}', '+'], capture_output=True, text=True)
+        '-prune', *action], capture_output=True)
     if r.returncode == 0:
-        return
-    errors = [line for line in r.stderr.splitlines() if line.strip()]
+        return r.stdout
+    errors = [line for line in r.stderr.decode(errors='replace').splitlines() if line.strip()]
     other = [line for line in errors if not line.rstrip().endswith(UNREADABLE)]
     if other or not errors:
-        fail('slot-down', 'removing what uid ' + str(uid) + ' owns in ' + base + ' failed: '
+        fail('slot-down', doing + ' what uid ' + str(uid) + ' owns in ' + base + ' failed: '
             + ('; '.join(other) or 'find exited ' + str(r.returncode)))
+    return r.stdout
+def remove_owned(base, uid):
+    find_owned(base, uid, 'removing', '-exec', 'rm', '-rf', '{}', '+')
+def shared_files(base, uid):
+    # What uid keeps where every user of the Mac may: no archive holds it, so no stop may
+    # remove it.
+    if not os.path.isdir(base):
+        return []
+    found = find_owned(base, uid, 'listing', '-print0')
+    return sorted(path.decode(errors='replace') for path in found.split(b'\0') if path)
 def write_plist(path, job):
     path = pathlib.Path(path)
     temporary = path.with_name('.' + path.name)
@@ -211,7 +221,8 @@ def write_plist(path, job):
 
 #: The slot's user, group and directories. argv: ``up`` or ``down``. Stdin: the slot spec.
 #: ``down`` ends everything the user ran, removes everything it owned and the user itself,
-#: then runs the darwin audit for the slot and fails naming whatever is left.
+#: then runs the darwin audit for the slot and fails naming whatever is left. It removes
+#: nothing while the user owns files in ``shared_root``: they are in no archive.
 SLOT = (
     _SLOT_COMMON
     + r"""
@@ -283,6 +294,10 @@ left = processes(uid)
 if left:
     fail('slot-down', 'processes ' + ', '.join(map(str, left)) + ' of uid ' + str(uid)
         + ' survived SIGKILL')
+kept = shared_files(s['shared_root'], uid)
+if kept:
+    fail('slot-down', 'uid ' + str(uid) + ' owns files no archive holds, so the slot was not '
+        'removed: ' + ', '.join(kept))
 ipcs = subprocess.run(['ipcs', '-a'], check=True, capture_output=True, text=True).stdout
 for line in ipcs.splitlines():
     fields = line.split()
@@ -296,7 +311,7 @@ for link in s['links']:
     path = pathlib.Path(link)
     if path.is_symlink():
         path.unlink()
-for base in ('/private/tmp', '/private/var/tmp', '/private/var/folders', '/Users/Shared'):
+for base in ('/private/tmp', '/private/var/tmp', '/private/var/folders'):
     # Per-user temporary directories and caches outlive the user.
     if os.path.isdir(base):
         remove_owned(base, uid)
@@ -518,6 +533,30 @@ os.setuid(uid)
 os.umask(0o022)
 os.chdir(spec['workdir'])
 os.execve('/bin/sh', ['/bin/sh', '-c', spec['boot']], spec['environment'])
+"""
+
+#: Print, as a JSON list, what the slot's user owns in the Mac's shared folder. argv: the
+#: folder, the uid.
+SHARED_FILES = (
+    _SLOT_COMMON
+    + r"""
+print(json.dumps(shared_files(sys.argv[1], int(sys.argv[2]))))
+"""
+)
+
+#: Print ``true`` when the Mac lost what ``START`` launched the slot's session from while its
+#: storage is still there. macOS clears /var/run at every boot, and with it the session job's
+#: spec and program: launchd then runs the job once and it fails. Only ``STOP`` removes the
+#: spec otherwise. argv: the slot's state root, its storage, its marker.
+LAUNCH_LOST = r"""
+import json, pathlib, sys
+state, data, marker = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+found = data / '.allocation'
+if not found.exists():
+    raise RuntimeError('Session storage was not prepared')
+if found.read_text() != marker:
+    raise RuntimeError('Workspace allocation mismatch')
+print(json.dumps(not (state / 'session.json').exists()))
 """
 
 #: Stop the slot's session and its sidecars. argv: the stop spec (JSON). Exit 42: the

@@ -32,6 +32,7 @@ from volundr.domain.session_startup import StartupStageState
 from volundr.domain.vm_runtime import (
     ARCHIVE_SPACE_PREFIX,
     ArchiveSpaceError,
+    UnarchivedFilesError,
     VmRuntime,
     VmRuntimeStageError,
     VmRuntimeUnavailableError,
@@ -84,6 +85,7 @@ def setup():
         commands=(("true",),)
     )
     runtime.ready.return_value = True
+    runtime.launch_lost.return_value = False
     runtime.target.return_value = SessionProxyTarget("http://127.0.0.1:9000", "127.0.0.1", 9000)
     manager = VmPodManager(
         profile="small", pool_id="pool", max_machines=1, poll_interval_seconds=0.001
@@ -1480,6 +1482,156 @@ async def test_recovery_that_finds_the_guest_booting_is_retried_later(setup):
 
     assert not manager._recoveries
     assert _ledger(repository)[1].state == SlotState.STARTING
+
+
+async def _restarted_machine(setup):
+    """A session that ran for weeks, on a machine that has just restarted under it."""
+    manager, _, repository, _, runtime, _, session = setup
+    await manager.start(session, SPEC)
+    assert await manager.status(session) == SessionStatus.RUNNING
+    await _edit(repository, binding={"start_deadline": datetime.now(UTC) - timedelta(days=30)})
+    runtime.start.reset_mock()
+    runtime.ready.return_value = False
+    runtime.launch_lost.return_value = True
+
+    async def started(*args):
+        runtime.ready.return_value = True
+        runtime.launch_lost.return_value = False
+
+    runtime.start.side_effect = started
+
+
+async def test_a_session_whose_machine_restarted_is_started_again_in_place(setup):
+    manager, _, repository, provider, runtime, _, session = setup
+    await _restarted_machine(setup)
+
+    assert await manager.status(session) == SessionStatus.PROVISIONING
+    await asyncio.gather(*manager._recoveries.values())
+
+    # Weeks after the slot's first start deadline, on the same machine, with no stop.
+    assert await manager.status(session) == SessionStatus.RUNNING
+    runtime.start.assert_awaited_once()
+    runtime.stop.assert_not_awaited()
+    assert _ledger(repository)[1].runtime_started
+    assert len(repository.bindings) == len(provider.machines) == 1
+
+
+async def test_a_session_that_is_only_slow_to_answer_is_not_started_again(setup):
+    manager, _, _, _, runtime, _, session = setup
+    await _restarted_machine(setup)
+    runtime.launch_lost.return_value = False
+
+    assert await manager.status(session) == SessionStatus.PROVISIONING
+
+    assert not manager._recoveries
+    runtime.start.assert_not_awaited()
+
+
+async def test_a_session_being_stopped_is_never_started_again(setup):
+    """A stop removes the launch too: its missing files are not a restarted machine."""
+    manager, _, repository, _, runtime, _, session = setup
+    await _restarted_machine(setup)
+    await _edit(repository, binding={"stop_requested": True})
+
+    assert await manager.status(session) == SessionStatus.PROVISIONING
+
+    runtime.launch_lost.assert_not_awaited()
+    runtime.start.assert_not_awaited()
+
+
+async def test_a_slot_that_changed_while_its_launch_was_checked_is_asked_again(setup):
+    manager, _, repository, _, runtime, _, session = setup
+    await _restarted_machine(setup)
+
+    async def stopped_meanwhile(*args):
+        await _edit(repository, binding={"stop_requested": True})
+        return True
+
+    runtime.launch_lost.side_effect = stopped_meanwhile
+
+    assert await manager.status(session) == SessionStatus.PROVISIONING
+
+    assert _ledger(repository)[1].runtime_started
+    runtime.start.assert_not_awaited()
+
+
+async def test_a_restart_slower_than_the_readiness_wait_is_not_a_failed_session(setup):
+    """A failed verdict would have the sweep stop the session being brought back."""
+    manager, service, repository, _, runtime, _, session = setup
+    await _restarted_machine(setup)
+    session = session.with_status(SessionStatus.PROVISIONING)
+    release = asyncio.Event()
+    reconcile = service.reconcile
+
+    async def slow(*args):
+        await release.wait()
+
+    async def held_by_the_start(lease_id):
+        if repository.locked is not None:
+            raise ComputeLeaseBusyError("runtime start")
+        return await reconcile(lease_id)
+
+    runtime.start.side_effect = slow
+    service.reconcile = held_by_the_start
+
+    assert await manager.wait_for_ready(session, 0.05) == SessionStatus.PROVISIONING
+    release.set()
+    await asyncio.gather(*manager._recoveries.values())
+
+
+async def test_a_session_waiting_for_another_ones_restart_is_not_a_failed_session(setup):
+    """The sessions of a restarted machine share its lock and start one after another."""
+    manager, service, repository, _, runtime, _, session = setup
+    await _restarted_machine(setup)
+    session = session.with_status(SessionStatus.PROVISIONING)
+    reconcile = service.reconcile
+    service.reconcile = AsyncMock(side_effect=ComputeLeaseBusyError("another start"))
+
+    assert await manager.wait_for_ready(session, 0.02) == SessionStatus.PROVISIONING
+    assert _ledger(repository)[1].runtime_started
+
+    # Its turn: the next status check brings it back.
+    service.reconcile = reconcile
+    assert await manager.status(session) == SessionStatus.PROVISIONING
+    await asyncio.gather(*manager._recoveries.values())
+    assert await manager.status(session) == SessionStatus.RUNNING
+
+
+async def test_a_started_session_that_never_answers_still_fails_the_wait(setup):
+    manager, _, _, _, runtime, _, session = setup
+    await _restarted_machine(setup)
+    runtime.launch_lost.return_value = False
+
+    assert await manager.wait_for_ready(session, 0.05) == SessionStatus.FAILED
+
+
+async def test_a_refused_stop_leaves_the_session_as_it_was(setup):
+    manager, _, repository, _, runtime, _, session = setup
+    await manager.start(session, SPEC)
+    assert await manager.status(session) == SessionStatus.RUNNING
+    before = _ledger(repository)
+    runtime.require_stoppable.side_effect = UnarchivedFilesError("keeps /Users/Shared/x")
+
+    with pytest.raises(UnarchivedFilesError):
+        await manager.stop(session)
+
+    assert _ledger(repository) == before
+    runtime.stop.assert_not_awaited()
+    assert await manager.status(session) == SessionStatus.RUNNING
+    assert await manager.session_proxy_target(session) is not None
+
+
+async def test_a_stop_of_an_unreachable_machine_is_still_recorded(setup):
+    """The runtime asks again itself before it ends anything."""
+    manager, _, repository, _, runtime, _, session = setup
+    await manager.start(session, SPEC)
+    runtime.require_stoppable.side_effect = VmRuntimeUnavailableError("no route")
+    runtime.stop.side_effect = VmRuntimeUnavailableError("no route")
+
+    with pytest.raises(VmRuntimeUnavailableError):
+        await manager.stop(session)
+
+    assert _ledger(repository)[1].stop_requested
 
 
 async def test_runtime_start_refuses_a_slot_that_changed_under_it(setup):

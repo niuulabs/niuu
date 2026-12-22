@@ -43,7 +43,11 @@ from volundr.domain.models import GitSource, PodSpecAdditions, Session, SessionS
 from volundr.domain.ports import HostedUnitError
 from volundr.domain.services.host_access_key import generate_host_access_key
 from volundr.domain.session_runtimes import SessionRuntimeKind
-from volundr.domain.vm_runtime import SessionImages, VmRuntimeStageError
+from volundr.domain.vm_runtime import (
+    SessionImages,
+    UnarchivedFilesError,
+    VmRuntimeStageError,
+)
 
 DIGEST = "b" * 64
 BUNDLE = f"ghcr.io/niuulabs/skuld-darwin@sha256:{DIGEST}"
@@ -138,13 +142,22 @@ def mac(tmp_path):
     bootstrap = runtime.bootstrap(session, spec, MachineBootstrap())
     lease = SlotView(allocation, session.id, 0, _machine(allocation))
 
-    runtime._guest_access.execute = AsyncMock(
-        # The bundle's description, and the archive's measured size: both read as JSON.
-        return_value=GuestCommandResult(0, json.dumps({**DESCRIPTION, "bytes": 1024}).encode())
-    )
+    runtime._guest_access.execute = _answering()
     runtime._guest_access.open_tunnel = AsyncMock()
     runtime._guest_access.close_tunnel = AsyncMock()
     return runtime, bootstrap, lease
+
+
+def _answering(*, shared: tuple[str, ...] = (), exit_code: int = 0) -> AsyncMock:
+    """A Mac whose slot user owns ``shared`` in the shared folder."""
+
+    async def execute(_lease, _bootstrap, command, **_kwargs):
+        if "/Users/Shared" in command:
+            return GuestCommandResult(0, json.dumps(list(shared)).encode())
+        # The bundle's description, and the archive's measured size: both read as JSON.
+        return GuestCommandResult(exit_code, json.dumps({**DESCRIPTION, "bytes": 1024}).encode())
+
+    return AsyncMock(side_effect=execute)
 
 
 def _calls(runtime):
@@ -247,10 +260,11 @@ def test_guest_programs_run_under_the_bundles_isolated_python_as_root(tmp_path):
 
 
 def test_every_guest_program_parses_and_install_runs_on_apples_python():
-    for name in ("INSTALL", "PRUNE", "SLOT", "START", "INIT", "STOP"):
+    for name in ("INSTALL", "PRUNE", "SLOT", "START", "INIT", "STOP", "SHARED_FILES"):
         ast.parse(getattr(programs, name))
-    # INSTALL runs before the bundle exists, under the Command Line Tools' Python 3.9.
+    # These run before the bundle exists, under the Command Line Tools' Python 3.9.
     ast.parse(programs.INSTALL, feature_version=(3, 9))
+    ast.parse(programs.LAUNCH_LOST, feature_version=(3, 9))
 
 
 PORTS = {"broker_port": 8081, "platform_port": 18080}
@@ -665,7 +679,9 @@ async def test_stop_ends_the_jobs_archives_then_removes_the_slot_verified(mac):
     calls = _calls(runtime)
     commands = [_program(call) for call in calls]
     assert BUNDLE_MEDIA_TYPE in commands[0]
-    calls, commands = calls[1:], commands[1:]
+    # Asked before anything of the session ends.
+    assert commands[1] == runtime._python(programs.SHARED_FILES, "/Users/Shared", "61000")
+    calls, commands = calls[2:], commands[2:]
     assert commands[0] == runtime._python(
         programs.STOP,
         json.dumps(
@@ -721,6 +737,8 @@ async def test_a_stop_that_left_files_root_may_not_read_out_of_the_archive_says_
             programs.ARCHIVE_REPORT, "/var/run/niuu/host-sessions/0/archive-unreadable.json"
         ):
             return GuestCommandResult(0, json.dumps(left_out).encode())
+        if command == runtime._python(programs.SHARED_FILES, "/Users/Shared", "61000"):
+            return GuestCommandResult(0, b"[]")
         return GuestCommandResult(0, json.dumps({**DESCRIPTION, "bytes": 1024}).encode())
 
     runtime._guest_access.execute = AsyncMock(side_effect=execute)
@@ -762,6 +780,183 @@ async def test_a_stop_fetches_the_bundle_before_running_its_programs(mac):
     assert runtime._python_binary in commands[1]
 
 
+async def test_a_session_with_files_in_the_shared_folder_is_not_stopped(mac):
+    """No archive holds them: ending the slot's user would only delete them."""
+    runtime, bootstrap, lease = mac
+    runtime._guest_access.execute = _answering(
+        shared=("/Users/Shared/site-data", "/Users/Shared/site-keys")
+    )
+
+    with pytest.raises(UnarchivedFilesError) as raised:
+        await runtime.stop(lease, bootstrap)
+
+    message = str(raised.value)
+    assert "/Users/Shared/site-data, /Users/Shared/site-keys" in message
+    assert "niuu-slot-0" in message
+    assert "chown" in message
+    commands = [_program(call) for call in _calls(runtime)]
+    # Neither the session, its archive nor its slot was touched.
+    assert commands[1:] == [
+        runtime._python(programs.SHARED_FILES, "/Users/Shared", "61000"),
+    ]
+    runtime._guest_access.close_tunnel.assert_not_awaited()
+
+
+def test_slot_down_never_removes_from_the_shared_folder():
+    """``down`` asks what the user keeps there before it removes anything, and fails on it."""
+    layout = DarwinSlotLayout(allocation_id=uuid4(), slot=0, uid_base=61000, **PORTS)
+
+    assert layout.spec(stop_timeout=30, poll=2)["shared_root"] == "/Users/Shared"
+    assert "/Users/Shared" not in programs.SLOT
+    asked = programs.SLOT.index("kept = shared_files(s['shared_root'], uid)")
+    assert asked < programs.SLOT.index("remove_owned(base, uid)\nfor path in")
+    assert asked < programs.SLOT.index("ds('-delete', '/Users/' + user)")
+
+
+def _shared_files(root, env=None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-I", "-c", programs.SHARED_FILES, str(root), str(os.getuid())],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="find -flags is macOS's")
+def test_the_shared_folder_is_listed_by_its_topmost_paths(tmp_path):
+    shared = tmp_path / "Shared"
+    (shared / "site data" / "db").mkdir(parents=True)
+    (shared / "site data" / "db" / "table").write_text("rows")
+    (shared / "notes.txt").write_text("notes")
+
+    # The folder itself is this user's here, and root's on a Mac: ask below it.
+    result = _shared_files(shared / "site data")
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [str(shared / "site data")]
+    assert (shared / "site data" / "db" / "table").read_text() == "rows"
+
+
+def test_an_absent_shared_folder_holds_nothing(tmp_path):
+    result = _shared_files(tmp_path / "missing")
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == []
+
+
+def test_every_path_found_in_the_shared_folder_is_named(tmp_path):
+    fake = tmp_path / "bin" / "find"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\nprintf '/s/b\\0/s/a b\\0'\n")
+    fake.chmod(0o755)
+
+    result = _shared_files(
+        tmp_path, env={**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"}
+    )
+
+    assert json.loads(result.stdout) == ["/s/a b", "/s/b"]
+
+
+def test_a_shared_folder_that_cannot_be_searched_fails_the_question(tmp_path):
+    fake = tmp_path / "bin" / "find"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\necho 'find: fts_read: Input/output error' >&2\nexit 1\n")
+    fake.chmod(0o755)
+
+    result = _shared_files(
+        tmp_path, env={**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"}
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+
+
+# -- a Mac that restarted ----------------------------------------------------------------------
+
+
+def _launch_lost(state, data, marker="allocation") -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-I", "-c", programs.LAUNCH_LOST, str(state), str(data), marker],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_a_launch_is_lost_when_the_mac_cleared_its_spec_but_kept_the_storage(tmp_path):
+    state, data = tmp_path / "run", tmp_path / "session"
+    data.mkdir()
+    (data / ".allocation").write_text("allocation")
+
+    assert json.loads(_launch_lost(state, data).stdout) is True
+    state.mkdir()
+    (state / "session.json").write_text("{}")
+    assert json.loads(_launch_lost(state, data).stdout) is False
+
+
+def test_a_launch_is_never_called_lost_without_its_own_storage(tmp_path):
+    data = tmp_path / "session"
+    data.mkdir()
+
+    assert "was not prepared" in _launch_lost(tmp_path / "run", data).stderr
+    (data / ".allocation").write_text("another")
+    result = _launch_lost(tmp_path / "run", data)
+    assert result.returncode != 0
+    assert "mismatch" in result.stderr
+
+
+async def test_the_mac_is_asked_about_this_slots_launch(mac):
+    runtime, bootstrap, lease = mac
+    runtime._guest_access.execute = AsyncMock(return_value=GuestCommandResult(0, b"true\n"))
+
+    assert await runtime.launch_lost(lease, bootstrap) is True
+
+    [call] = _calls(runtime)
+    # Under the Mac's own python3: a new release's bundle is not there yet.
+    assert _program(call) == SshGuestAccess.python_command(
+        programs.LAUNCH_LOST,
+        "/var/run/niuu/host-sessions/0",
+        "/var/lib/niuu/slots/0/session",
+        str(lease.id),
+    )
+
+
+async def test_a_session_of_an_earlier_release_is_started_again_with_this_ones_bundle(tmp_path):
+    """Its launch names the bundle and the agent image it was made with, weeks ago."""
+    earlier = _runtime(tmp_path)
+    session = _session()
+    spec = SessionSpec(values=SPEC.values, pod_spec=OPENBAO_POD)
+    bootstrap = earlier.bootstrap(session, spec, MachineBootstrap())
+    [launch] = [f for f in bootstrap.files if f.path == "/etc/niuu/session-launch.json"]
+    payload = json.loads(launch.content)
+    # As ``MetadataCredentialDelivery`` adds its agent: from the release's own bundle.
+    payload["sidecars"].append(
+        {**payload["sidecars"][0], "name": "niuu-guest-agent", "image": BUNDLE}
+    )
+    bootstrap = bootstrap.model_copy(
+        update={
+            "files": tuple(
+                f.model_copy(update={"content": json.dumps(payload)}) if f is launch else f
+                for f in bootstrap.files
+            )
+        }
+    )
+    release = _runtime(
+        tmp_path,
+        skuld_bundle=f"ghcr.io/niuulabs/skuld-darwin@sha256:{'e' * 64}",
+        session_images=SessionImages(native=("quay.io/openbao/openbao@sha256:" + "f" * 64,)),
+    )
+    release._guest_access.execute = _answering()
+    release._guest_access.open_tunnel = AsyncMock()
+    allocation = uuid4()
+
+    await release.start(SlotView(allocation, session.id, 0, _machine(allocation)), bootstrap)
+
+    started = _calls(release)[-1]
+    assert _program(started) == release._python(programs.START)
+    sidecars = [item["name"] for item in json.loads(started.kwargs["data"])["sidecars"]]
+    assert sidecars == ["openbao-agent", "niuu-guest-agent"]
+
+
 async def test_a_stop_whose_bundle_cannot_be_fetched_raises_and_leaves_the_slot(mac):
     runtime, bootstrap, lease = mac
     runtime._guest_access.execute = AsyncMock(side_effect=RuntimeError("HTTP 404"))
@@ -775,7 +970,7 @@ async def test_a_stop_whose_bundle_cannot_be_fetched_raises_and_leaves_the_slot(
 
 async def test_a_stop_before_storage_was_prepared_keeps_the_previous_archive(mac):
     runtime, bootstrap, lease = mac
-    runtime._guest_access.execute = AsyncMock(return_value=GuestCommandResult(42, b""))
+    runtime._guest_access.execute = _answering(exit_code=42)
     delivery = AsyncMock()
     runtime._credential_delivery = delivery
 

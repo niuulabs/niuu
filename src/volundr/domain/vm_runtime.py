@@ -85,6 +85,14 @@ class ArchiveSpaceError(RuntimeError):
     """
 
 
+class UnarchivedFilesError(RuntimeError):
+    """A session keeps files on its machine that its archive does not hold.
+
+    Ending the session would delete them, so the stop is refused before it touches
+    anything; the message names them and what the operator does with them.
+    """
+
+
 def archive_space_error(
     *, session_id: UUID, directory: str, free: int, needed: int, measured: bool
 ) -> ArchiveSpaceError:
@@ -218,6 +226,23 @@ class VmRuntime(ABC):
     @abstractmethod
     async def stop(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
         """Stop execution and durably preserve session data before machine disposal."""
+
+    async def require_stoppable(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
+        """Raise ``UnarchivedFilesError`` if ``stop`` would lose files no archive holds.
+
+        Asked before a stop is recorded, so a refused one leaves the session as it is;
+        ``stop`` asks again. A runtime whose archive holds everything refuses nothing.
+        """
+        return None
+
+    async def launch_lost(self, lease: SlotLease, bootstrap: MachineBootstrap) -> bool:
+        """Whether the machine lost what the started session runs from, but not its storage.
+
+        Only another ``start`` brings such a session back. Asked of a session that was
+        started and does not answer; a runtime whose sessions survive a restart of their
+        machine, or end with it, never loses a launch.
+        """
+        return False
 
     @property
     def supports_slots(self) -> bool:

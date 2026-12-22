@@ -726,7 +726,10 @@ container path a session or agent is given is translated to where its source is 
 Mac (`/home/skuld` → the slot's home, `/run/secrets` → the rendered secrets, …), in the
 environment, the commands and the guest agent's configuration; secret files in the home
 become links. Stop ends the jobs, archives the workspace, removes everything the user
-owned and the user itself, and runs this audit for the slot, failing on any finding.
+owned and the user itself, and runs this audit for the slot, failing on any finding. It is
+refused, before it ends anything, while the user owns files in `/Users/Shared`: no archive
+holds them. A Mac that restarted has lost `/var/run`, which its sessions run from; Forge
+starts them again in place.
 Skuld's callbacks use the SSH reverse tunnel on the Mac's loopback. Operator guide:
 "Macs as hosts" in `docs/operator/compute-hosts.md`.
 

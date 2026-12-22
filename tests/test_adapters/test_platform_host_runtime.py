@@ -133,6 +133,13 @@ class FakeRuntime(VmRuntime):
     async def stop(self, lease, bootstrap):
         self.calls.append(("stop", bootstrap))
 
+    async def launch_lost(self, lease, bootstrap):
+        self.calls.append(("launch_lost", bootstrap))
+        return True
+
+    async def require_stoppable(self, lease, bootstrap):
+        self.calls.append(("require_stoppable", bootstrap))
+
     async def recycle(self, lease, bootstrap):
         self.calls.append(("recycle", bootstrap))
 
@@ -535,6 +542,8 @@ async def test_every_call_goes_to_the_hosts_platform_with_its_own_bootstrap():
     await runtime.start(lease, bootstrap)
     target = await runtime.target(lease, bootstrap)
     assert await runtime.ready(lease, bootstrap)
+    assert await runtime.launch_lost(lease, bootstrap)
+    await runtime.require_stoppable(lease, bootstrap)
     await runtime.stop(lease, bootstrap)
     await runtime.recycle(lease, bootstrap)
 
@@ -546,6 +555,8 @@ async def test_every_call_goes_to_the_hosts_platform_with_its_own_bootstrap():
         "start",
         "target",
         "ready",
+        "launch_lost",
+        "require_stoppable",
         "stop",
         "recycle",
     ]
