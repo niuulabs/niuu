@@ -63,7 +63,7 @@ def openapi() -> dict[str, Any]:
                 },
             }
         }
-        codes = sorted(set(call.errors) | {"rate_limited", "internal", "unavailable"})
+        codes = sorted(contract.allowed_errors(call.name))
         by_status: dict[int, list[str]] = {}
         for code in codes:
             by_status.setdefault(errors[code]["status"], []).append(code)

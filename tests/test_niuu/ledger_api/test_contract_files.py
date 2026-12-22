@@ -90,3 +90,9 @@ def test_missing_contract_is_fatal(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(contract, "_SOURCE", tmp_path / "b")
     with pytest.raises(contract.ContractNotFoundError):
         contract.contract_dir()
+
+
+def test_timestamps_are_rfc3339() -> None:
+    assert contract.schema_errors("Timestamp", "2026-12-24T10:00:00.5+01:00") == []
+    for bad in ("2026-12-24 10:00:00Z", "2026-12-24T10:00:00", "2026-02-30T10:00:00Z"):
+        assert contract.schema_errors("Timestamp", bad) != [], bad

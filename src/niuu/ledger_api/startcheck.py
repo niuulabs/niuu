@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from niuu.ledger_api import contract
-from niuu.ledger_api.client import LedgerClient, discover, rest_base_of
+from niuu.ledger_api.client import CHECK_PAGE, LedgerClient, discover, rest_base_of
 
 VIEWS = ("ready", "needs_review", "waiting", "awaiting_owner")
 
@@ -45,14 +45,15 @@ def check_ledger(*, url: str, token: str, owner: str, timeout_s: float) -> Start
         raise LedgerStartCheckError(f"the discovery document is not ledger-api/1: {problems}")
     discovery_url = str(response.request.url)
     rest_base = rest_base_of(discovery_url, document)
-    if urlsplit(rest_base)[:2] != urlsplit(discovery_url)[:2]:
+    parts = urlsplit(rest_base)
+    if parts.query or parts.fragment or parts[:2] != urlsplit(discovery_url)[:2]:
         raise LedgerStartCheckError(f"rest_base {rest_base} is not on {discovery_url}'s origin")
     client = LedgerClient(rest_base, token, timeout_s)
     try:
         who = client.call("whoami", {})
         if not who.ok:
             raise LedgerStartCheckError(f"whoami refused the credential: {who.describe()}")
-        page = min(50, document["limits"]["max_page"])
+        page = min(CHECK_PAGE, document["limits"]["max_page"])
         for view in VIEWS:
             reply = client.call("view", {"name": view, "owner": owner, "limit": page})
             if not reply.ok:

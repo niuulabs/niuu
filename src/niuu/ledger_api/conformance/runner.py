@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from niuu.ledger_api.conformance.harness import DEFAULT_MAX_SEND_BYTES
+
 CHECKS_DIR = Path(__file__).parent / "checks"
+#: Every check that ran passed but some were skipped (a missing optional credential or
+#: fixture, a body above --max-send-bytes): not a failure, and not conformance either.
+INCOMPLETE_EXIT = 6
 SUITE_INI = Path(__file__).parent / "suite.ini"
 
 
@@ -20,7 +25,7 @@ def run_conformance(
     report: Path | None = None,
     timeout_s: float = 30.0,
     concurrency: int = 8,
-    max_send_bytes: int = 16 * 1024 * 1024,
+    max_send_bytes: int = DEFAULT_MAX_SEND_BYTES,
     select: str | None = None,
     extra_args: list[str] | None = None,
 ) -> int:
@@ -59,4 +64,14 @@ def run_conformance(
     if select:
         args += ["-k", select]
     args += extra_args or []
-    return int(pytest.main(args))
+    code = int(pytest.main(args))
+    from niuu.ledger_api.conformance import plugin
+
+    skipped = [r for r in plugin.results() if r["outcome"] == "skipped"]
+    if code == 0 and skipped:
+        print(
+            f"ledger-api conformance INCOMPLETE: {len(skipped)} check(s) skipped, so this run "
+            "proves no conformance; see each skip's reason"
+        )
+        return INCOMPLETE_EXIT
+    return code

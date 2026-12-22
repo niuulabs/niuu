@@ -87,7 +87,7 @@ its own adversarial tests.
 
 ## Writes, request ids and unknown outcomes
 
-Every write carries a `request_id`, scoped to the calling principal and bound to its call. The Ledger stores each
+Every write carries a `request_id`, scoped to the calling principal (and so to its tenant) and bound to its call. The Ledger stores each
 write's result with its request id, its call and its body, in the same transaction as the write:
 
 - the same request id on the same call with the same body returns the stored result with `replayed: true`, whatever
@@ -131,7 +131,10 @@ with another condition it is `validation_failed`. Its state:
 While not met, a conditional edge follows the ask: a **withdrawn** ask's edges stay blocked for good (only the owner
 or an answer authority can clear them, by removing the edge); a **rejected** ask's edges stay blocked until the owner
 or an answer authority revises the ask (an agent cannot reopen an answered ask), which turns them back to `pending`.
-An edge added after an acceptance takes its state from that acceptance at once: `met` if it permits, `blocked` if not.
+Adding a conditional edge onto an **answered** ask is protected: only the owner or an answer authority may hang new
+work on an answer the owner already gave (an agent files follow-up work as new items instead). Such an edge takes its
+state from that acceptance at once: `met` if it permits, `blocked` if not. The answered revision's `dependents` and
+digest stay as the owner saw them.
 
 Rules that keep agents from answering for the owner by other means:
 
@@ -180,9 +183,10 @@ conditional edges become `blocked`. A withdrawn ask cannot be revised or reopene
 (`ask_answered`); revise it instead.
 
 **Consequences before the tap.** While an ask is open, anything that changes what the owner is shown — a conditional
-edge added onto it or removed from it, or the asked item's title changed — writes a new ask revision (an `ask.revised`
-event; the default permission resets). A tap on the earlier card is then `ask_stale`. The ask shows `item_title` and
-`dependents` (every conditional edge on it: which item each option releases).
+edge added onto it or removed from it, the asked item's title or body, or a dependent item's title — writes a new ask
+revision (an `ask.revised` event; the default permission resets and a relative default counts again from the new
+`revised_at`). A tap on the earlier card is then `ask_stale`. The ask shows `item_title` and `dependents` (every
+conditional edge on it: which item, by id and title, each option releases).
 
 ### The terms digest
 
@@ -194,7 +198,7 @@ event; the default permission resets). A tap on the earlier card is then `ask_st
 ```
 
 with `options` in the ask's order, each option exactly as stored (absent fields absent), `recipient` resolved,
-`dependents` sorted by item id, and `evidence` the kept evidence ids in citation order. Known-answer vectors are in
+`dependents` (`{item_id, title, options}`) sorted by item id, and `evidence` the kept evidence ids in citation order. Known-answer vectors are in
 [`vectors.json`](../../contracts/ledger-api/v1/vectors.json). Canonical JSON is defined in
 [answer-authority.md](answer-authority.md#canonical-json). Anyone holding the ask can recompute its digest, so a client
 can prove which terms the owner saw.
@@ -213,7 +217,8 @@ failing code:
 4. the request id: a stored result for it replays; another body is `request_id_reused`; the ask is not withdrawn —
    `ask_closed`;
 5. `ask_revision` and `digest` are the current ones — `ask_stale` (with `current`);
-6. the current revision has no acceptance — `ask_answered` (with the first acceptance, which stands);
+6. the current revision has no acceptance — `ask_answered`, whose body must carry the first acceptance (it stands)
+   and the current ask;
 7. the item is Ready — `ask_not_ready`;
 8. the answer fits the terms — `answer_invalid`: every option id is one of the ask's; `select: one` takes exactly one
    option, or none when the ask has no options; `select: many` takes one or more, or none only when the ask has no
@@ -221,8 +226,8 @@ failing code:
 9. for `basis: default`: the revision's default is permitted (`default_not_permitted`), due (`default_not_due`) and the
    answer is exactly `{options: [default.option]}` (`default_mismatch`).
 
-Steps 4 to 9 and the write happen in **one transaction, serialised per ask** with every other answer, revision and
-withdrawal of that ask: of any number of concurrent answers to one revision, exactly one is accepted. The write records
+Steps 4 to 9 and the write happen in **one transaction, serialised per ask** with every other answer, revision,
+withdrawal and `default_permit` of that ask: of any number of concurrent answers to one revision, exactly one is accepted. The write records
 the **acceptance** (with the statement and signature, kept as evidence of the owner's act), the **delivery obligation**
 (a receipt in state `pending` for the recipient), the ask's state `answered`, the conditional edges' new states, and
 feed events, together.
@@ -257,8 +262,9 @@ pending ─sent→ sent ─claim→ claimed ─ack→ done | failed | declined
 - The **recipient** claims a receipt for one session (`delivery_claim {receipt_id, session}`) before acting. Only the
   recipient principal may claim (`forbidden`); a second session is `receipt_claimed` until the dispatcher releases;
   the same session claiming again succeeds and changes nothing. **A retried claim is re-checked**: replaying a claim's
-  request id answers `receipt_superseded` or `receipt_claimed` when the receipt has since been superseded or claimed
-  by another session, never the stored success, so a recovering recipient never acts on a lost claim. The claim's answer carries the acceptance, so the
+  request id answers `receipt_superseded` (superseded since), `receipt_claimed` (another session holds it) or
+  `receipt_state` (released, held by no one: claim again with a new request id), never the stored success, so a
+  recovering recipient never acts on a lost claim. The claim's answer carries the acceptance, so the
   recipient acts on exactly what was accepted. A claim may be taken from `pending`, `sent` or `unknown` (the answer may
   arrive before the dispatcher records it).
 - The claiming session acknowledges its explicit outcome (`delivery_ack`): `done`, `failed` or `declined`. Another
@@ -292,7 +298,8 @@ one `generation`, a type, the item and, where it applies, the ask, revision and 
 exactly once after any cursor that precedes it. `next` is returned on every page, empty or not. When the Ledger is
 restored its generation changes and an older cursor is `cursor_expired`: the reader reads its views again and follows
 the feed from a fresh start. Edge states that an answer, withdrawal or revision changes are derived, not separate
-events, in 1.0 (`edge.changed` is reserved); readers re-read the dependent items.
+events, in 1.0 (`edge.changed` is reserved); readers re-read the dependent items. `edge.added` and `edge.removed`
+carry the dependent (`from`) item; `delivery.changed` carries the receipt.
 
 ## Evidence
 

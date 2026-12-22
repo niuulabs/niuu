@@ -81,7 +81,7 @@
     {
       "name": "ledger_edge_add",
       "call": "edge_add",
-      "description": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options.",
+      "description": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (owner or answer authority).",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/edge_add.input"
       },

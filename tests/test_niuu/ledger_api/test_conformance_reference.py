@@ -46,6 +46,9 @@ MUTANTS = {
     "permit_any_revision": ("check_defaults", {"test_permission_is_bound_to_the_terms_seen"}),
     "unbound_consequences": ("check_asks", {"test_consequences_are_bound_to_the_revision"}),
     "replay_stale_claim": ("check_delivery", {"test_replayed_claim_is_rechecked"}),
+    "options_mutable": ("check_asks", {"test_options_named_by_dependents_keep_their_meaning"}),
+    "agent_reopens": ("check_protection", {"test_only_owner_or_authority_reopens_an_answer"}),
+    "late_edge_release": ("check_protection", {"test_edge_added_after_the_answer"}),
     "default_unchecked": (
         "check_defaults",
         {
@@ -235,3 +238,49 @@ def test_no_credential_leaves_for_a_foreign_or_bad_discovery(
             )
     assert sent == []
     assert isinstance(real_response, httpx.Response)
+
+
+def test_skips_make_a_run_incomplete(serve_ledger: Callable[..., Served], tmp_path: Path) -> None:
+    from niuu.ledger_api.conformance.runner import INCOMPLETE_EXIT
+
+    sections = ("owner", "agent", "other_agent", "authority", "dispatcher")
+    served = serve_ledger(sections=sections)
+    code, report = _run(served, tmp_path, select="test_read_only_credential_cannot_write")
+    assert code == INCOMPLETE_EXIT
+    assert report["summary"] == {"skipped": 1}
+
+
+def test_client_reads_newer_codes_and_hides_echoed_credentials() -> None:
+    from niuu.ledger_api.client import LedgerClient, Reply
+
+    client = LedgerClient("http://127.0.0.1:9", "SECRET-TOKEN", 1.0)
+    try:
+        client._check(Reply("item_get", 418, {"ok": False, "code": "added_in_1_9", "error": "x"}))
+        assert client.violations == []
+        client._check(Reply("item_get", 200, {"ok": False, "code": "added_in_1_9", "error": "x"}))
+        assert client.violations and "4xx or 5xx" in client.violations[0]
+    finally:
+        client.close()
+
+
+def test_echoed_credential_is_redacted(serve_ledger: Callable[..., Served]) -> None:
+    from niuu.ledger_api.client import LedgerClient
+
+    served = serve_ledger()
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    try:
+        # An item titled with the caller's own token makes the Ledger echo it back.
+        reply = client.call(
+            "item_create",
+            {
+                "request_id": "echo-1",
+                "producer_key": "echo-1",
+                "owner": "person:alex",
+                "kind": "task",
+                "title": "tok-agent",
+            },
+        )
+    finally:
+        client.close()
+    assert "tok-agent" not in json.dumps(reply.body)
+    assert any("echoed the credential" in v for v in client.violations)

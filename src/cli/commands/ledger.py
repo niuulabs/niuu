@@ -2,7 +2,8 @@
 
 niuu defines the Ledger API (``ledger-api/1``) and ships its conformance suite; it ships no
 Ledger. ``niuu ledger conformance`` runs the suite, black box, against a Ledger's test
-instance. ``--read-only`` runs only the checks that write nothing (what Forge runs at start).
+instance. ``--read-only`` runs only the checks that write nothing. Exit 0: every check passed;
+1: a check failed; 6: none failed but some were skipped (incomplete, not conformance).
 """
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import typer
+
+from niuu.ledger_api.conformance.harness import DEFAULT_MAX_SEND_BYTES
 
 
 def create_ledger_commands() -> typer.Typer:
@@ -39,6 +42,12 @@ def create_ledger_commands() -> typer.Typer:
         select: str | None = typer.Option(
             None, "-k", help="Run only checks matching this pytest expression."
         ),
+        max_send_bytes: int = typer.Option(
+            DEFAULT_MAX_SEND_BYTES,
+            "--max-send-bytes",
+            help="The largest request body a check sends; a check needing more is skipped "
+            "and the run exits 6 (incomplete).",
+        ),
     ) -> None:
         """Run the ledger-api/1 conformance suite against a Ledger's test instance."""
         from niuu.ledger_api.conformance.runner import run_conformance
@@ -56,6 +65,7 @@ def create_ledger_commands() -> typer.Typer:
             timeout_s=timeout,
             concurrency=concurrency,
             select=select,
+            max_send_bytes=max_send_bytes,
         )
         raise typer.Exit(code)
 

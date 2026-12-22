@@ -28,3 +28,22 @@ def test_start_check_refuses(serve_ledger: Callable[..., Served]) -> None:
         check_ledger(url=served.url, token=TOKENS["owner"][0], owner="person:blake", timeout_s=5)
     with pytest.raises(LedgerStartCheckError, match="no ledger-api discovery"):
         check_ledger(url=served.url + "/elsewhere", token="t", owner="person:alex", timeout_s=5)
+
+
+def test_start_check_refuses_a_foreign_rest_base(
+    serve_ledger: Callable[..., Served], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from niuu.ledger_api import startcheck
+
+    served = serve_ledger()
+    response, doc = startcheck.discover(served.url, 5)
+    for rest_base in ("http://127.0.0.2:9/x", "/ledger-api/v1?x=1"):
+        bad = {**doc, "rest_base": rest_base}
+        monkeypatch.setattr(startcheck, "discover", lambda url, t, d=bad: (response, d))
+        with pytest.raises(LedgerStartCheckError, match="origin"):
+            check_ledger(url=served.url, token="t", owner="person:alex", timeout_s=5)
+    monkeypatch.setattr(
+        startcheck, "discover", lambda url, t: (response, {**doc, "version": "2.0"})
+    )
+    with pytest.raises(LedgerStartCheckError, match="not ledger-api/1"):
+        check_ledger(url=served.url, token="t", owner="person:alex", timeout_s=5)

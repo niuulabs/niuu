@@ -227,6 +227,8 @@ def test_replayed_claim_is_rechecked(ledger: Harness) -> None:
     body2 = {"request_id": ledger.rid("claim"), "receipt_id": receipt2["receipt_id"], "session": s1}
     assert ledger.agent.client.call("delivery_claim", body2).ok
     _record(ledger, receipt2, "released", claim_session=s1).result
+    released = ledger.agent.client.call("delivery_claim", body2)
+    assert released.code == "receipt_state", released.describe()
     assert _claim(ledger, receipt2, s2).ok
     lost = ledger.agent.client.call("delivery_claim", body2)
     assert lost.code == "receipt_claimed", lost.describe()

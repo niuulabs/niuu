@@ -215,19 +215,25 @@ def test_plain_edge_refused_after_answer_or_withdrawal(ledger: Harness) -> None:
         assert reply.code == "conditional_edge_required", reply.describe()
 
 
-def test_edge_added_after_the_answer_follows_it(ledger: Harness) -> None:
-    """A conditional edge added after an acceptance is met if it permits, blocked if not."""
+def test_edge_added_after_the_answer(ledger: Harness) -> None:
+    """Agents cannot hang work on an answered ask (protected); the owner's edge follows it."""
     decision, ask = ledger.item_with_ask()
     assert ledger.answer(ask, ["approve"]).ok
+    late = ledger.create_item(kind="task")
+    cond = {"ask_id": ask["ask_id"]}
+    reply = _edge(
+        ledger, "agent", late["item_id"], decision["item_id"], {**cond, "options": ["approve"]}
+    )
+    assert reply.code == "protected", reply.describe()
+    assert ledger.get_item(late["item_id"])["item"]["depends_on"] == []
     permitted = ledger.create_item(kind="task")
     refused = ledger.create_item(kind="task")
-    cond = {"ask_id": ask["ask_id"]}
     met = _edge(
-        ledger, "agent", permitted["item_id"], decision["item_id"], {**cond, "options": ["approve"]}
+        ledger, "owner", permitted["item_id"], decision["item_id"], {**cond, "options": ["approve"]}
     )
     assert met.result["edge"]["state"] == "met"
     blocked = _edge(
-        ledger, "agent", refused["item_id"], decision["item_id"], {**cond, "options": ["reject"]}
+        ledger, "owner", refused["item_id"], decision["item_id"], {**cond, "options": ["reject"]}
     )
     assert blocked.result["edge"]["state"] == "blocked"
     assert ledger.get_item(permitted["item_id"])["item"]["ready"] is True
@@ -248,3 +254,17 @@ def test_only_owner_or_authority_reopens_an_answer(ledger: Harness) -> None:
         },
     )
     assert reply.code == "forbidden", reply.describe()
+
+
+def test_blocked_dependent_is_waiting_and_unanswerable(ledger: Harness) -> None:
+    """A dependent blocked by a rejection: its own ask waits and refuses answers."""
+    decision, ask, task = _setup(ledger)
+    dependent_ask = ledger.open_ask(task["item_id"])
+    assert ledger.answer(ask, ["reject"]).ok
+    owner = ledger.owner.principal
+    ready = ledger.owner.client.call("view", {"name": "ready", "owner": owner}).result["items"]
+    waiting = ledger.owner.client.call("view", {"name": "waiting", "owner": owner}).result["items"]
+    assert task["item_id"] not in {i["item_id"] for i in ready}
+    assert task["item_id"] in {i["item_id"] for i in waiting}
+    reply = ledger.answer(ledger.get_ask(dependent_ask["ask_id"]), ["approve"])
+    assert reply.code == "ask_not_ready", reply.describe()

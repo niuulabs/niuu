@@ -45,6 +45,7 @@ The answer reaches your session as a message whose request id is the receipt id.
 2. Act on exactly the claim's `acceptance.answer` (option ids and any text).
 3. `ledger_delivery_ack {receipt_id, session, outcome: done | failed | declined}`.
 4. Record follow-up work as new items; your conditional dependents become Ready on their own if the option permits.
+   Once the owner has answered, you cannot hang new dependencies on that answer (`protected`): file new items.
 
 ## Changing or dropping a question
 

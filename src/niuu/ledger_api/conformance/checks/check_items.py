@@ -172,4 +172,15 @@ def test_owners_act_on_their_own_items(ledger: Harness) -> None:
         {"request_id": ledger.rid("close"), "item_id": theirs["item_id"], "state": "dropped"},
     )
     assert close.code == "forbidden", close.describe()
-    assert ledger.get_item(theirs["item_id"], by="agent")["item"]["state"] == "open"
+    blocker = ledger.create_item(kind="task", owner=ledger.other_owner)
+    ledger.agent.client.call(
+        "edge_add",
+        {"request_id": ledger.rid("edge"), "from": theirs["item_id"], "to": blocker["item_id"]},
+    ).result
+    unblock = ledger.owner.client.call(
+        "edge_remove",
+        {"request_id": ledger.rid("unedge"), "from": theirs["item_id"], "to": blocker["item_id"]},
+    )
+    assert unblock.code == "forbidden", unblock.describe()
+    theirs_now = ledger.get_item(theirs["item_id"], by="agent")["item"]
+    assert theirs_now["state"] == "open" and theirs_now["ready"] is False

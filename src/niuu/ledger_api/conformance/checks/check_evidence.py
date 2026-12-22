@@ -36,7 +36,12 @@ def test_pointer_is_kept_pinned(ledger: Harness) -> None:
     """A verifiable pointer is kept pinned; a wrong hash refuses the write."""
     fixture = ledger.evidence_fixture
     if fixture is None:
-        pytest.skip("no [evidence] pointer target in the credentials file: pointers not checked")
+        # A Ledger that keeps pointers must prove it verifies them: give it a target.
+        assert not ledger.discovery["evidence"]["pointer_schemes"], (
+            "discovery declares pointer_schemes: add an [evidence] pointer target to the "
+            "credentials file so pointer verification can be checked"
+        )
+        pytest.skip("this Ledger keeps no pointers")
     pointer = {
         "kind": "pointer",
         "uri": fixture["pointer_uri"],
@@ -52,17 +57,19 @@ def test_pointer_is_kept_pinned(ledger: Harness) -> None:
         pointer["version"],
         pointer["sha256"],
     )
-    wrong = {**pointer, "sha256": "0" * 64 if pointer["sha256"] != "0" * 64 else "1" * 64}
-    body = {
-        "request_id": ledger.rid("item"),
-        "producer_key": ledger.rid("key"),
-        "owner": ledger.owner.principal,
-        "kind": "task",
-        "title": "wrong pointer",
-        "evidence": [wrong],
-    }
-    reply = ledger.agent.client.call("item_create", body)
-    assert reply.code == "evidence_not_kept", reply.describe()
+    wrong_hash = {**pointer, "sha256": "0" * 64 if pointer["sha256"] != "0" * 64 else "1" * 64}
+    wrong_version = {**pointer, "version": pointer["version"] + "-conformance-missing"}
+    for wrong in (wrong_hash, wrong_version):
+        body = {
+            "request_id": ledger.rid("item"),
+            "producer_key": ledger.rid("key"),
+            "owner": ledger.owner.principal,
+            "kind": "task",
+            "title": "wrong pointer",
+            "evidence": [wrong],
+        }
+        reply = ledger.agent.client.call("item_create", body)
+        assert reply.code == "evidence_not_kept", reply.describe()
 
 
 def test_unkept_pointer_refuses_the_write(ledger: Harness) -> None:
@@ -105,3 +112,22 @@ def test_oversized_copy_refuses_the_ask(ledger: Harness) -> None:
     )
     assert reply.code == "evidence_not_kept", reply.describe()
     assert "ask_id" not in ledger.get_item(item["item_id"])["item"]
+
+
+def test_evidence_survives_a_revision(ledger: Harness) -> None:
+    """Evidence cited on an earlier revision stays kept and readable after the ask is revised."""
+    item = ledger.create_item()
+    ask = ledger.open_ask(item["item_id"], evidence=[_copy()])
+    [ref] = ask["evidence"]
+    revised = ledger.agent.client.call(
+        "ask_revise",
+        {
+            "request_id": ledger.rid("rev"),
+            "ask_id": ask["ask_id"],
+            "if_revision": 1,
+            "terms": ledger.terms(question="Revised without evidence?"),
+        },
+    ).result["ask"]
+    assert revised["evidence"] == []
+    got = ledger.owner.client.call("evidence_get", {"evidence_id": ref["evidence_id"]}).result
+    assert base64.b64decode(got["content_base64"]) == BYTES

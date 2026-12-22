@@ -10,7 +10,9 @@ niuu ledger conformance --url https://ledger-test.example:8443 --token-file ./co
     [--read-only] [--report report.json] [--timeout 30] [--concurrency 8] [-k EXPRESSION]
 ```
 
-The exit code is 0 only when every check passed. `--report` writes JSON: a summary and one row per check (`passed`,
+The exit code is 0 only when every check passed; 1 when a check failed; **6 when none failed but some were skipped**
+(an optional credential or fixture was missing, or a body was above `--max-send-bytes`): such a run is incomplete and
+proves no conformance. `--report` writes JSON: a summary and one row per check (`passed`,
 `failed`, `skipped`, or `error (setup)` when it could not start, with the failure's message).
 
 ## The credentials file
@@ -40,7 +42,9 @@ pointer_version = "v3"
 pointer_sha256 = "<the target's sha256, hex>"
 ```
 
-All parties must be in one tenant, and the `agent` parties must not also hold `answer_authority` or `dispatcher`.
+All parties must be in one tenant, no `agent` credential may also hold `answer_authority` or `dispatcher`, and the
+agent credentials must not be bound to one session (the suite claims from several sessions; session binding is for
+the implementation's own tests). When discovery declares `pointer_schemes`, `[evidence]` is required.
 The suite reads discovery first and sends no credential unless the document is `ledger-api/1` and its `rest_base` is on
 the origin given with `--url`. `niuu.ledger_api.statement.public_key_b64url` gives the public key to list for the
 authority.
@@ -52,7 +56,7 @@ unknown field on `whoami`, every view for the owner and the feed. They make no w
 live Ledger with one credential; `[owner]` must give at least `principal = …` (for the views). Forge's own start check
 is the pytest-free `niuu.ledger_api.startcheck` ([discovery.md](discovery.md)).
 
-`--ledger-max-send-bytes` (CLI: through `run_conformance(max_send_bytes=…)`; default 16 MiB) bounds the largest body a
+`--max-send-bytes` (default 16 MiB) bounds the largest body a
 check sends; the oversized-evidence check is skipped, and says why, when `max_evidence_bytes` needs more.
 
 ## What the checks cover
@@ -71,7 +75,15 @@ check sends; the oversized-evidence check is skipped, and says why, when `max_ev
 
 Every answer of every check is also checked against the contract: its output schema (read leniently: outputs may gain
 fields in 1.x), and for a refusal the Error schema, the code's HTTP status and whether the call may answer that code.
-A race is judged on every request's answer: a request that got none fails the check.
+A race is judged on every request's answer: a request that got none fails the check. Races against a default timer
+start only once the Ledger itself accepted a probe default with the same due time, so a lagging clock cannot turn a
+race into a sequence; a default due more than 60 s away fails the check.
+
+Added in review round 2: an owner's edge onto an answered ask follows it while an agent's is protected; dependent
+titles and item bodies make new revisions and the relative default re-counts; fractional default durations;
+cross-owner edge removal; a blocked dependent waits and refuses answers; revocation, digest-only mismatch, and
+defaults racing revisions and revocations; a released claim's replay; correlated delivery and edge events; cursors
+that must advance; pointers with a missing version; evidence kept across revisions.
 
 The default timer checks wait for a two-second default to fall due; a full run takes about half a minute against a
 local instance.
@@ -81,5 +93,6 @@ local instance.
 `tests/test_niuu/ledger_api/` runs the suite against a test-only, in-memory reference Ledger (green), and against
 deliberately broken variants of it: agents allowed to answer, no stale check, a race window between check and write,
 withdrawal lifting protection, no request-id replay, unchecked defaults, plain edges allowed after an answer,
-permissions for any revision, consequences not bound to the revision, stale claims replayed. Each must turn the named
+permissions for any revision, consequences not bound to the revision, stale claims replayed, options reworded under a
+dependent, agents reopening answers, agents hanging work on answers. Each must turn the named
 checks red.

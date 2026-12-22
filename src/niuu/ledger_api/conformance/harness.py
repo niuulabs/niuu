@@ -26,6 +26,11 @@ from niuu.ledger_api.statement import build_statement, private_key_from_seed, si
 FULL_PARTIES = ("owner", "agent", "other_agent", "authority", "dispatcher")
 CREDENTIAL_KEYS = {"token", "token_file", "principal", "signing_key", "signing_key_file"}
 #: The [evidence] section: a pointer target the test instance can verify durably.
+#: The largest request body a check sends by default (--ledger-max-send-bytes): the
+#: oversized-evidence check sends one copy above max_evidence_bytes, and a Ledger may set
+#: that limit higher than a suite run should upload. A check that needs more is skipped
+#: and the run reports itself incomplete.
+DEFAULT_MAX_SEND_BYTES = 16 * 1024 * 1024
 EVIDENCE_KEYS = {"pointer_uri", "pointer_version", "pointer_sha256"}
 
 
@@ -108,7 +113,7 @@ class Harness:
     other_owner: str | None
     owner_principal: str | None
     evidence_fixture: dict[str, str] | None = None
-    max_send_bytes: int = 16 * 1024 * 1024
+    max_send_bytes: int = DEFAULT_MAX_SEND_BYTES
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     _counter: itertools.count = field(default_factory=lambda: itertools.count(1))
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -295,7 +300,10 @@ def build_harness(
         raise ConnectionError(f"the discovery document is not ledger-api/1: {problems[0]}")
     discovery_url = str(response.request.url)
     rest_base = rest_base_of(discovery_url, document)
-    if urlsplit(rest_base)[:2] != urlsplit(discovery_url)[:2]:
+    parts = urlsplit(rest_base)
+    if parts.query or parts.fragment:
+        raise ConnectionError(f"rest_base {rest_base} carries a query or fragment")
+    if parts[:2] != urlsplit(discovery_url)[:2]:
         raise ConnectionError(
             f"rest_base {rest_base} is not on the discovery origin {discovery_url}: refusing to "
             "send credentials there"
@@ -317,6 +325,14 @@ def build_harness(
                 party.client.close()
             raise CredentialsError(f"[{name}] is not accepted by whoami: {who.describe()}")
         result = who.result
+        if "agent" in result["roles"] and "session" in result:
+            client.close()
+            for party in parties.values():
+                party.client.close()
+            raise CredentialsError(
+                f"[{name}] is bound to one session, and the suite claims from several: use an "
+                "agent credential not bound to a session (binding is the implementation's to test)"
+            )
         parties[name] = Party(
             name=name,
             client=client,

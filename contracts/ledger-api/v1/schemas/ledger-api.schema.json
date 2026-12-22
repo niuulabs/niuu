@@ -191,7 +191,7 @@
         "type": {"const": "depends_on"},
         "condition": {"$ref": "#/$defs/Condition"},
         "state": {
-          "description": "pending: not met yet; met: released (a released conditional edge is never recalled); blocked: a conditional edge whose ask was withdrawn or answered with an option that does not permit (stays blocked until the owner or an answer authority removes it).",
+          "description": "pending: not met yet; met: released (a released conditional edge is never recalled); blocked: a conditional edge whose ask was withdrawn (blocked until the owner or an answer authority removes the edge) or whose current acceptance chose no permitting option (until then, or until the owner or an authority revises the ask, which makes it pending again).",
           "type": "string", "enum": ["pending", "met", "blocked"]
         }
       }
@@ -227,8 +227,8 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["item_id", "options"],
-            "properties": {"item_id": {"$ref": "#/$defs/Id"}, "options": {"type": "array", "items": {"$ref": "#/$defs/OptionId"}}}
+            "required": ["item_id", "title", "options"],
+            "properties": {"item_id": {"$ref": "#/$defs/Id"}, "title": {"$ref": "#/$defs/Title"}, "options": {"type": "array", "items": {"$ref": "#/$defs/OptionId"}}}
           }
         },
         "owner": {"description": "Who answers; immutable, the item's owner.", "$ref": "#/$defs/Principal"},

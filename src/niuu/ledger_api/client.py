@@ -18,6 +18,9 @@ import httpx
 from niuu.ledger_api import contract
 
 DISCOVERY_PATH = "/.well-known/ledger-api"
+#: The page a start check or a read-only check asks for (never above discovery's max_page):
+#: one page is all those checks read, so the number only sizes that one answer.
+CHECK_PAGE = 50
 
 
 @dataclass
@@ -84,8 +87,13 @@ class LedgerClient:
 
     def call(self, name: str, body: dict[str, Any] | None = None) -> Reply:
         response = self.raw(name, {} if body is None else body)
+        text = response.text
+        if self.token and self.token in text:
+            # Never let an echoed credential reach a report or a failure message.
+            self.violations.append(f"{name}: the Ledger echoed the credential in its answer")
+            text = text.replace(self.token, "[credential]")
         try:
-            parsed: Any = response.json()
+            parsed: Any = json.loads(text)
         except ValueError:
             parsed = None
         reply = Reply(call=name, status=response.status_code, body=parsed)
@@ -110,7 +118,9 @@ class LedgerClient:
         code = reply.code
         spec = contract.errors().get(code or "")
         if spec is None:
-            self.violations.append(f"{where}: unknown error code {code!r}")
+            # A code a later 1.x adds: a 1.0 reader judges it by its status alone.
+            if not 400 <= reply.status <= 599:
+                self.violations.append(f"{where}: a refusal must have a 4xx or 5xx status")
             return
         if spec["status"] != reply.status:
             self.violations.append(

@@ -20,11 +20,29 @@ def _default(after: str = SHORT) -> dict:
 CLOCK_SLACK_S = 10.0
 
 
+#: The longest a check waits for a default the Ledger set from a SHORT duration: anything
+#: longer means the Ledger did not count from the revision.
+MAX_WAIT_S = 60.0
+
+
 def _wait_until_due(ask: dict) -> None:
     due = datetime.fromisoformat(ask["default_due_at"].replace("Z", "+00:00"))
     delay = (due - datetime.now(due.tzinfo)).total_seconds()
+    assert delay <= MAX_WAIT_S, f"default_due_at {ask['default_due_at']} is {delay:.0f} s away"
     if delay > 0:
         time.sleep(delay + 0.2)
+
+
+def _due_pair(ledger: Harness) -> tuple[dict, dict]:
+    """Two permitted asks with the same short default; returns (probe, ask) once the Ledger
+    itself accepted the probe's default, so a race on ``ask`` really races a due default."""
+    _, probe = ledger.item_with_ask(default=_default())
+    _, ask = ledger.item_with_ask(default=_default())
+    ledger.permit(probe).result
+    ledger.permit(ask).result
+    reply = _default_when_due(ledger, ledger.get_ask(probe["ask_id"]), ["approve"])
+    assert reply.ok, f"the probe default never fell due: {reply.describe()}"
+    return probe, ledger.get_ask(ask["ask_id"])
 
 
 def _default_when_due(ledger: Harness, ask: dict, options: list[str]) -> Reply:
@@ -104,18 +122,14 @@ def test_timer_for_an_earlier_revision_is_stale(ledger: Harness) -> None:
 def test_default_racing_an_explicit_answer(ledger: Harness) -> None:
     """A due default and an explicit answer sent together: exactly one is accepted, the other
     ask_answered."""
-    _, ask = ledger.item_with_ask(default=_default())
-    ledger.permit(ask).result
-    _wait_until_due(ask)
+    _, ask = _due_pair(ledger)
     bodies = [
         ledger.answer_body(ask, ["approve"], basis="default"),
         ledger.answer_body(ask, ["reject"]),
     ]
     replies = race(ledger, bodies)
     assert sum(1 for r in replies if r.ok) == 1, [r.describe() for r in replies]
-    # default_not_due only if the Ledger's clock lags the suite's: the explicit answer then won.
-    allowed = {"ask_answered", "default_not_due"}
-    assert all(r.ok or r.code in allowed for r in replies), [r.describe() for r in replies]
+    assert all(r.ok or r.code == "ask_answered" for r in replies), [r.describe() for r in replies]
 
 
 def test_default_after_withdrawal(ledger: Harness) -> None:
@@ -150,9 +164,7 @@ def test_permission_is_bound_to_the_terms_seen(ledger: Harness) -> None:
 
 def test_default_racing_a_withdrawal(ledger: Harness) -> None:
     """A due default and a withdrawal sent together: one wins whole, the other is refused."""
-    _, ask = ledger.item_with_ask(default=_default())
-    ledger.permit(ask).result
-    _wait_until_due(ask)
+    _, ask = _due_pair(ledger)
     withdraw = {"request_id": ledger.rid("wd"), "ask_id": ask["ask_id"]}
     answer, gone = race_calls(
         ledger,
@@ -166,5 +178,78 @@ def test_default_racing_a_withdrawal(ledger: Harness) -> None:
         assert gone.code == "ask_answered", gone.describe()
         assert final["state"] == "answered" and len(final["acceptances"]) == 1
     else:
-        assert gone.ok and answer.code in {"ask_closed", "default_not_due"}, answer.describe()
+        assert gone.ok and answer.code == "ask_closed", answer.describe()
         assert final["state"] == "withdrawn" and final["acceptances"] == []
+
+
+def test_default_racing_a_revision(ledger: Harness) -> None:
+    """A due default and a revision sent together: the default is accepted for the old revision
+    (then superseded) or refused as stale; never accepted for terms it did not sign."""
+    _, ask = _due_pair(ledger)
+    revise = {
+        "request_id": ledger.rid("rev"),
+        "ask_id": ask["ask_id"],
+        "if_revision": ask["revision"],
+        "terms": ledger.terms(question="Raced with the timer?", default=_default()),
+    }
+    answer, revised = race_calls(
+        ledger,
+        [
+            ("authority", "answer", ledger.answer_body(ask, ["approve"], basis="default")),
+            ("agent", "ask_revise", revise),
+        ],
+    )
+    final = ledger.get_ask(ask["ask_id"])
+    for acceptance in final["acceptances"]:
+        assert acceptance["ask_revision"] == ask["revision"]
+    if answer.ok:
+        # The agent may revise an open ask only: once answered, the revision is refused.
+        assert revised.code in {"forbidden", "ask_stale"}, revised.describe()
+        assert final["state"] == "answered"
+    else:
+        assert revised.ok and answer.code == "ask_stale", answer.describe()
+        assert final["state"] == "open" and final["acceptances"] == []
+
+
+def test_revoked_permission(ledger: Harness) -> None:
+    """A revoked permission stops a due default; a permission naming another digest is ask_stale."""
+    _, ask = ledger.item_with_ask(default=_default())
+    ledger.permit(ask).result
+    assert ledger.permit(ask, permitted=False).result["ask"]["default_permitted"] is False
+    reply = _default_when_due(ledger, ask, ["approve"])
+    assert reply.code == "default_not_permitted", reply.describe()
+    wrong = {
+        "request_id": ledger.rid("permit"),
+        "ask_id": ask["ask_id"],
+        "ask_revision": ask["revision"],
+        "digest": "sha256:" + "0" * 64,
+        "permitted": True,
+    }
+    stale = ledger.authority.client.call("default_permit", wrong)
+    assert stale.code == "ask_stale", stale.describe()
+
+
+def test_revocation_racing_the_timer(ledger: Harness) -> None:
+    """A revocation racing a due default: the default is accepted only if it came first."""
+    _, ask = _due_pair(ledger)
+    revoke = {
+        "request_id": ledger.rid("permit"),
+        "ask_id": ask["ask_id"],
+        "ask_revision": ask["revision"],
+        "digest": ask["digest"],
+        "permitted": False,
+    }
+    answer, revoked = race_calls(
+        ledger,
+        [
+            ("authority", "answer", ledger.answer_body(ask, ["approve"], basis="default")),
+            ("authority", "default_permit", revoke),
+        ],
+    )
+    final = ledger.get_ask(ask["ask_id"])
+    if answer.ok:
+        assert revoked.code == "ask_closed", revoked.describe()
+        assert final["state"] == "answered"
+    else:
+        assert revoked.ok and answer.code == "default_not_permitted", answer.describe()
+        assert final["state"] == "open" and final["acceptances"] == []

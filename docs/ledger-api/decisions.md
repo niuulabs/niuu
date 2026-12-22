@@ -50,6 +50,11 @@ addition or, where it would break a reader, by `2`.
     otherwise it is the caller's own name for it. Lexi binds agent credentials to sessions through Forge.
 21. **Every path.** The safeguards bind an implementation's native calls too; the suite tests `ledger-api/1` only.
 22. **Forge's start check without pytest** (`niuu.ledger_api.startcheck`); pytest is needed only for the full suite.
-23. **The suite needs five credentials and one owner name** (owner, two agents, an authority with its signing key, a
+23. **Work hung on an answer.** After an acceptance, only the owner or an authority may add a conditional edge onto
+    the ask: the owner's answer never releases work the owner was not shown. Agents file follow-up work as new items.
+24. **Incomplete is not conformant.** A run with skipped checks exits 6, not 0.
+25. **Outputs read leniently, codes by status.** A 1.0 reader accepts output members and enum values it does not
+    know, and judges an unknown error code by its HTTP status. Timestamps are checked as RFC 3339 by niuu itself.
+26. **The suite needs five credentials and one owner name** (owner, two agents, an authority with its signing key, a
     dispatcher; `other_owner`). A Ledger's test instance provisions them; the suite never needs the Ledger's own
     secrets.

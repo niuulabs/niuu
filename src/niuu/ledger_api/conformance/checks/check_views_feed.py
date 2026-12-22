@@ -15,6 +15,7 @@ def _view(
         ids.extend(i["item_id"] for i in result["items"])
         if "next" not in result:
             return ids
+        assert result["next"] != body.get("after"), "the view's cursor did not advance"
         body = {**body, "after": result["next"]}
 
 
@@ -100,6 +101,7 @@ def _feed_from(ledger: Harness, cursor: str, limit: int | None = None) -> list[d
         result = ledger.agent.client.call("feed", body).result
         if not result["events"]:
             return events
+        assert result["next"] != body["after"], "the feed's cursor did not advance"
         events.extend(result["events"])
         body = {**body, "after": result["next"]}
 
@@ -110,6 +112,7 @@ def _head(ledger: Harness) -> str:
         result = ledger.agent.client.call("feed", body).result
         if not result["events"]:
             return result["next"]
+        assert result["next"] != body.get("after"), "the feed's cursor did not advance"
         body = {"after": result["next"]}
 
 
@@ -119,6 +122,21 @@ def test_feed_carries_every_change_in_order(ledger: Harness) -> None:
     cursor = _head(ledger)
     item, ask = ledger.item_with_ask()
     acceptance = ledger.answer(ask, ["approve"]).result["acceptance"]
+    receipt_id = acceptance["receipt_id"]
+    ledger.agent.client.call(
+        "delivery_claim",
+        {"request_id": ledger.rid("claim"), "receipt_id": receipt_id, "session": ledger.rid("s")},
+    ).result
+    dependent = ledger.create_item(kind="task")
+    ledger.owner.client.call(
+        "edge_add",
+        {
+            "request_id": ledger.rid("edge"),
+            "from": dependent["item_id"],
+            "to": item["item_id"],
+            "condition": {"ask_id": ask["ask_id"], "options": ["approve"]},
+        },
+    ).result
     events = _feed_from(ledger, cursor)
     seqs = [e["seq"] for e in events]
     assert seqs == sorted(set(seqs))
@@ -127,6 +145,12 @@ def test_feed_carries_every_change_in_order(ledger: Harness) -> None:
     for expected in ("item.created", "ask.opened", "ask.answered"):
         assert types.count(expected) == 1, types
     assert types.index("item.created") < types.index("ask.opened") < types.index("ask.answered")
+    claimed = [e for e in mine if e["type"] == "delivery.changed"]
+    assert [e.get("receipt_id") for e in claimed] == [receipt_id], claimed
+    edges = [
+        e for e in events if e["type"] == "edge.added" and e["item_id"] == dependent["item_id"]
+    ]
+    assert len(edges) == 1, edges
     answered = next(e for e in mine if e["type"] == "ask.answered")
     assert (
         answered["ask_id"] == ask["ask_id"]

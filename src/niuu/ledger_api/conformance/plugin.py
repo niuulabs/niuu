@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from niuu.ledger_api.conformance.harness import (
+    DEFAULT_MAX_SEND_BYTES,
     FULL_PARTIES,
     Harness,
     build_harness,
@@ -36,7 +37,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--ledger-max-send-bytes",
         type=int,
-        default=16 * 1024 * 1024,
+        default=DEFAULT_MAX_SEND_BYTES,
         help="the largest body a check sends; a check needing more is skipped, and says so",
     )
 
@@ -132,6 +133,11 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
                 "detail": detail,
             }
         )
+
+
+def results() -> list[dict[str, Any]]:
+    """The last run's rows (one per check), as the report writes them."""
+    return list(_RESULTS)
 
 
 def _outcome(report: pytest.TestReport) -> str:

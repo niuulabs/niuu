@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from niuu.ledger_api import contract
-from niuu.ledger_api.client import LedgerClient
+from niuu.ledger_api.client import CHECK_PAGE, LedgerClient
 from niuu.ledger_api.conformance.harness import Harness
 
 pytestmark = pytest.mark.readonly
@@ -46,7 +46,7 @@ def test_every_credential_resolves_to_its_role(ledger: Harness) -> None:
         role = EXPECTED_ROLE.get(name)
         if role is not None:
             assert role in party.roles, f"[{name}] ({party.principal}) lacks role {role}"
-        if role == "agent":
+        if "agent" in party.roles:
             # An agent credential never also answers, permits or dispatches.
             extra = set(party.roles) & {"answer_authority", "dispatcher"}
             assert not extra, f"[{name}] ({party.principal}) is an agent with {sorted(extra)}"
@@ -85,7 +85,7 @@ def test_views_read(ledger: Harness, view: str) -> None:
 def test_feed_reads_in_order(ledger: Harness) -> None:
     """The feed pages forward with strictly increasing seq; next is always given."""
     party = next(iter(ledger.parties.values()))
-    page = min(50, ledger.discovery["limits"]["max_page"])
+    page = min(CHECK_PAGE, ledger.discovery["limits"]["max_page"])
     first = party.client.call("feed", {"limit": page}).result
     seqs = [e["seq"] for e in first["events"]]
     assert seqs == sorted(set(seqs))

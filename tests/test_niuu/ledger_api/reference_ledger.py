@@ -42,11 +42,16 @@ MUTATIONS = frozenset(
         "permit_any_revision",
         "unbound_consequences",
         "replay_stale_claim",
+        "options_mutable",
+        "agent_reopens",
+        "late_edge_release",
     }
 )
 OPEN_RECEIPT_STATES = {"pending", "sent", "unknown", "claimed"}
 SETTLED = {"done", "failed", "declined"}
-_DURATION = re.compile(r"^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
+_DURATION = re.compile(
+    r"^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$"
+)
 
 
 class Refusal(Exception):  # noqa: N818 - a refusal is an answer, not a failure
@@ -67,8 +72,9 @@ def _duration(text: str) -> timedelta:
     m = _DURATION.match(text)
     if m is None:
         raise Refusal("validation_failed", f"bad duration {text}")
-    w, d, h, mi, s = (int(x) if x else 0 for x in m.groups())
-    return timedelta(weeks=w, days=d, hours=h, minutes=mi, seconds=s)
+    w, d, h, mi = (int(x) if x else 0 for x in m.groups()[:4])
+    seconds = float(m.group(5)) if m.group(5) else 0.0
+    return timedelta(weeks=w, days=d, hours=h, minutes=mi, seconds=seconds)
 
 
 @dataclass
@@ -206,8 +212,10 @@ class ReferenceLedger:
         if call == "delivery_claim" and "replay_stale_claim" not in self.mutations:
             # A replayed claim authorises acting: only while this session still holds it.
             r = self._recipient_receipt(cred, body["receipt_id"])
-            if r["state"] != "claimed" or r["claim"]["session"] != body["session"]:
-                raise Refusal("receipt_claimed", "this session no longer holds the claim")
+            if r["state"] != "claimed":
+                raise Refusal("receipt_state", "the claim was released: claim again")
+            if r["claim"]["session"] != body["session"]:
+                raise Refusal("receipt_claimed", "another session holds the claim")
         return {**stored[1], "replayed": True}
 
     def _store(self, cred: Credential, call: str, body: dict, result: dict) -> dict:
@@ -429,7 +437,9 @@ class ReferenceLedger:
             raise Refusal("item_closed", "the item is closed")
         if b["if_revision"] != item["revision"]:
             raise Refusal("revision_conflict", "the item changed")
-        retitled = "title" in b and b["title"] != item["title"]
+        retitled = ("title" in b and b["title"] != item["title"]) or (
+            "body" in b and b["body"] != item.get("body")
+        )
         for k in ("title", "body"):
             if k in b:
                 item[k] = b[k]
@@ -437,6 +447,10 @@ class ReferenceLedger:
         self._event("item.updated", item["item_id"], cred.principal)
         if retitled:
             self._consequences_changed(item.get("_ask"), cred.principal)
+            # It may be a consequence shown on other asks too: those get a new revision.
+            for e in list(self.s.edges.values()):
+                if e.condition is not None and e.src == item["item_id"]:
+                    self._consequences_changed(e.condition["ask_id"], cred.principal)
         return {"item": self._render_item(item)}
 
     def _protected_item(self, item: dict) -> bool:
@@ -509,6 +523,15 @@ class ReferenceLedger:
             if self.s.edges[key].condition != condition:
                 raise Refusal("validation_failed", "the edge exists with another condition")
             return {"edge": self._render_edge(self.s.edges[key])}
+        if (
+            condition is not None
+            and self.s.asks[ask_id]["state"] == "answered"
+            and not self._may_protect(cred, dst["owner"])
+            and "late_edge_release" not in self.mutations
+        ):
+            raise Refusal(
+                "protected", "only the owner or an authority adds work to an answered ask"
+            )
         edge = Edge(b["from"], b["to"], condition)
         if condition is not None:
             # Added after an accepted answer: it follows that acceptance (met if it permits).
@@ -530,6 +553,7 @@ class ReferenceLedger:
         edge = self.s.edges.get(key)
         if edge is None:
             raise Refusal("not_found", "no such edge")
+        self._owner_scope(cred, self.s.items[edge.src]["owner"])
         if edge.condition is not None:
             withdrawn = self.s.asks[edge.condition["ask_id"]]["state"] == "withdrawn"
             exempt = "withdraw_unprotects" in self.mutations and withdrawn
@@ -548,6 +572,8 @@ class ReferenceLedger:
 
     def _check_terms(self, terms: dict) -> None:
         options = terms["options"]
+        if "after" in terms.get("default", {}):
+            _duration(terms["default"]["after"])
         if not options and terms["text"] != "required":
             raise Refusal("validation_failed", "an ask with no options must require text")
         if len({o["id"] for o in options}) != len(options) or len(
@@ -581,7 +607,11 @@ class ReferenceLedger:
 
     def _dependents(self, ask_id: str) -> list[dict]:
         found = [
-            {"item_id": e.src, "options": e.condition["options"]}
+            {
+                "item_id": e.src,
+                "title": self.s.items[e.src]["title"],
+                "options": e.condition["options"],
+            }
             for e in self.s.edges.values()
             if e.condition is not None and e.condition["ask_id"] == ask_id
         ]
@@ -600,9 +630,13 @@ class ReferenceLedger:
         ask = self.s.asks[ask_id]
         if ask["state"] != "open":
             return
+        now = _now()
         ask["revision"] += 1
-        ask["revised_at"] = _ts(_now())
+        ask["revised_at"] = _ts(now)
         ask["default_permitted"] = False
+        default = ask["terms"].get("default")
+        if default is not None and "after" in default:
+            ask["default_due_at"] = _ts(now + _duration(default["after"]))
         self._bind(ask)
         self._event("ask.revised", ask["item_id"], by, ask_id=ask_id, ask_revision=ask["revision"])
 
@@ -648,6 +682,8 @@ class ReferenceLedger:
 
     def _check_options_kept(self, ask: dict, terms: dict) -> None:
         """Options a not-yet-met conditional edge names keep their meaning across revisions."""
+        if "options_mutable" in self.mutations:
+            return
         old = {o["id"]: o for o in ask["terms"]["options"]}
         new = {o["id"]: o for o in terms["options"]}
         keys = ("label", "description", "next_step")
@@ -669,7 +705,12 @@ class ReferenceLedger:
             raise Refusal("forbidden", "not the asking agent, the owner or an authority")
         if ask["state"] == "withdrawn":
             raise Refusal("ask_closed", "the ask is withdrawn")
-        if ask["state"] == "answered" and not self._may_protect(cred, ask["owner"]):
+        reopen_ok = "agent_reopens" in self.mutations
+        if (
+            ask["state"] == "answered"
+            and not reopen_ok
+            and not self._may_protect(cred, ask["owner"])
+        ):
             raise Refusal("forbidden", "only the owner or an answer authority reopens an answer")
         if b["if_revision"] != ask["revision"]:
             raise Refusal("ask_stale", "another revision is current", current=self._render_ask(ask))

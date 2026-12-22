@@ -8,7 +8,9 @@ two are the same bytes: there is one source.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -85,14 +87,38 @@ def call(name: str) -> CallDef:
 
 
 def _open(node: Any) -> Any:
-    """The schema with every ``additionalProperties: false`` lifted (how a reader takes outputs)."""
+    """The schema as a reader takes outputs: members and enum values it does not name are allowed.
+
+    1.x may add output fields, event types, roles, states and kinds (versioning.md), so a
+    1.0 reader lifts ``additionalProperties: false`` and every ``enum``; ``const`` stays.
+    """
     if isinstance(node, dict):
         return {
-            k: _open(v) for k, v in node.items() if not (k == "additionalProperties" and v is False)
+            k: _open(v)
+            for k, v in node.items()
+            if not (k == "additionalProperties" and v is False) and k != "enum"
         }
     if isinstance(node, list):
         return [_open(v) for v in node]
     return node
+
+
+_RFC3339 = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$", re.IGNORECASE
+)
+#: Formats checked by this module itself, so no optional jsonschema extra is needed.
+FORMATS = FormatChecker(formats=())
+
+
+@FORMATS.checks("date-time", raises=ValueError)
+def _date_time(value: object) -> bool:
+    """RFC 3339 date-time with an offset (what the contract's Timestamp means)."""
+    if not isinstance(value, str):
+        return True
+    if not _RFC3339.match(value):
+        return False
+    datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+    return True
 
 
 @cache
@@ -107,7 +133,7 @@ def validator(definition: str, *, lenient: bool = False) -> Draft202012Validator
         raise KeyError(f"no schema definition {definition!r}")
     defs = _open(document["$defs"]) if lenient else document["$defs"]
     schema = {"$ref": f"#/$defs/{definition}", "$defs": defs}
-    return Draft202012Validator(schema, format_checker=FormatChecker())
+    return Draft202012Validator(schema, format_checker=FORMATS)
 
 
 #: Codes any call may answer besides its own list: refusals before the call is reached
