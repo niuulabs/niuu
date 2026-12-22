@@ -1822,7 +1822,18 @@ class SkuldSettings(BaseSettings):
     # Native-session recovery restores the durable transcript before the CLI
     # starts, so reconnect snapshots include the imported conversation prefix.
     history_hydration_enabled: bool = Field(default=True)
-    history_hydration_timeout_seconds: float = Field(default=30.0, gt=0)
+    history_hydration_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "Seconds one durable-history read on restart may take, all its pages together "
+            "(the log head, each state read and the conversation fold are timed "
+            "separately). The only time limit on these reads: the Forge client's own "
+            "request timeout does not apply to them. Bounded by how long a restart may "
+            "wait before the harness starts; a hit raises, is counted on ravn.cap.hits "
+            "and names this knob."
+        ),
+    )
     history_hydration_page_size: int = Field(default=1000, ge=1, le=5000)
     history_hydration_max_frames: int = Field(
         default=100_000,
