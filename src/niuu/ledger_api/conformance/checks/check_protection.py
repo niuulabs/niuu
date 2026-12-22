@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from niuu.ledger_api.client import Reply
 from niuu.ledger_api.conformance.harness import Harness
 
@@ -455,6 +457,20 @@ def test_answered_approvals_keep_their_title(ledger: Harness) -> None:
         assert _kept(ledger.get_ask(ask["ask_id"])) == _kept(answered)
 
 
+def test_a_revised_approval_keeps_its_title(ledger: Harness) -> None:
+    """While an answered approval is revised, and after the withdrawal that ends it, its title is
+    still what was answered."""
+    item = ledger.create_item(kind="approval", title="Deploy to staging")
+    ask = ledger.open_ask(item["item_id"])
+    assert ledger.answer(ask, ["approve"]).ok
+    _reopen(ledger, ask)
+    _assert_retitle_refused(ledger, item["item_id"])
+    withdraw = {"request_id": ledger.rid("wd"), "ask_id": ask["ask_id"]}
+    ledger.agent.client.call("ask_withdraw", withdraw).result
+    _assert_retitle_refused(ledger, item["item_id"])
+    _assert_updates(ledger, "owner", item["item_id"], title="Renamed by the decider")
+
+
 def test_other_answered_items_may_be_retitled(ledger: Harness) -> None:
     """An agent turns an answered decision into the next step; the ask keeps the title seen."""
     for kind in ("decision", "waiting", "task"):
@@ -650,3 +666,44 @@ def test_the_decider_acts_on_items_others_own(ledger: Harness) -> None:
     free = ledger.create_item(kind="task", owner=ledger.agent.principal)
     reply = _close(ledger, "owner", free["item_id"])
     assert reply.code == "forbidden", reply.describe()
+
+
+def test_an_answer_authority_makes_no_ordinary_edits(ledger: Harness) -> None:
+    """The role alone gives the protected steps of an ask: no new item, no edit of one no ask
+    concerns, and nothing else along with a protected title."""
+    others = {"owner", "steward"} & set(ledger.authority.roles)
+    if others:
+        pytest.skip(f"[authority] also holds {sorted(others)}, which allow ordinary edits")
+    call = ledger.authority.client.call
+    items = [ledger.create_item(kind="task") for _ in range(3)]
+    plain, before, other = (i["item_id"] for i in items)
+    assert _edge(ledger, "agent", plain, before).ok
+    decision, ask, task = _setup(ledger)
+    assert ledger.answer(ask, ["approve"]).ok
+    new = {"kind": "task", "title": "New", "reason": "Because", "owner": ledger.owner.principal}
+    key = ledger.rid("authority-item")
+    tried = {
+        "create": call("item_create", {"request_id": key, "producer_key": key, **new}),
+        "title": _update(ledger, "authority", plain, title="Something else"),
+        "body": _update(ledger, "authority", plain, body="Something else"),
+        "hand over": _update(ledger, "authority", plain, owner=ledger.agent.principal),
+        "add edge": _edge(ledger, "authority", plain, other),
+        "remove edge": _remove(ledger, "authority", plain, before),
+        "close": _close(ledger, "authority", plain),
+        "protected title and more": _update(
+            ledger, "authority", task["item_id"], title="Agreed", owner=ledger.agent.principal
+        ),
+    }
+    handed = ledger.create_item(kind="task")["item_id"]
+    _give(ledger, handed, ledger.authority.principal)
+    tried["title of its own"] = _update(ledger, "authority", handed, title="Something else")
+    tried["close its own"] = _close(ledger, "authority", handed)
+    allowed = {what: r.describe() for what, r in tried.items() if r.code != "forbidden"}
+    assert not allowed, allowed
+    now = ledger.get_item(plain)["item"]
+    assert (now["title"], now["owner"], now["state"]) == (
+        items[0]["title"],
+        items[0]["owner"],
+        "open",
+    )
+    assert [e["to"] for e in now["depends_on"]] == [before]

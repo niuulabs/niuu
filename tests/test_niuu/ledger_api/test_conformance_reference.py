@@ -145,6 +145,18 @@ MUTANTS = {
     ),
     "decider_shut_out": ("check_protection", {"test_the_decider_acts_on_items_others_own"}),
     "released_retitle": ("check_protection", {"test_released_work_keeps_its_title"}),
+    "authority_edits": (
+        "check_protection",
+        {"test_an_answer_authority_makes_no_ordinary_edits"},
+    ),
+    "authority_edits_its_own": (
+        "check_protection",
+        {"test_an_answer_authority_makes_no_ordinary_edits"},
+    ),
+    "approval_retitle_in_revision": (
+        "check_protection",
+        {"test_a_revised_approval_keeps_its_title"},
+    ),
     "earlier_yes_releases": (
         "check_protection",
         {"test_an_earlier_yes_releases_no_later_work"},

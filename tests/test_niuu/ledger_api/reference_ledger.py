@@ -89,6 +89,9 @@ MUTATIONS = frozenset(
         "decider_shut_out",
         "released_retitle",
         "earlier_yes_releases",
+        "authority_edits",
+        "authority_edits_its_own",
+        "approval_retitle_in_revision",
         "changed_answer_undelivered",
         "reason_optional",
         "reason_outside_key",
@@ -481,7 +484,12 @@ class ReferenceLedger:
     def _own_items_only(self, cred: Credential, owner: str, concerned: Iterable[dict] = ()) -> None:
         """An owner acts on their own items; they and an authority on asks they may decide."""
         free = {"agent", "steward"} & set(cred.roles)
-        if free or owner == cred.principal or "owners_steer_all" in self.mutations:
+        if "authority_edits" in self.mutations and "answer_authority" in cred.roles:
+            return
+        own = owner == cred.principal and (
+            "owner" in cred.roles or "authority_edits_its_own" in self.mutations
+        )
+        if free or own or "owners_steer_all" in self.mutations:
             return
         concerned = list(concerned)
         if not concerned or not self._decides(cred, concerned):
@@ -522,7 +530,8 @@ class ReferenceLedger:
         )
 
     async def c_item_create(self, cred: Credential, b: dict) -> dict:
-        self._need(cred, "owner", "steward", "agent")
+        lax = ["answer_authority"] if "authority_edits" in self.mutations else []
+        self._need(cred, "owner", "steward", "agent", *lax)
         if self._is_agent(b["owner"]) and "agents_own_nothing" in self.mutations:
             raise Refusal("validation_failed", "an item's owner is a person, never an agent")
         self._own_items_only(cred, b["owner"])
@@ -580,7 +589,11 @@ class ReferenceLedger:
         """The asks this title was answered on: its own approval, and those it waits for."""
         found = []
         ask = self.s.asks.get(item.get("_ask") or "")
-        if ask is not None and ask["state"] == "answered":
+        answered = ask is not None and ask["state"] == "answered"
+        kept = ask is not None and item["kind"] == "approval" and bool(ask["_acceptances"])
+        if "approval_retitle_in_revision" in self.mutations:
+            kept = kept and answered
+        if answered or kept:
             refused = ask["_acceptances"][-1]["answer"]["options"] == ["reject"]
             lax = "approval_retitle" in self.mutations or (
                 refused and "approval_retitle_if_refused" in self.mutations

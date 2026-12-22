@@ -72,6 +72,10 @@ whoever owns the items: close them, remove a conditional edge, add one onto the 
 withdraw the ask while it is open, revise it also once answered. It does **not** call `answer`: a decider's answers reach the Ledger
 through an answer authority.
 
+The role `answer_authority` alone allows no ordinary edit, not even of an item handed to it: creating an item,
+changing a body or a title that no ask protects, handing an item over, adding or removing a plain edge and closing an
+item no ask concerns are `forbidden`.
+
 A credential with the `agent` role never also holds `owner`, `steward`, `answer_authority` or `dispatcher`: an agent
 never decides, whatever an item's fields say. A credential whose principal is an `agent:` or a `session:` never holds
 `owner`, `steward` or `answer_authority` either, whatever its other roles.
@@ -148,13 +152,13 @@ taken. The asks concerned are the item's own ask and every ask it has a conditio
 | all answered or withdrawn | free | free when every conditional edge of the item is `met`, else protected |
 
 Protected: only the decider of the asks concerned (of each), a steward or an answer authority; anyone else gets
-`protected`. Free: whoever may update the item. The decider of every ask concerned may close in either case, whoever
-owns the item. So an answer releases the work for good and nobody ticks it off a second time, while work whose
-condition was refused, or whose condition's ask was withdrawn first, can be dropped but not reported as done. A
-**revised** ask is open again, and so is the protection, also for work it had released; a `met` edge stays `met`
-whatever the next answer is, because the work may be done by then. **If a yes is later changed to a no, the new answer
-is delivered like any other. Stop: drop work you haven't finished; close as `done` only what was finished before the
-new answer reached you, and say so in the note.**
+`protected`. Free: whoever may update the item. The decider of every ask concerned, or an answer authority, may close
+in either case, whoever owns the item. So an answer releases the work for good and nobody ticks it off a second time,
+while work whose condition was refused, or whose condition's ask was withdrawn first, can be dropped but not reported
+as done. A **revised** ask is open again, and so is the protection, also for work it had released; a `met` edge stays
+`met` whatever the next answer is, because the work may be done by then. **If a yes is later changed to a no, the new
+answer is delivered like any other. Stop: drop work you haven't finished; close as `done` only what was finished
+before the new answer reached you, and say so in the note.**
 
 **A yes covers the work once.** A Ledger that can reopen closed work protects reopening it from `done` when it waited
 for an answer: only the decider of every ask concerned, or an answer authority. 1.0 itself has no call that reopens an
@@ -201,11 +205,12 @@ Rules that keep agents from answering for the decider by other means:
   released. Its body stays free to edit: the body is not in the digest and was not shown to the decider. While the ask
   is open and the edge not met, a new title is a new revision instead (see "Consequences before the tap"). Status and
   progress belong in the body, never in the title.
-  An item of kind `approval` keeps its own title the same way once its ask is answered, whatever the answer: what was
-  approved or refused must not turn into something else. Its body stays free after the answer, although the decider
-  could read it. On purpose, the title of an asked item of any other kind stays free after the answer ("Decide how to
-  get there" becomes "Book the car"): the answered revision keeps the title the decider saw. An implementation may
-  protect kinds it adds; unless it says so, they count as `decision`.
+  An item of kind `approval` keeps its own title the same way once its ask has been answered, whatever the answer, also
+  while the ask is revised and after a withdrawal: what was approved or refused must not turn into something else. Its
+  body stays free after the answer, although the decider could read it. On purpose, the title of an asked item of any
+  other kind stays free after the answer ("Decide how to get there" becomes "Book the car"): the answered revision
+  keeps the title the decider saw. An implementation may protect kinds it adds; unless it says so, they count as
+  `decision`.
   **Whoever acts on an answer acts on the answered revision: its title, question, terms and chosen option. The item's
   current body, or a later edit of anything else, never widens what was approved.** If the body names something the
   approval depends on, the asker puts it in the question before asking.

@@ -51,7 +51,7 @@
     {
       "name": "ledger_item_update",
       "call": "item_update",
-      "description": "Change an open item's title or body, or hand it to another owner (item.reassigned), based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (the ask's decider or an answer authority). Once a conditional edge is met, the title of its item stays protected, also when the ask is revised or withdrawn later. A new owner has no say over the ask.",
+      "description": "Change an open item's title or body, or hand it to another owner (item.reassigned), based on its current item revision. Once an ask is answered, changing the title of an item with a conditional edge onto it, or of the asked item when its kind is approval, is protected (the ask's decider or an answer authority). Once a conditional edge is met, or an approval has been answered, that title stays protected, also when the ask is revised or withdrawn later. A new owner has no say over the ask.",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/item_update.input"
       },

@@ -54,6 +54,9 @@ out and misses nothing. The suite reads discovery first and sends no credential 
 and its `rest_base` is on the origin given with `--url`. `niuu.ledger_api.statement.public_key_b64url` gives the
 public key to list for the authority.
 
+`[authority]` should hold no `owner` or `steward` role: with one, the check that an authority makes no ordinary edits is
+skipped and the run is incomplete.
+
 ## `--read-only`: Forge's start checks
 
 Only the checks marked read-only run: discovery, `whoami` for every credential given, unauthenticated refusals, an
@@ -106,10 +109,11 @@ default's receipt lost, defaults counted again only for new edges, an extra even
 dependents of an answered ask retitled (every one, or only the blocked ones), an answered approval retitled (every
 one, or only the refused ones), titles and bodies protected too widely, a dependent's body making a new revision, an
 agent refused as an item's owner, receipts without a cause, events without their item. For ownership: the item's owner
-deciding, a steward deciding or unable to close, a closing that releases, any name as decider, a hand-over that moves
-the decider, makes a revision or leaves no event, the old meanings of `ready` and `awaiting`, approvals in `ready` or
-in neither view, an owner steering every item. For closing: protected whatever the ask's state, `done` after a no or a
-withdrawal, one yes of two enough, free during a revision, the decider of one of two asks enough, the decider shut out
-once settled, closing the asked item refused after a withdrawal, released work retitled during a revision, an earlier
-yes releasing work added later, a changed answer not delivered. For the reason: a missing one accepted, one an update
-changes. Each must turn the named checks red.
+deciding, a steward deciding or unable to close, a closing that releases, any name as decider, an answer authority
+making ordinary edits (every one, or of items handed to it), a hand-over that moves the decider, makes a revision or
+leaves no event, the old meanings of `ready` and `awaiting`, approvals in `ready` or in neither view, an owner
+steering every item. For closing: protected whatever the ask's state, `done` after a no or a withdrawal, one yes of
+two enough, free during a revision, the decider of one of two asks enough, the decider shut out once settled, closing
+the asked item refused after a withdrawal, released work or an answered approval retitled during a revision, an
+earlier yes releasing work added later, a changed answer not delivered. For the reason: a missing one accepted, one an
+update changes. Each must turn the named checks red.
