@@ -131,7 +131,7 @@ An item's **owner** is whoever is responsible for it: a **person, an agent or a 
 and an agent may file work for another agent, which finds it in its `ready` view. `item_update {owner}` hands an open item
 over. Anyone who may update the item may do that (a decider who only takes a protected
 step on somebody else's item changes the title and nothing with it). The Ledger takes the principal as given and does
-not check that it exists: owning gives no rights.  the feed carries one `item.reassigned` with `by`, `from_owner` and
+not check that it exists: owning gives no rights. The feed carries one `item.reassigned` with `by`, `from_owner` and
 `owner` (and an `item.updated` only when the title or body changed too). **Owning an item gives no say over its ask**: who
 answers is the ask's **decider**, who stays the same whoever the item goes to. Handing an item over while its ask is open
 makes no new ask revision: the owner is not part of what is approved, the `recipient` is, and it stays.
@@ -141,7 +141,8 @@ makes no new ask revision: the owner is not part of what is approved, the `recip
 `item_close` closes an item `done` or `dropped`. It is **protected** — only the decider of the ask concerned, a
 steward or an answer authority — when the item carries an open ask, or is either end of a conditional edge, **whatever
 the state of that edge's ask** (open, answered, withdrawn). A protected step by anyone else is `protected`. **Closing
-never counts as an answer**: its conditional edges stay as they are, whoever closes it.
+never counts as an answer**: its conditional edges stay as they are, whoever closes it. A Ledger may refuse `done` for a
+decision nobody has answered (`validation_failed`); `dropped` always works for whoever may close the item.
 
 ## Edges
 

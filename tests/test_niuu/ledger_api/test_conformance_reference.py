@@ -190,6 +190,18 @@ def test_full_suite_passes(serve_ledger: Callable[..., Served], tmp_path: Path) 
     assert len(report["results"]) >= 80
 
 
+@pytest.mark.parametrize(
+    ("left_open", "value"), [("decisions_need_answers", True), ("first_revision", 40)]
+)
+def test_the_suite_accepts_what_the_contract_leaves_open(
+    serve_ledger: Callable[..., Served], tmp_path: Path, left_open: str, value: object
+) -> None:
+    served = serve_ledger()
+    setattr(served.ledger, left_open, value)
+    code, report = _run(served, tmp_path)
+    assert code == 0, _failed(report)
+
+
 def test_read_only_profile_writes_nothing(
     serve_ledger: Callable[..., Served], tmp_path: Path
 ) -> None:

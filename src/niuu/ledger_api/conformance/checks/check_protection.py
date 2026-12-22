@@ -55,7 +55,8 @@ def _assert_agent_blocked(ledger: Harness, decision: dict, task: dict) -> None:
     for reply in (
         _remove(ledger, "agent", task["item_id"], decision["item_id"]),
         _close(ledger, "agent", task["item_id"]),
-        _close(ledger, "agent", decision["item_id"]),
+        # Not done: a Ledger may refuse that for a decision nobody answered, before anything else.
+        _close(ledger, "agent", decision["item_id"], "dropped"),
     ):
         assert reply.code == "protected", reply.describe()
 
@@ -63,11 +64,13 @@ def _assert_agent_blocked(ledger: Harness, decision: dict, task: dict) -> None:
 def test_agent_cannot_close_an_item_with_an_open_ask(ledger: Harness) -> None:
     """Closing an item that carries an open ask is protected; decider, steward or authority may."""
     for closer in ("owner", "steward", "authority"):
-        item, _ = ledger.item_with_ask()
-        for state in ("done", "dropped"):
-            reply = _close(ledger, "agent", item["item_id"], state)
-            assert reply.code == "protected", reply.describe()
-        assert _close(ledger, closer, item["item_id"], "dropped").ok
+        for kind, states in (("decision", ("dropped",)), ("task", ("done", "dropped"))):
+            item = ledger.create_item(kind=kind)
+            ledger.open_ask(item["item_id"])
+            for state in states:
+                reply = _close(ledger, "agent", item["item_id"], state)
+                assert reply.code == "protected", reply.describe()
+            assert _close(ledger, closer, item["item_id"], states[-1]).ok
 
 
 def test_hard_dependency_on_an_ask_must_be_conditional(ledger: Harness) -> None:
@@ -365,10 +368,12 @@ def test_blocked_dependent_is_waiting_and_unanswerable(ledger: Harness) -> None:
     assert reply.code == "ask_not_ready", reply.describe()
 
 
-def _agents_items(ledger: Harness, owner: str, **terms: object) -> tuple[dict, dict, dict]:
+def _agents_items(
+    ledger: Harness, owner: str, kind: str = "decision", **terms: object
+) -> tuple[dict, dict, dict]:
     """An asked item and the task waiting on its approve option, both owned by ``owner``; the ask
     is [owner]'s person's to decide."""
-    decision = ledger.create_item(owner=owner)
+    decision = ledger.create_item(kind=kind, owner=owner)
     ask = ledger.open_ask(decision["item_id"], **terms)
     task = ledger.create_item(kind="task", owner=owner)
     condition = {"ask_id": ask["ask_id"], "options": ["approve"]}
@@ -424,7 +429,7 @@ def test_a_person_who_owns_the_items_decides_nothing(ledger: Harness) -> None:
     for reply in (
         _remove(ledger, "owner", task["item_id"], decision["item_id"]),
         _close(ledger, "owner", task["item_id"]),
-        _close(ledger, "owner", decision["item_id"]),
+        _close(ledger, "owner", decision["item_id"], "dropped"),
     ):
         assert reply.code == "protected", reply.describe()
     asked = ledger.get_ask(ask["ask_id"])
@@ -479,18 +484,20 @@ def test_handing_items_over_moves_no_say(ledger: Harness) -> None:
 def test_a_steward_closes_but_does_not_decide(ledger: Harness) -> None:
     """A steward may close an item under somebody else's ask. That answers nothing: what waits on
     the ask stays blocked, and lifting that is not the steward's."""
-    decision, ask, task = _agents_items(ledger, ledger.agent.principal)
-    withdraw = {"request_id": ledger.rid("wd"), "ask_id": ask["ask_id"]}
-    reply = ledger.steward.client.call("ask_withdraw", withdraw)
-    assert reply.code == "forbidden", reply.describe()
-    assert _close(ledger, "steward", decision["item_id"], "done").ok
-    now = ledger.get_ask(ask["ask_id"], by="agent")
-    assert now["state"] == "open" and now["acceptances"] == []
-    waiting = ledger.get_item(task["item_id"], by="agent")["item"]
-    assert waiting["ready"] is False
-    assert _edge_state(ledger, task["item_id"], decision["item_id"]) == "pending"
-    reply = _remove(ledger, "steward", task["item_id"], decision["item_id"])
-    assert reply.code == "protected", reply.describe()
+    # A task closed done as well: done meets a plain edge, and must not meet this one.
+    for kind, state in (("decision", "dropped"), ("task", "done")):
+        asked, ask, task = _agents_items(ledger, ledger.agent.principal, kind)
+        withdraw = {"request_id": ledger.rid("wd"), "ask_id": ask["ask_id"]}
+        reply = ledger.steward.client.call("ask_withdraw", withdraw)
+        assert reply.code == "forbidden", reply.describe()
+        assert _close(ledger, "steward", asked["item_id"], state).ok
+        now = ledger.get_ask(ask["ask_id"], by="agent")
+        assert now["state"] == "open" and now["acceptances"] == []
+        waiting = ledger.get_item(task["item_id"], by="agent")["item"]
+        assert waiting["ready"] is False
+        assert _edge_state(ledger, task["item_id"], asked["item_id"]) == "pending"
+        reply = _remove(ledger, "steward", task["item_id"], asked["item_id"])
+        assert reply.code == "protected", reply.describe()
 
 
 def test_the_decider_acts_on_items_others_own(ledger: Harness) -> None:

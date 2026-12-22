@@ -110,9 +110,9 @@ def test_request_ids_are_scoped_to_the_caller(ledger: Harness) -> None:
 
 
 def test_item_fields_and_revision(ledger: Harness) -> None:
-    """A new item is open, Ready, revision 1; an update on a stale revision is revision_conflict."""
+    """A new item is open and Ready; an update on a stale revision is revision_conflict."""
     item = ledger.create_item(kind="task")
-    assert item["state"] == "open" and item["ready"] is True and item["revision"] == 1
+    assert item["state"] == "open" and item["ready"] is True
     assert item["owner"] == ledger.owner.principal and item["created_by"] == ledger.agent.principal
     assert item["tenant"] == ledger.agent.tenant
     stale = ledger.agent.client.call(
@@ -120,7 +120,7 @@ def test_item_fields_and_revision(ledger: Harness) -> None:
         {
             "request_id": ledger.rid("upd"),
             "item_id": item["item_id"],
-            "if_revision": 7,
+            "if_revision": item["revision"] + 7,
             "title": "x",
         },
     )
@@ -130,11 +130,11 @@ def test_item_fields_and_revision(ledger: Harness) -> None:
         {
             "request_id": ledger.rid("upd"),
             "item_id": item["item_id"],
-            "if_revision": 1,
+            "if_revision": item["revision"],
             "title": "renamed",
         },
     ).result["item"]
-    assert updated["title"] == "renamed" and updated["revision"] > 1
+    assert updated["title"] == "renamed" and updated["revision"] > item["revision"]
 
 
 def test_unknown_item_is_not_found(ledger: Harness) -> None:
@@ -256,7 +256,7 @@ def test_owners_act_on_their_own_items(ledger: Harness) -> None:
         {
             "request_id": ledger.rid("upd"),
             "item_id": theirs["item_id"],
-            "if_revision": 1,
+            "if_revision": theirs["revision"],
             "title": "x",
         },
     )

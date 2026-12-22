@@ -195,6 +195,10 @@ class ReferenceLedger:
         self.protects: tuple[str, ...] = ()
         #: Names of terms a later minor accepts.
         self.later_terms: tuple[str, ...] = ()
+        #: Two things the contract leaves open: refusing done for an unanswered decision, and the
+        #: revision a new item starts at.
+        self.decisions_need_answers = False
+        self.first_revision = 1
         #: Seconds a call takes before it runs, by call name (a slow Ledger).
         self.delays: dict[str, float] = {}
         self.kinds = ["task", "decision", "approval", "waiting", "idea"]
@@ -535,7 +539,7 @@ class ReferenceLedger:
             "kind": b["kind"],
             "title": b["title"],
             "state": "open",
-            "revision": 1,
+            "revision": self.first_revision,
             "producer": {"principal": cred.principal, "key": b["producer_key"]},
             "created_by": cred.principal,
             "created_at": now,
@@ -660,6 +664,11 @@ class ReferenceLedger:
         self._own_items_only(cred, item["owner"], held)
         if item["state"] != "open":
             raise Refusal("item_closed", "the item is closed")
+        ask = self.s.asks.get(item.get("_ask") or "")
+        answered = ask is not None and ask["state"] == "answered"
+        if self.decisions_need_answers and item["kind"] == "decision" and b["state"] == "done":
+            if not answered:
+                raise Refusal("validation_failed", "nobody answered this decision: drop it")
         steward = "steward" in cred.roles and "steward_cannot_close" not in self.mutations
         if held and not steward and not self._decides(cred, held):
             raise Refusal(
