@@ -92,10 +92,11 @@ is `not_found`. Private evidence is the implementation's to protect (for example
 The safeguards are invariants of the Ledger, not of these calls. An implementation that serves other calls besides
 `ledger-api/1` (its own native contract, an admin tool, a UI) must enforce them on every write and read path, whatever
 its feature switches say: no other path may record an answer to an ask, move an ask to another decider, accept an
-explicit answer from anything but an answer authority, close a protected item, remove a conditional edge, add one onto
-an answered ask, change the title of a dependent of an answered ask or of an answered approval, add a plain dependency
-onto an item with an ask, or release a dependent otherwise. The suite tests `ledger-api/1` only; an implementation
-proves its other paths with its own adversarial tests.
+explicit answer from anything but an answer authority, close a protected item, reopen `done` work that waited for an
+answer, remove a conditional edge, add one onto an answered ask, change the title of a dependent of an answered ask,
+of released work or of an answered approval, add a plain dependency onto an item with an ask, or release a dependent
+otherwise. The suite tests `ledger-api/1` only; an implementation proves its other paths with its own adversarial
+tests.
 
 ## Writes, request ids and unknown outcomes
 
@@ -138,11 +139,30 @@ makes no new ask revision: the owner is not part of what is approved, the `recip
 
 **Ready**: an item is Ready when it is open and every one of its dependencies is met.
 
-`item_close` closes an item `done` or `dropped`. It is **protected** — only the decider of the ask concerned, a
-steward or an answer authority — when the item carries an open ask, or is either end of a conditional edge, **whatever
-the state of that edge's ask** (open, answered, withdrawn). A protected step by anyone else is `protected`. **Closing
-never counts as an answer**: its conditional edges stay as they are, whoever closes it. A Ledger may refuse `done` for a
-decision nobody has answered (`validation_failed`); `dropped` always works for whoever may close the item.
+`item_close` closes an item `done` or `dropped`. It is **protected** while the decision is still out, and free once it is
+taken. The asks concerned are the item's own ask and every ask it has a conditional edge onto:
+
+| The asks concerned | `dropped` | `done` |
+|---|---|---|
+| any of them open | protected | protected |
+| all answered or withdrawn | free | free when every conditional edge of the item is `met`, else protected |
+
+Protected: only the decider of the asks concerned (of each), a steward or an answer authority; anyone else gets
+`protected`. Free: whoever may update the item. The decider of every ask concerned may close in either case, whoever
+owns the item. So an answer releases the work for good and nobody ticks it off a second time, while work whose
+condition was refused, or whose condition's ask was withdrawn first, can be dropped but not reported as done. A
+**revised** ask is open again, and so is the protection, also for work it had released; a `met` edge stays `met`
+whatever the next answer is, because the work may be done by then. **If a yes is later changed to a no, the new answer
+is delivered like any other. Stop: drop work you haven't finished; close as `done` only what was finished before the
+new answer reached you, and say so in the note.**
+
+**A yes covers the work once.** A Ledger that can reopen closed work protects reopening it from `done` when it waited
+for an answer: only the decider of every ask concerned, or an answer authority. 1.0 itself has no call that reopens an
+item.
+
+**Closing never counts as an answer**: conditional edges follow their ask, never an item's state, whoever closes it. A
+Ledger may refuse `done` for a decision nobody has answered (`validation_failed`); `dropped` always works for whoever
+may close the item.
 
 ## Edges
 
@@ -153,9 +173,10 @@ option ids of that ask (`validation_failed` otherwise). Adding an edge that exis
 with another condition it is `validation_failed`. Its state:
 
 - `pending` until the ask has an acceptance;
-- `met` when an acceptance chose at least one of `options`. A met edge stays met: a later revision of the ask does not
-  recall released work;
-- `blocked` when the ask was withdrawn, or the current revision's acceptance chose none of `options`. Closing `to`
+- `met` when an acceptance given while the edge was there, or the current one when it was added, chose at least one of
+  `options`. An edge added while a revised ask is open waits for the next answer, whatever an earlier one said. A met
+  edge stays met: a later revision of the ask does not recall released work;
+- otherwise `blocked` when the ask was withdrawn, or the current revision's acceptance chose none of `options`. Closing `to`
   never releases it.
 
 While not met, a conditional edge follows the ask: a **withdrawn** ask's edges stay blocked for good (only the decider
@@ -172,11 +193,14 @@ Rules that keep agents from answering for the decider by other means:
   `edge_add` onto it is `conditional_edge_required`, whatever the ask's state;
 - `ask_open` on an item that already has plain dependents (from open items) is `conditional_edge_required`;
 - removing a conditional edge is protected, whatever the ask's state;
-- closing either end of a conditional edge is protected, whatever the ask's state;
+- closing the asked item, or the work that waits on it, is protected while the ask is open; closing the waiting work as
+  `done` stays protected until its condition is `met` (see "Items");
 - changing the **title** of an item with a conditional edge onto an **answered** ask is protected, whether the answer
-  released the item or blocked it: the title is what the decider was shown. Its body stays free to edit: the body is not
-  in the digest and was not shown to the decider. While the ask is open a new title is a new revision instead (see
-  "Consequences before the tap"). Status and progress belong in the body, never in the title.
+  released the item or blocked it: the title is what the decider was shown. Once the edge is `met` the title stays
+  protected, also while the ask is revised and after a withdrawal, so other work never takes the place of what was
+  released. Its body stays free to edit: the body is not in the digest and was not shown to the decider. While the ask
+  is open and the edge not met, a new title is a new revision instead (see "Consequences before the tap"). Status and
+  progress belong in the body, never in the title.
   An item of kind `approval` keeps its own title the same way once its ask is answered, whatever the answer: what was
   approved or refused must not turn into something else. Its body stays free after the answer, although the decider
   could read it. On purpose, the title of an asked item of any other kind stays free after the answer ("Decide how to
@@ -185,12 +209,14 @@ Rules that keep agents from answering for the decider by other means:
   **Whoever acts on an answer acts on the answered revision: its title, question, terms and chosen option. The item's
   current body, or a later edit of anything else, never widens what was approved.** If the body names something the
   approval depends on, the asker puts it in the question before asking.
+  **A decider is shown the title and the question.** What they should decide on belongs there, not in the item's body,
+  which may change after the answer.
   **Known limit:** an agent cannot take private words out of a protected title; the ask's decider or an answer authority
   does, and the answered ask still shows the title the decider saw. 1.0 has no redaction. Planned for 1.x, as an
   addition: a call that replaces a title with one fixed neutral text, never free text, while the answered revision and
   its digest keep the original;
 - a protected step belongs to the **decider of the ask concerned** or an answer authority, never to the item's owner as
-  such, agent or person. When a step concerns several asks (closing an item with edges onto two), a person must be the
+  such, agent or person. When a step concerns several asks (closing work that waits on two), a person must be the
   decider of each. A steward may close, and nothing else of this list;
 - a Ledger may refuse an agent more writes as `protected` than 1.0 lists, if its discovery declares the capability
   `protects.{call}` for each such call ([capabilities.md](capabilities.md));
@@ -224,7 +250,7 @@ returns its terms exactly as written (equal in canonical form), so the digest a 
 Ledger signed off.
 
 `ask_revise {ask_id, if_revision, terms}` writes revision `n+1` with a new digest: by the asking agent while the ask is
-open, by the decider or an answer authority at any time (`forbidden` otherwise). `if_revision` must be the current
+open, by the decider or an answer authority also once it is answered (`forbidden` otherwise). `if_revision` must be the current
 revision (`ask_stale` otherwise). Evidence cited on a revision replaces the earlier revision's (which stays kept). An
 option that a conditional edge not yet met names keeps its id, label, description and next step: changing or removing
 it is `option_in_use` (add a new option instead), so a dependent is never released by an option whose meaning
@@ -234,8 +260,8 @@ commit**, and later claims or acknowledgements on them are refused (`receipt_sup
 reset: the decider permits defaults per revision.
 
 `ask_withdraw` (asking agent, decider or answer authority) ends an open ask: later answers are `ask_closed`, and its
-conditional edges become `blocked`. A withdrawn ask cannot be revised or reopened. An answered ask cannot be withdrawn
-(`ask_answered`); revise it instead.
+conditional edges not yet met become `blocked`. A withdrawn ask cannot be revised or reopened. An answered ask cannot
+be withdrawn (`ask_answered`); revise it instead.
 
 **What an ask holds back.** An ask gates the items with a **conditional edge of their own** onto it, and nothing else:
 not the asked item itself, nor work that waits on a gated item only through a plain edge. So work that needs an

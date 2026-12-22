@@ -79,6 +79,17 @@ MUTATIONS = frozenset(
         "causeless_receipts",
         "events_without_item",
         "undeclared_protection",
+        "close_protected_for_good",
+        "done_after_a_no",
+        "done_after_a_withdrawal",
+        "one_yes_is_enough",
+        "close_during_a_revision",
+        "withdrawn_item_locked",
+        "one_decider_closes",
+        "decider_shut_out",
+        "released_retitle",
+        "earlier_yes_releases",
+        "changed_answer_undelivered",
         "reason_optional",
         "reason_outside_key",
         "reason_follows_updates",
@@ -468,13 +479,13 @@ class ReferenceLedger:
             raise Refusal(code, f"needs one of the roles {roles}")
 
     def _own_items_only(self, cred: Credential, owner: str, concerned: Iterable[dict] = ()) -> None:
-        """A person who is only an owner acts on their own items, and on asks they decide."""
-        free = {"agent", "steward", "answer_authority"} & set(cred.roles)
+        """An owner acts on their own items; they and an authority on asks they may decide."""
+        free = {"agent", "steward"} & set(cred.roles)
         if free or owner == cred.principal or "owners_steer_all" in self.mutations:
             return
         concerned = list(concerned)
         if not concerned or not self._decides(cred, concerned):
-            raise Refusal("forbidden", "an owner who is no steward acts on their own items only")
+            raise Refusal("forbidden", "neither yours nor a step an ask gives you a say in")
 
     def _current_acceptance(self, ask: dict) -> dict | None:
         current = [a for a in ask["_acceptances"] if a["ask_revision"] == ask["revision"]]
@@ -566,7 +577,7 @@ class ReferenceLedger:
         item["updated_at"] = _ts(_now())
 
     def _title_asks(self, item: dict) -> list[dict]:
-        """The answered asks this title was shown on: its own approval, and those it waits for."""
+        """The asks this title was answered on: its own approval, and those it waits for."""
         found = []
         ask = self.s.asks.get(item.get("_ask") or "")
         if ask is not None and ask["state"] == "answered":
@@ -583,7 +594,8 @@ class ReferenceLedger:
                 continue
             ask = self.s.asks[e.condition["ask_id"]]
             lax = not e.released and "late_retitle_if_blocked" in self.mutations
-            if ask["state"] == "answered" and not lax:
+            released = e.released and "released_retitle" not in self.mutations
+            if (ask["state"] == "answered" or released) and not lax:
                 found.append(ask)
         return found
 
@@ -642,35 +654,55 @@ class ReferenceLedger:
                     self._consequences_changed(e.condition["ask_id"], cred.principal)
         return {"item": self._render_item(item)}
 
-    def _held_by(self, item: dict) -> list[dict]:
-        """The asks that protect closing this item: its own open one, and those of its edges."""
-        found = []
-        ask = self.s.asks.get(item.get("_ask") or "")
-        if ask is not None and ask["state"] == "open":
-            found.append(ask)
-        for (src, dst), e in self.s.edges.items():
-            if e.condition is None or item["item_id"] not in (src, dst):
-                continue
-            ask = self.s.asks[e.condition["ask_id"]]
-            if "withdraw_unprotects" in self.mutations and ask["state"] == "withdrawn":
-                continue
-            found.append(ask)
-        return found
+    def _asks_concerned(self, item: dict) -> tuple[list[dict], list[Edge]]:
+        """The item's own ask and those its conditional edges wait on, and these edges."""
+        own = self.s.asks.get(item.get("_ask") or "")
+        edges = [
+            e for e in self.s.edges.values() if e.condition is not None and e.src == item["item_id"]
+        ]
+        waits_on = [self.s.asks[e.condition["ask_id"]] for e in edges]
+        return [a for a in (own, *waits_on) if a is not None], edges
+
+    def _close_protected(self, item: dict, state: str) -> bool:
+        """While an ask concerned is open; for done also while a condition is not met."""
+        asks, edges = self._asks_concerned(item)
+        if "close_protected_for_good" in self.mutations:
+            return bool(asks)
+        if "withdrawn_item_locked" in self.mutations and any(
+            a["state"] == "withdrawn" and a["item_id"] == item["item_id"] for a in asks
+        ):
+            return state == "done"
+        lax = "close_during_a_revision" in self.mutations
+        if any(a["state"] == "open" and not (lax and a["_acceptances"]) for a in asks):
+            return True
+        unmet = [self.s.asks[e.condition["ask_id"]] for e in edges if self._edge_state(e) != "met"]
+        if "done_after_a_no" in self.mutations:
+            unmet = [a for a in unmet if a["state"] != "answered"]
+        if "done_after_a_withdrawal" in self.mutations:
+            unmet = [a for a in unmet if a["state"] != "withdrawn"]
+        if "one_yes_is_enough" in self.mutations and len(unmet) < len(edges):
+            unmet = []
+        return state == "done" and bool(unmet)
 
     async def c_item_close(self, cred: Credential, b: dict) -> dict:
         self._need(cred, "owner", "steward", "agent", "answer_authority")
         item = self._item(b["item_id"])
-        held = self._held_by(item)
-        self._own_items_only(cred, item["owner"], held)
+        concerned, edges = self._asks_concerned(item)
+        protected = self._close_protected(item, b["state"])
+        shut_out = "decider_shut_out" in self.mutations and not protected
+        self._own_items_only(cred, item["owner"], [] if shut_out else concerned)
         if item["state"] != "open":
             raise Refusal("item_closed", "the item is closed")
         ask = self.s.asks.get(item.get("_ask") or "")
-        answered = ask is not None and ask["state"] == "answered"
+        answered = ask is not None and bool(ask["_acceptances"])
         if self.decisions_need_answers and item["kind"] == "decision" and b["state"] == "done":
             if not answered:
                 raise Refusal("validation_failed", "nobody answered this decision: drop it")
         steward = "steward" in cred.roles and "steward_cannot_close" not in self.mutations
-        if held and not steward and not self._decides(cred, held):
+        if "one_decider_closes" in self.mutations:
+            unmet = [e.condition["ask_id"] for e in edges if self._edge_state(e) != "met"]
+            concerned = [a for a in concerned if a["ask_id"] in unmet] or concerned
+        if protected and not steward and not self._decides(cred, concerned):
             raise Refusal(
                 "protected", "only the ask's decider, a steward or an authority closes this item"
             )
@@ -735,6 +767,8 @@ class ReferenceLedger:
         if condition is not None:
             # Added after an accepted answer: it follows that acceptance (met if it permits).
             current = self._current_acceptance(self.s.asks[ask_id])
+            if "earlier_yes_releases" in self.mutations and self.s.asks[ask_id]["_acceptances"]:
+                current = self.s.asks[ask_id]["_acceptances"][-1]
             if current is not None and set(condition["options"]) & set(
                 current["answer"]["options"]
             ):
@@ -1071,7 +1105,10 @@ class ReferenceLedger:
             del receipt["cause"]
         ask["_acceptances"].append(acceptance)
         ask["state"] = "answered"
-        if not (st["basis"] == "default" and "lost_default_receipt" in self.mutations):
+        lost = st["basis"] == "default" and "lost_default_receipt" in self.mutations
+        if len(ask["_acceptances"]) > 1 and "changed_answer_undelivered" in self.mutations:
+            lost = True
+        if not lost:
             self.s.receipts[receipt_id] = receipt
         for e in self.s.edges.values():
             if (
