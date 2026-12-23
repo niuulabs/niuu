@@ -28,6 +28,13 @@ class TestBuiltinPricing:
             cache_creation_per_million=5.00,
             cache_read_per_million=0.20,
         )
+        assert BUILTIN_PRICING["claude-opus-5-6"] == BUILTIN_PRICING["claude-opus-5-5"]
+        assert BUILTIN_PRICING["claude-sonnet-5-6"] == ModelPricing(
+            input_per_million=2.00,
+            output_per_million=10.00,
+            cache_creation_per_million=2.50,
+            cache_read_per_million=0.10,
+        )
         assert BUILTIN_PRICING["claude-fable-5-1"].output_per_million == 50.00
         assert BUILTIN_PRICING["gpt-6-sol"] == ModelPricing(
             input_per_million=2.00, output_per_million=10.00, cache_read_per_million=0.20

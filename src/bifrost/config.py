@@ -238,8 +238,27 @@ def _default_models() -> list[ManagedModelConfig]:
             supports_thinking=True,
         ),
         ManagedModelConfig(
-            # Claude Opus 5.5 (released 2026-09-22) is the catalogue's Opus row, replacing
-            # Opus 4.8. The older Opus ids stay served by Anthropic, so a client that keeps
+            # Claude Opus 5.6 (released 2026-12-21, first in Claude Code 2.1.354) is listed
+            # beside Opus 5.5, which stays the default Claude model.
+            id="claude-opus-5-6",
+            name="Claude Opus 5.6",
+            vendor="anthropic",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#A855F7",
+            description=(
+                "Anthropic's newest Opus — for long-running agentic coding and knowledge "
+                "work; 1M-token context. Needs Claude Code 2.1.354 or newer."
+            ),
+            # Claude Opus 5.6 is $4 in / $20 out per 1M tokens (blended shown).
+            cost_per_million_tokens=12.0,
+            session_definition="skuldClaudeInteractive",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            # Claude Opus 5.5 (released 2026-09-22) replaced Opus 4.8 and stays the default
+            # Claude model. The older Opus ids stay served by Anthropic, so a client that keeps
             # sending one is not broken — it just no longer appears here.
             id="claude-opus-5-5",
             name="Claude Opus 5.5",
@@ -248,11 +267,31 @@ def _default_models() -> list[ManagedModelConfig]:
             tier=ManagedModelTier.FRONTIER,
             color="#8B5CF6",
             description=(
-                "Anthropic's newest Opus — close to Fable 5.1 on most work at a lower "
+                "Anthropic's previous Opus — close to Fable 5.1 on most work at a lower "
                 "price; 1M-token context. Needs Claude Code 2.1.280 or newer."
             ),
             # Claude Opus 5.5 is $4 in / $20 out per 1M tokens (blended shown).
             cost_per_million_tokens=12.0,
+            session_definition="skuldClaudeInteractive",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            # Claude Sonnet 5.6 (released 2026-12-21, first in Claude Code 2.1.354) is listed
+            # beside Sonnet 5, which running sessions and saved launch specs still name.
+            id="claude-sonnet-5-6",
+            name="Claude Sonnet 5.6",
+            vendor="anthropic",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.BALANCED,
+            color="#3B82F6",
+            description=(
+                "Anthropic's newest Sonnet — the best mix of speed and intelligence for "
+                "well-scoped coding and agent work; 1M-token context. Needs Claude Code "
+                "2.1.354 or newer."
+            ),
+            # Claude Sonnet 5.6 is $2 in / $10 out per 1M tokens (blended shown).
+            cost_per_million_tokens=6.0,
             session_definition="skuldClaudeInteractive",
             supports_tools=True,
             supports_thinking=True,
