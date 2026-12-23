@@ -85,8 +85,9 @@ class TestBifrostConfig:
         )
 
     def test_opus_entry_is_opus_5_5(self):
-        # Claude Opus 5.5 (2026-09-22) is the catalogue's only Opus row. Older Opus ids
-        # stay served by Anthropic; they just no longer appear as choices here.
+        # Claude Opus 5.5 (2026-09-22) stays the default Claude model, with Opus 5.6 listed
+        # beside it. Older Opus ids stay served by Anthropic; they just no longer appear
+        # as choices here.
         from bifrost.config import _default_models
         from niuu.domain.model_catalog import ManagedModelTier
 
@@ -98,7 +99,27 @@ class TestBifrostConfig:
         assert opus.tier == ManagedModelTier.FRONTIER
         assert opus.effort_levels == ["low", "medium", "high", "xhigh", "max"]
         assert opus.default_effort == "xhigh"
-        assert [m.id for m in models if m.id.startswith("claude-opus")] == ["claude-opus-5-5"]
+        assert [m.id for m in models if m.id.startswith("claude-opus")] == [
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+        ]
+
+    def test_claude_5_6_models_are_listed_beside_the_older_ones(self):
+        # Claude Opus 5.6 and Sonnet 5.6 (2026-12-21, Claude Code 2.1.354+) accept all five
+        # effort levels. Sonnet 5 stays: running sessions and saved launch specs name it.
+        from bifrost.config import _default_models
+        from niuu.domain.model_catalog import ManagedModelTier
+
+        models = {m.id: m for m in _default_models()}
+        opus, sonnet = models["claude-opus-5-6"], models["claude-sonnet-5-6"]
+        assert (opus.name, opus.tier) == ("Claude Opus 5.6", ManagedModelTier.FRONTIER)
+        assert (sonnet.name, sonnet.tier) == ("Claude Sonnet 5.6", ManagedModelTier.BALANCED)
+        for model in (opus, sonnet):
+            assert model.vendor == "anthropic"
+            assert model.session_definition == "skuldClaudeInteractive"
+            assert model.effort_levels == ["low", "medium", "high", "xhigh", "max"]
+            assert model.default_effort == "xhigh"
+        assert "claude-sonnet-5" in models
 
     def test_codex_catalog_preserves_astra_sol_and_terra(self):
         # Astra is the default Codex model (Damien, 2026-09-05). GPT-6 Sol and Luna

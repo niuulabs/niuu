@@ -152,6 +152,25 @@ describe('QuickLaunch', () => {
       ),
     );
   });
+  it.each([
+    ['Claude Opus 5.6', 'claude-opus-5-6'],
+    ['Claude Sonnet 5.6', 'claude-sonnet-5-6'],
+  ])('offers %s for Claude at extra-high effort', async (_name, model) => {
+    const { startSession } = setup();
+    await ready();
+    fireEvent.change(screen.getByLabelText('Model'), { target: { value: model } });
+    fireEvent.change(screen.getByLabelText('Effort'), { target: { value: 'xhigh' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Launch Claude' }));
+    await waitFor(() =>
+      expect(startSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          definition: 'skuldClaudeInteractive',
+          model,
+          workloadConfig: { reasoningEffort: 'xhigh' },
+        }),
+      ),
+    );
+  });
   it('offers GPT-6.3 Astra for Codex at ultra effort', async () => {
     const { startSession } = setup();
     await ready();
