@@ -19,6 +19,7 @@ from uuid import UUID
 
 import asyncpg
 
+from niuu.domain.message_author import AUTHOR_KEY
 from niuu.domain.text_projection import (
     REPAIR_KIND,
     apply_repair_markers,
@@ -68,6 +69,16 @@ def _with_present_blob_refs(row: asyncpg.Record) -> dict:
 def _sql_list(values: Iterable[str]) -> str:
     """A SQL literal list from fixed module constants (never from input)."""
     return ", ".join(f"'{value}'" for value in sorted(values))
+
+
+#: The kinds a human message is logged as; the only ones the author index covers.
+_AUTHORED_KINDS = frozenset({"user", "user_confirmed"})
+
+#: The predicate of ``idx_session_event_log_author`` (migration 000127), word for word:
+#: Postgres uses a partial index only for a query that states its predicate. The keys are
+#: literals for the same reason (a parameter proves nothing), and ``kind`` comes first so
+#: that no other frame's payload is unpacked.
+_AUTHORED_ROWS_SQL = f"l.kind IN ({_sql_list(_AUTHORED_KINDS)}) AND l.payload ? '{AUTHOR_KEY}'"
 
 
 # The final-reply projection (latest_final_*) and the work facts (G10, F12d:
@@ -601,12 +612,18 @@ class PostgresSessionEventLog(SessionEventLogRepository):
         references are narrowed to the tokens its projected payload still holds, so
         blobs the projection left behind are not fetched.
 
+        The authors of human messages are read through their own small index: a long
+        session has hundreds of megabytes of ``user`` payloads and few authors.
+
         Do not add ``l.payload ?| $5`` to skip rows without the keys: Postgres runs that
         cheap operator before the ``kind`` filter, so it unpacks every terminal frame of
         the session. On a 600,000-frame session it took 27-40 s instead of 0.7-1.5 s.
         """
+        indexed = ""
+        if keys == {AUTHOR_KEY} and kinds <= _AUTHORED_KINDS:
+            indexed = f"AND {_AUTHORED_ROWS_SQL}"
         rows = await self._pool.fetch(
-            """SELECT session_id, seq, kind, role, request_id, ts, blob_refs, payload
+            f"""SELECT session_id, seq, kind, role, request_id, ts, blob_refs, payload
                FROM (
                    SELECT l.session_id, l.seq, l.kind, l.role, l.request_id, l.ts,
                           l.blob_refs,
@@ -616,6 +633,7 @@ class PostgresSessionEventLog(SessionEventLogRepository):
                               AND jsonb_typeof(e.value) <> 'null') AS payload
                      FROM session_event_log AS l
                     WHERE l.session_id = $1 AND l.seq > $2 AND l.kind = ANY($4::text[])
+                      {indexed}
                ) AS projected
                WHERE payload IS NOT NULL
                ORDER BY seq ASC
