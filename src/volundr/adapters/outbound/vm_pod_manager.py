@@ -834,8 +834,9 @@ class VmPodManager(PodManager):
             if lease is not None and lease.binding.stop_requested:
                 # An earlier stop did not finish (its archive or cleanup failed). Its slot is
                 # refused credentials and hides its machine, so finish that stop first; a
-                # failure raises with its reason. The archive it takes is restored below.
-                await self._stop_slot(session, lease)
+                # failure raises with its reason. The archive it takes is restored below; a
+                # delete that did not finish is withdrawn, so what is left is archived too.
+                await self._stop_slot(session, lease, discard=False)
                 lease = await repository.active_for_session(self._pool_id, session.id)
                 if lease is not None:
                     raise RuntimeError(
@@ -1714,16 +1715,8 @@ class VmPodManager(PodManager):
     async def stop(self, session: Session) -> bool:
         if session.hosted_by is not None:
             return await self._stop_member(session)
+        self._forget_launch(session)
         _, repository, _ = self._configured()
-        self._wait_reasons.pop(session.id, None)
-        self._progress.pop(session.id, None)
-        for runtime in self._runtimes():
-            if isinstance(runtime, ForgeSessionVmRuntime):
-                runtime.discard_forge_session(session.id)
-                for member_id in self._unit_member_ids(session):
-                    runtime.discard_forge_session(member_id)
-        for member_id in self._unit_member_ids(session):
-            self._member_launches.pop(member_id, None)
         async with self._locks.setdefault(session.id, asyncio.Lock()):
             view = await repository.active_for_session(self._pool_id, session.id)
             if view is None:
@@ -1734,8 +1727,45 @@ class VmPodManager(PodManager):
                 raise ArchiveSpaceError(view.binding.error)
             return await self._stop_slot(session, view)
 
-    async def _stop_slot(self, session: Session, view: SlotLease) -> bool:
-        """Archive and end ``session``'s slot ``view``; the caller holds the session's lock."""
+    async def destroy(self, session: Session) -> bool:
+        """End a deleted session's slot without archiving it, and delete its archive.
+
+        A session that keeps files its archive never held is still refused: those are not
+        the session's own storage, so the operator decides about them.
+        """
+        if session.hosted_by is not None:
+            return await self._stop_member(session)
+        self._forget_launch(session)
+        _, repository, _ = self._configured()
+        async with self._locks.setdefault(session.id, asyncio.Lock()):
+            view = await repository.active_for_session(self._pool_id, session.id)
+            if view is not None:
+                await self._stop_slot(session, view, discard=True)
+            for runtime in self._runtimes():
+                await runtime.delete_preserved(session.id)
+            return True
+
+    def _forget_launch(self, session: Session) -> None:
+        """Drop what this process holds for the session's current or next launch."""
+        self._wait_reasons.pop(session.id, None)
+        self._progress.pop(session.id, None)
+        for runtime in self._runtimes():
+            if isinstance(runtime, ForgeSessionVmRuntime):
+                runtime.discard_forge_session(session.id)
+                for member_id in self._unit_member_ids(session):
+                    runtime.discard_forge_session(member_id)
+        for member_id in self._unit_member_ids(session):
+            self._member_launches.pop(member_id, None)
+
+    async def _stop_slot(
+        self, session: Session, view: SlotLease, *, discard: bool | None = None
+    ) -> bool:
+        """Archive and end ``session``'s slot ``view``; the caller holds the session's lock.
+
+        ``discard`` says whether the session's data is thrown away instead of archived. It
+        is kept on the binding, so a restarted Forge finishes the stop the same way; None
+        leaves what an earlier attempt decided.
+        """
         service, repository, _ = self._configured()
         if (
             view.binding.runtime_data_started
@@ -1770,7 +1800,13 @@ class VmPodManager(PodManager):
                                 machine.state != LeaseState.DRAINING
                                 and binding.state != SlotState.DRAINING
                             ):
-                                binding = binding.model_copy(update={"stop_requested": True})
+                                update: dict = {"stop_requested": True}
+                                if discard is not None:
+                                    update["discard"] = discard
+                                if discard:
+                                    # Nothing is archived, so nothing waits for space.
+                                    update["error"] = None
+                                binding = binding.model_copy(update=update)
                                 await repository.save_slot(binding)
                                 machine, binding = await self._finish_stop(machine, binding)
                                 if binding.state in {SlotState.RETIRED, SlotState.RELEASED}:

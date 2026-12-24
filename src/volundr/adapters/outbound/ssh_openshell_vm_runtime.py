@@ -1188,6 +1188,11 @@ class SshOpenShellVmRuntime(SshContainerVmRuntime):
         if result == 42:
             await self._close_tunnel(str(lease.id))
             return
+        if not lease.discard:
+            await self._archive_data(lease, bootstrap)
+        await self._close_tunnel(str(lease.id))
+
+    async def _archive_data(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
         directory = self._data / str(lease.session_id or lease.id)
         directory.mkdir(mode=0o700, exist_ok=True, parents=True)
         descriptor, temporary = tempfile.mkstemp(prefix="session-", suffix=".tar", dir=directory)
@@ -1218,4 +1223,3 @@ class SshOpenShellVmRuntime(SshContainerVmRuntime):
             os.replace(temporary, directory / "session.tar")
         finally:
             Path(temporary).unlink(missing_ok=True)
-        await self._close_tunnel(str(lease.id))

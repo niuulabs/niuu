@@ -849,6 +849,9 @@ class StagedRuntime(VmRuntime):
     async def stop(self, lease, bootstrap):
         return None
 
+    async def delete_preserved(self, session_id):
+        return None
+
     async def close(self):
         return None
 
@@ -1778,6 +1781,70 @@ async def test_a_stop_waiting_for_space_is_refused_at_once_and_a_start_retries_i
     runtime.stop.assert_awaited_once()
     assert repository.leases[machine.id].state == LeaseState.RELEASED
     assert (await repository.active_for_session("pool", session.id)).id != machine.id
+
+
+async def test_a_delete_ends_the_slot_without_an_archive_and_deletes_the_old_one(setup):
+    manager, _, repository, provider, runtime, _, session = setup
+    await manager.start(session, SPEC)
+    machine, _ = _ledger(repository)
+    # An earlier stop is stuck: its archive never fitted on Forge's volume.
+    message = f"{ARCHIVE_SPACE_PREFIX} has 0 bytes free; raise storage.sessions.size"
+    await _edit(repository, binding={"stop_requested": True, "error": message})
+
+    assert await manager.destroy(session)
+
+    stopped = runtime.stop.await_args.args[0].binding
+    assert (stopped.stop_requested, stopped.discard, stopped.error) == (True, True, None)
+    assert repository.leases[machine.id].state == LeaseState.RELEASED
+    assert machine.id not in provider.machines
+    runtime.delete_preserved.assert_awaited_once_with(session.id)
+
+
+async def test_a_delete_of_a_stopped_session_deletes_its_archive(setup):
+    manager, _, _, _, runtime, _, session = setup
+    await manager.start(session, SPEC)
+    await manager.stop(session)
+    assert not runtime.stop.await_args.args[0].binding.discard
+    runtime.delete_preserved.assert_not_awaited()
+
+    assert await manager.destroy(session)
+
+    runtime.stop.assert_awaited_once()
+    runtime.delete_preserved.assert_awaited_once_with(session.id)
+
+
+async def test_a_delete_that_would_lose_shared_files_is_refused_and_keeps_the_archive(setup):
+    manager, _, repository, _, runtime, _, session = setup
+    await manager.start(session, SPEC)
+    before = _ledger(repository)
+    runtime.require_stoppable.side_effect = UnarchivedFilesError("keeps /Users/Shared/x")
+
+    with pytest.raises(UnarchivedFilesError):
+        await manager.destroy(session)
+
+    assert _ledger(repository) == before
+    runtime.stop.assert_not_awaited()
+    runtime.delete_preserved.assert_not_awaited()
+
+
+async def test_an_unfinished_delete_stays_a_delete_until_a_start_withdraws_it(setup):
+    manager, _, repository, _, runtime, _, session = setup
+    await manager.start(session, SPEC)
+    runtime.stop.side_effect = VmRuntimeUnavailableError("no route")
+    with pytest.raises(VmRuntimeUnavailableError):
+        await manager.destroy(session)
+    assert _ledger(repository)[1].discard
+    runtime.delete_preserved.assert_not_awaited()
+
+    # A sweep that finishes it archives nothing either.
+    with pytest.raises(VmRuntimeUnavailableError):
+        await manager.stop(session)
+    assert runtime.stop.await_args.args[0].binding.discard
+
+    # Starting the session again says it is wanted: what is left of it is archived.
+    runtime.stop.side_effect = None
+    await manager.start(session, SPEC)
+    assert not runtime.stop.await_args.args[0].binding.discard
 
 
 async def test_a_start_whose_earlier_stop_left_its_slot_live_is_refused(setup):
