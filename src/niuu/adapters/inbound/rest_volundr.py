@@ -1994,8 +1994,14 @@ def create_volundr_router(
             return None
         return value if isinstance(value, str) and value else None
 
-    async def _normalize_parent(request: Request, principal: Principal, parent: Any) -> Any:
-        """Clients name hosts by Guild id or slug; project links use the host's project id."""
+    async def _normalize_parent(
+        request: Request, principal: Principal, parent: Any, target: RegisteredInstance
+    ) -> Any:
+        """Clients name hosts by Guild id or slug; project links use the host's project id.
+
+        *target* is the Forge that stores the link, and it reads a parent under its own name
+        as one of its own sessions. A parent on another Forge with that same name is refused.
+        """
         if not isinstance(parent, dict):
             return parent
         value = parent.get("instance_id")
@@ -2006,7 +2012,18 @@ def create_volundr_router(
         if match is None:
             return parent
         project_instance = await _host_project_instance_id(match, request)
-        return {**parent, "instance_id": project_instance} if project_instance else parent
+        if not project_instance:
+            return parent
+        if match.id != target.id:
+            if project_instance == await _host_project_instance_id(target, request):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    f"Forges '{match.name}' (the parent's) and '{target.name}' both call "
+                    f"themselves '{project_instance}' in projects, so a link between them "
+                    "would read as local. Give each its own name: set guild.instanceId "
+                    "(its id in this Guild) or projects.instance_id on each.",
+                )
+        return {**parent, "instance_id": project_instance}
 
     async def _locate_project(
         request: Request,
@@ -2722,7 +2739,7 @@ def create_volundr_router(
                     **(
                         {
                             "parent": await _normalize_parent(
-                                request, principal, coordination["parent"]
+                                request, principal, coordination["parent"], instance
                             )
                         }
                         if coordination.get("parent")
@@ -5049,7 +5066,7 @@ def create_volundr_router(
         if data.role is not None:
             forwarded["role"] = data.role
         if "parent" in data.model_fields_set:
-            forwarded["parent"] = await _normalize_parent(request, principal, data.parent)
+            forwarded["parent"] = await _normalize_parent(request, principal, data.parent, owner)
         response = await _request_remote(
             owner,
             request,
@@ -5429,6 +5446,22 @@ def create_volundr_router(
     projects_id_refreshing: set[str] = set()
     projects_id_failing: set[str] = set()
 
+    projects_ids_shared: set[tuple[str, str, str]] = set()
+
+    def _report_shared_projects_id(projects_id: str, first: str, second: str) -> None:
+        """Said once per pair: these Forges cannot be told apart by their parent links."""
+        if (projects_id, first, second) in projects_ids_shared:
+            return
+        projects_ids_shared.add((projects_id, first, second))
+        logger.error(
+            "Forge instances %s and %s both call themselves %r in projects, so parents under "
+            "that name carry no guild_instance_id. Set guild.instanceId or "
+            "projects.instance_id on each.",
+            first,
+            second,
+            projects_id,
+        )
+
     async def _refresh_projects_id(request: Request, instance: RegisteredInstance) -> None:
         embedded = _uses_embedded_transport(instance)
         try:
@@ -5474,6 +5507,7 @@ def create_volundr_router(
             return {}
         now = time.monotonic()
         mapping: dict[str, str] = {}
+        shared: set[str] = set()
         for instance in instances:
             projects_id, expires = projects_ids.get(instance.id, (None, 0.0))
             if expires <= now and instance.id not in projects_id_refreshing:
@@ -5482,9 +5516,12 @@ def create_volundr_router(
                     task := asyncio.create_task(_refresh_projects_id(request, instance))
                 )
                 task.add_done_callback(_refresh_done)
-            if projects_id is not None:
-                mapping[projects_id] = instance.id
-        return mapping
+            if projects_id is None:
+                continue
+            if mapping.setdefault(projects_id, instance.id) != instance.id:
+                shared.add(projects_id)
+                _report_shared_projects_id(projects_id, mapping[projects_id], instance.id)
+        return {name: guild_id for name, guild_id in mapping.items() if name not in shared}
 
     def _with_parent_guild_ids(
         request: Request, instances: list[RegisteredInstance], items: list[dict[str, Any]]

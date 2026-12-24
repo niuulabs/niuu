@@ -310,6 +310,39 @@ class TestParentGuildId:
         assert spark_identity.call_count == 1  # an older Forge is asked once per TTL
 
     @respx.mock
+    async def test_a_name_two_forges_report_is_mapped_to_neither(self, caplog) -> None:
+        client = _client().__enter__()
+        identities = [
+            respx.get(f"{url}/api/v1/forge/instance").mock(
+                return_value=Response(200, json={"instance_id": "127.0.0.1"})
+            )
+            for url in (MINI, SPARK)
+        ]
+        respx.get(f"{MINI}/api/v1/forge/sessions").mock(
+            return_value=Response(
+                200,
+                json=[
+                    {
+                        "id": "w-1",
+                        "coordination": {"parent": {"instance_id": "127.0.0.1", "session_id": "p"}},
+                    }
+                ],
+            )
+        )
+        respx.get(f"{SPARK}/api/v1/forge/sessions").mock(return_value=Response(200, json=[]))
+
+        client.get("/api/v1/forge/sessions", headers=USER)
+        for _ in range(50):
+            items = client.get("/api/v1/forge/sessions", headers=USER).json()
+            if all(route.called for route in identities) and "both call themselves" in caplog.text:
+                break
+        client.__exit__(None, None, None)
+
+        assert "guild_instance_id" not in items[0]["coordination"]["parent"]
+        said = [r for r in caplog.records if "both call themselves" in r.message]
+        assert len(said) == 1 and said[0].levelname == "ERROR"
+
+    @respx.mock
     async def test_an_unexpected_refresh_failure_is_logged_as_an_error(self, caplog) -> None:
         client = _client().__enter__()
         respx.get(f"{MINI}/api/v1/forge/instance").mock(side_effect=RuntimeError("boom"))

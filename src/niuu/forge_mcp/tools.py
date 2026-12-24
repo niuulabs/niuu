@@ -2872,6 +2872,12 @@ class ForgeMcpToolbox:
         if args.local_path:
             body["source"] = {"type": "local_mount", "local_path": args.local_path}
         coordination = await self._launch_coordination(args)
+        if args.parent_session_id and not (coordination or {}).get("parent"):
+            return ToolResult.error(
+                "create_session: parent_session_id cannot be recorded. It needs a project "
+                "(project_id, or your own) and, where this Forge does not say which instance "
+                "your session is on, parent_instance_id. standalone takes no parent."
+            )
         if spec_coordination and not _sets_project_choice(args):
             # The spec named its own project wiring and the caller named none: keep it.
             coordination = spec_coordination
