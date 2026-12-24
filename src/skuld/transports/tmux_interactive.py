@@ -308,6 +308,11 @@ _COMPOSER_SUGGESTION_RE = re.compile(r'Try "[^"\n]*"')
 _WORKSPACE_TRUST_ROW_RE = re.compile(
     r"^\s*([❯>])?\s*(?:[1-9][.)]\s+)?(No, exit|Yes, I trust this folder)\s*$"
 )
+# The trust menu's title, then the folder it asks about. Claude Code v2.1.357 says
+# "Trust this folder?"; earlier versions said "Accessing workspace:".
+_WORKSPACE_TRUST_TITLE_RE = re.compile(
+    r"(?m)^\s*(?:Accessing workspace:|Trust this folder\?)\s*\n\s*(/[^\n]+)"
+)
 # Claude Code v2.1.282 wraps a long/multi-line pasted message in a
 # `<pasted_content id="...">...</pasted_content id="...">` reference chip before
 # handing it to the model — and echoes that SAME wrapped text back as the
@@ -815,7 +820,9 @@ class TmuxInteractiveTransport(CLITransport):
 
     @staticmethod
     def _workspace_trust_pending(text: str) -> bool:
-        return "Yes, I trust this folder" in text and "Accessing workspace:" in text
+        return "Yes, I trust this folder" in text and (
+            "Accessing workspace:" in text or "Trust this folder?" in text
+        )
 
     def _reset_workspace_trust_state(self) -> None:
         """Per tmux process: key budgets, last key time and the menu stability window."""
@@ -860,7 +867,7 @@ class TmuxInteractiveTransport(CLITransport):
         and confirmation are retried, each up to ``workspace_trust_max_attempts``.
         """
         rows = self._normalize_terminal_rows(text)
-        workspace = re.search(r"(?m)^\s*Accessing workspace:\s*\n\s*(/[^\n]+)", text)
+        workspace = _WORKSPACE_TRUST_TITLE_RE.search(text)
         if workspace is None:
             return  # The startup screen may still be rendering.
         displayed_path = Path(workspace[1].strip()).resolve()
@@ -873,7 +880,7 @@ class TmuxInteractiveTransport(CLITransport):
         if (
             len(choices) != 2
             or {choice[2] for choice in choices} != {"No, exit", "Yes, I trust this folder"}
-            or "Enter to confirm" not in text
+            or "enter to confirm" not in text.lower()
         ):
             return
         selected = [index for index, choice in enumerate(choices) if choice[1]]
@@ -4276,7 +4283,9 @@ class TmuxInteractiveTransport(CLITransport):
         config["hasCompletedOnboarding"] = True
         config.setdefault("theme", "dark")
         projects = config.setdefault("projects", {})
-        project = projects.setdefault(self.workspace_dir, {})
+        # The CLI looks its folder up by real path. On a Mac /var is a link to
+        # /private/var, so the path as configured is never found there.
+        project = projects.setdefault(os.path.realpath(self.workspace_dir), {})
         project["hasTrustDialogAccepted"] = True
         if json.dumps(config, sort_keys=True) != before:
             config_path.parent.mkdir(parents=True, exist_ok=True)

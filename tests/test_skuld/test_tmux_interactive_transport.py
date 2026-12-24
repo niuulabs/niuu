@@ -182,6 +182,20 @@ async def test_start_answers_the_cli_first_run_dialogs_in_its_config(
     assert settings["skipDangerousModePermissionPrompt"] is True
 
 
+def test_prepare_claude_config_trusts_the_workspace_by_its_real_path(tmp_path: Path) -> None:
+    """The CLI resolves links before it looks a folder up; on a Mac /var is one."""
+    real = tmp_path / "private" / "ws"
+    real.mkdir(parents=True)
+    link = tmp_path / "var"
+    link.symlink_to(tmp_path / "private")
+    transport = FakeTmuxInteractiveTransport(str(link / "ws"), skip_permissions=False)
+
+    transport._prepare_claude_config({"HOME": str(tmp_path)})
+
+    config = json.loads((tmp_path / ".claude.json").read_text(encoding="utf-8"))
+    assert config["projects"] == {os.path.realpath(real): {"hasTrustDialogAccepted": True}}
+
+
 def test_prepare_claude_config_keeps_existing_state(tmp_path: Path) -> None:
     """An existing config (a persisted home, a later restart) keeps everything
     it had; only the dialog answers are added, and an unchanged file is left alone."""

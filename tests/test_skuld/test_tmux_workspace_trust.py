@@ -21,6 +21,16 @@ from tests.test_skuld.test_tmux_interactive_transport import (
 )
 
 
+def trust_screen_2_1_357(workspace: Path, *, yes=False) -> str:
+    """The menu as Claude Code v2.1.357 draws it."""
+    return (
+        f" Trust this folder?\n\n {workspace}\n\n"
+        " Files here can run code without asking. Learn more\n\n"
+        f" {' ' if yes else '❯'} No, exit\n {'❯' if yes else ' '} Yes, I trust this folder\n\n"
+        " enter to confirm · esc to cancel"
+    )
+
+
 def trust_screen(workspace: Path, *, yes=False, reverse=False, numbered=False) -> str:
     choices = ["No, exit", "Yes, I trust this folder"]
     if reverse:
@@ -226,6 +236,28 @@ async def test_incomplete_trust_menu_waits_for_selection_before_enter(tmp_path):
     try:
         await transport.start()
         assert transport.keys == ["Enter"]
+    finally:
+        await transport.stop()
+
+
+async def test_trust_menu_of_claude_2_1_357_is_confirmed(tmp_path):
+    no, yes = trust_screen_2_1_357(tmp_path), trust_screen_2_1_357(tmp_path, yes=True)
+    transport = StartupTransport(tmp_path, [no, no, yes, yes, "❯"])
+    try:
+        await transport.start()
+        assert transport.keys == ["Down", "Enter"]
+        assert transport._startup_ready
+    finally:
+        await transport.stop()
+
+
+async def test_trust_menu_of_claude_2_1_357_for_another_folder_is_refused(tmp_path):
+    other = trust_screen_2_1_357(tmp_path / "other")
+    transport = StartupTransport(tmp_path, [other])
+    try:
+        with pytest.raises(DeliveryNotAcceptedError, match="different folder"):
+            await transport.start()
+        assert transport.keys == []
     finally:
         await transport.stop()
 
