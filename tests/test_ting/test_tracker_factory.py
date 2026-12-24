@@ -5,11 +5,13 @@ Covers: for_owner, pool injection, error handling, credential merging.
 
 from __future__ import annotations
 
+import functools
 import logging
 from datetime import UTC, datetime
 
 import pytest
 
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.models import IntegrationConnection, IntegrationType, IntegrationUsage
 from niuu.ports.integrations import IntegrationUsageLog
 from tests.test_ting.conftest import StubCredentialStore, StubIntegrationRepo
@@ -24,6 +26,18 @@ from ting.ports.tracker import TrackerPort
 # ---------------------------------------------------------------------------
 
 _NOW = datetime.now(tz=UTC)
+
+
+# The stand-in trackers of this module, declared as an operator would declare them.
+_factory = functools.partial(
+    TrackerAdapterFactory,
+    adapters=ConnectionAdapters(
+        [
+            f"tests.test_ting.test_tracker_factory.{name}"
+            for name in ("FakeTracker", "BoomTracker", "NonExistentClass")
+        ]
+    ),
+)
 
 
 def _make_connection(
@@ -224,7 +238,7 @@ class BoomTracker(TrackerPort):
 
 @pytest.mark.asyncio
 async def test_no_connections_returns_empty_list() -> None:
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[]),
         credential_store=StubCredentialStore(),
     )
@@ -236,7 +250,7 @@ async def test_no_connections_returns_empty_list() -> None:
 async def test_one_enabled_one_disabled_returns_only_enabled() -> None:
     enabled = _make_connection(id="conn-1", enabled=True, credential_name="cred-a")
     disabled = _make_connection(id="conn-2", enabled=False, credential_name="cred-b")
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[enabled, disabled]),
         credential_store=StubCredentialStore(
             values={
@@ -255,7 +269,7 @@ async def test_one_enabled_one_disabled_returns_only_enabled() -> None:
 @pytest.mark.asyncio
 async def test_credential_missing_skips_adapter() -> None:
     conn = _make_connection(enabled=True)
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[conn]),
         credential_store=StubCredentialStore(values={}),
     )
@@ -276,7 +290,7 @@ async def test_resolution_reports_enabled_connection_failures_without_secrets() 
         credential_name="shared",
         adapter="tests.test_ting.test_tracker_factory.NonExistentClass",
     )
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[missing, unsupported, broken]),
         credential_store=StubCredentialStore(
             values={"user:owner-1:shared": {"api_key": "must-not-leak"}}
@@ -302,7 +316,7 @@ async def test_adapter_instantiation_failure_logged_and_skipped(caplog) -> None:
         adapter="tests.test_ting.test_tracker_factory.NonExistentClass",
     )
     good_conn = _make_connection(id="conn-good", enabled=True, credential_name="cred-good")
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[conn, good_conn]),
         credential_store=StubCredentialStore(
             values={
@@ -325,7 +339,7 @@ async def test_config_merged_with_credentials() -> None:
         enabled=True,
         config={"team_id": "TEAM-X", "extra_setting": "val"},
     )
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[conn]),
         credential_store=StubCredentialStore(
             values={"user:owner-1:linear-cred": {"api_key": "tok-merge"}}
@@ -347,7 +361,7 @@ async def test_pool_injected_into_adapter() -> None:
 
     pool = FakePool()
     conn = _make_connection(enabled=True)
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[conn]),
         credential_store=StubCredentialStore(
             values={"user:owner-1:linear-cred": {"api_key": "tok-x"}}
@@ -364,7 +378,7 @@ async def test_pool_injected_into_adapter() -> None:
 async def test_no_pool_does_not_inject_pool_kwarg() -> None:
     """When factory has no pool, pool kwarg is not forwarded to the adapter."""
     conn = _make_connection(enabled=True)
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[conn]),
         credential_store=StubCredentialStore(
             values={"user:owner-1:linear-cred": {"api_key": "tok-y"}}
@@ -381,7 +395,7 @@ async def test_maps_shared_linear_adapter_to_ting_linear_tracker() -> None:
         adapter="volundr.adapters.outbound.linear.LinearAdapter",
         credential_name="shared-linear",
     )
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[conn]),
         credential_store=StubCredentialStore(
             values={"user:owner-1:shared-linear": {"token": "lin-api-token"}}
@@ -407,7 +421,7 @@ async def test_maps_shared_jira_adapter_to_ting_jira_tracker() -> None:
             "labels": ["agent-work"],
         },
     )
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[conn]),
         credential_store=StubCredentialStore(
             values={"user:owner-1:jira-signin": {"access_token": "jira-token"}}
@@ -430,7 +444,7 @@ async def test_falls_back_to_native_tracker_when_no_connections_and_pool_availab
         pass
 
     pool = FakePool()
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[]),
         credential_store=StubCredentialStore(),
         pool=pool,
@@ -452,7 +466,7 @@ async def test_unexpected_exception_logged_and_skipped(caplog) -> None:  # noqa:
         enabled=True,
         adapter="tests.test_ting.test_tracker_factory.BoomTracker",
     )
-    factory = TrackerAdapterFactory(
+    factory = _factory(
         integration_repo=StubIntegrationRepo(connections=[conn]),
         credential_store=StubCredentialStore(
             values={"user:owner-1:linear-cred": {"api_key": "tok-z"}}
@@ -528,7 +542,7 @@ def _team_factory(
     member_projects,  # noqa: ANN001
     usage_log: IntegrationUsageLog | None,
 ) -> TrackerAdapterFactory:
-    return TrackerAdapterFactory(
+    return _factory(
         integration_repo=StubIntegrationRepo(connections=connections),
         credential_store=StubCredentialStore(
             values={

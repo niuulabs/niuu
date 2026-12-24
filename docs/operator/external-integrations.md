@@ -188,6 +188,22 @@ the mount's parent to `PYTHONPATH`. In split-service deployments the
 integrations service needs the definition and adapter for connection tests,
 while Ting also needs the adapter package to browse and dispatch tracker work.
 
+A stored connection names the class that is imported and given its credential,
+so only approved classes are loaded: the ones Niuu ships, plus the ones the
+operator declared. Forge approves every `adapter` in the catalog and in
+`integrations.seed_connections`. Ting does not read the catalog; list external
+tracker and channel classes for it, or set `sharedIntegrations.adapters` in the
+Ting chart:
+
+```yaml
+integrations:
+  adapters:
+    - acme_tracker.adapter.AcmeTrackerAdapter
+```
+
+A connection that names any other class fails with an error that says so. The API
+also refuses to create one.
+
 External Python modules are trusted control-plane code, not sandboxed plugins.
 They run with the same process credentials and network access as Volundr. Only
 mount packages controlled and reviewed by the deployment operator.

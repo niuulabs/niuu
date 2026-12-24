@@ -25,6 +25,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from niuu.domain.connection_adapters import ConnectionAdapters, UnapprovedAdapterError
 from niuu.domain.models import (
     IntegrationConnection,
     IntegrationType,
@@ -94,12 +95,14 @@ class NotificationChannelFactory(ChannelResolverPort):
         credential_store: CredentialStorePort,
         *,
         channel_adapters: Mapping[str, str] | None = None,
+        adapters: ConnectionAdapters | None = None,
     ) -> None:
         self._integration_repo = integration_repo
         self._credential_store = credential_store
         self._channel_adapters = dict(
             DEFAULT_CHANNEL_ADAPTERS if channel_adapters is None else channel_adapters
         )
+        self._adapters = adapters or ConnectionAdapters()
 
     async def for_owner(self, owner_id: str) -> list[NotificationChannel]:
         """Return all active notification channels for a given owner."""
@@ -127,6 +130,13 @@ class NotificationChannelFactory(ChannelResolverPort):
                     f"Messaging connection {conn.id} (slug {conn.slug!r}) names no channel "
                     "adapter and none is known for its slug; set its adapter or disable it"
                 )
+            if adapter not in self._channel_adapters.values():
+                try:
+                    self._adapters.require(adapter)
+                except UnapprovedAdapterError as exc:
+                    raise NotificationChannelUnavailableError(
+                        f"Messaging connection {conn.id}: {exc}"
+                    ) from exc
             channels.append(self._build(conn, adapter, cred))
 
         return channels
@@ -163,6 +173,7 @@ class IntegrationSinkResolver(NotificationSinkResolver):
         *,
         sink_adapters: Mapping[str, str] | None = None,
         sink_kwargs: Mapping[str, Any] | None = None,
+        adapters: ConnectionAdapters | None = None,
     ) -> None:
         self._integration_repo = integration_repo
         self._credential_store = credential_store
@@ -170,6 +181,7 @@ class IntegrationSinkResolver(NotificationSinkResolver):
             DEFAULT_INTEGRATION_SINKS if sink_adapters is None else sink_adapters
         )
         self._sink_kwargs = dict(sink_kwargs or {})
+        self._adapters = adapters or ConnectionAdapters()
 
     def sink_class_path(self, connection: IntegrationConnection) -> str:
         """The sink class for ``connection``; empty when none can be determined."""
@@ -193,6 +205,11 @@ class IntegrationSinkResolver(NotificationSinkResolver):
                 f"{connection.slug or connection_id!r}; map its slug under "
                 "notifications.integration_sinks"
             )
+        if path not in self._sink_adapters.values():
+            try:
+                self._adapters.require(path)
+            except UnapprovedAdapterError as exc:
+                raise _unavailable(f"Integration connection {connection_id}: {exc}") from exc
         sink_cls = _sink_class(path)
 
         credential = await self._credential_store.get_value(

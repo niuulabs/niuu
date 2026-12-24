@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from niuu.domain.credential_names import OptionalCredentialName
 from niuu.http_compat import LegacyRouteNotice, warn_on_legacy_route
 from niuu.ports.credentials import CredentialRefreshLockPort
 from volundr.adapters.inbound.auth import extract_principal
@@ -65,7 +66,7 @@ class AuthorizeResponse(BaseModel):
 class AuthorizeRequest(BaseModel):
     """Per-account values retained across the browser authorization redirect."""
 
-    credential_name: str = Field(default="", max_length=253)
+    credential_name: OptionalCredentialName = Field(default="", max_length=253)
     oauth_app: str = Field(default="", max_length=64)
     config: dict[str, Any] = Field(default_factory=dict)
 
@@ -220,7 +221,7 @@ def _build_oauth_router(
         slug: str,
         user_id: str,
         tenant_id: str,
-        credential_name: str = "",
+        credential_name: OptionalCredentialName = "",
         oauth_app: str = "",
         config: dict[str, Any] | None = None,
         request_base_url: str = "",
@@ -274,7 +275,7 @@ def _build_oauth_router(
         slug: str,
         request: Request,
         response: Response,
-        credential_name: str = "",
+        credential_name: OptionalCredentialName = "",
         oauth_app: str = "",
         principal: Principal = Depends(extract_principal),
     ) -> AuthorizeResponse:

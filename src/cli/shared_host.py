@@ -29,6 +29,7 @@ from niuu.adapters.postgres_realms import PostgresRealmRepository
 from niuu.adapters.postgres_workload_delegations import PostgresWorkloadDelegationRepository
 from niuu.config import GitConfig, NiuuSettings
 from niuu.cors import apply_cors_middleware
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.services.realm import RealmService
 from niuu.domain.services.repo import RepoService
 from niuu.domain.services.setup import SetupService
@@ -225,7 +226,11 @@ def create_app(
                     ]
                 )
             )
-            tracker_factory = TrackerFactory(credential_store)
+            connection_adapters = ConnectionAdapters.declared_by(
+                integration_registry.list_definitions(),
+                loaded_settings.integrations.seed_connections,
+            )
+            tracker_factory = TrackerFactory(credential_store, connection_adapters)
             # Repositories come from the person's own connections (the accounts
             # added in the wizard), not only from git instances in config.
             user_integration_service = UserIntegrationService(
@@ -233,6 +238,7 @@ def create_app(
                 integration_repo=integration_repo,
                 integration_registry=integration_registry,
                 credential_store=credential_store,
+                adapters=connection_adapters,
             )
             repo_service = RepoService(
                 git_registry,

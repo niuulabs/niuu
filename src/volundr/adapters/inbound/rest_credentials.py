@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from credentials.service import CredentialService, CredentialValidationError
 from identity.adapters.http_auth import authorization_http_errors
+from niuu.domain.credential_names import CredentialName
 from niuu.domain.models import Principal, SecretType
 from niuu.http_compat import LegacyRouteNotice, warn_on_legacy_route
 from volundr.adapters.inbound.auth import extract_principal, require_role
@@ -314,7 +315,7 @@ def _build_credentials_router(
     async def get_credential(
         request: Request,
         response: Response,
-        name: str = Path(description="Credential name to retrieve"),
+        name: Annotated[CredentialName, Path(description="Credential name to retrieve")],
         principal: Principal = Depends(extract_principal),
     ):
         """Get a credential's metadata by name."""
@@ -348,7 +349,7 @@ def _build_credentials_router(
     async def get_legacy_store_credential(
         request: Request,
         response: Response,
-        name: str = Path(description="Credential name to retrieve"),
+        name: Annotated[CredentialName, Path(description="Credential name to retrieve")],
         principal: Principal = Depends(extract_principal),
     ):
         """Get user credential metadata via the legacy Volundr secret-store route."""
@@ -475,7 +476,7 @@ def _build_credentials_router(
     async def delete_credential(
         request: Request,
         response: Response,
-        name: str = Path(description="Credential name to delete"),
+        name: Annotated[CredentialName, Path(description="Credential name to delete")],
         principal: Principal = Depends(extract_principal),
     ):
         """Delete a credential for the current user."""
@@ -510,7 +511,7 @@ def _build_credentials_router(
     async def delete_legacy_store_credential(
         request: Request,
         response: Response,
-        name: str = Path(description="Credential name to delete"),
+        name: Annotated[CredentialName, Path(description="Credential name to delete")],
         principal: Principal = Depends(extract_principal),
     ):
         """Delete a user credential via the legacy Volundr secret-store route."""
@@ -632,7 +633,7 @@ def _build_credentials_router(
     async def delete_tenant_credential(
         request: Request,
         response: Response,
-        name: str = Path(description="Tenant credential name to delete"),
+        name: Annotated[CredentialName, Path(description="Tenant credential name to delete")],
         principal: Principal = Depends(
             require_role("volundr:admin"),
         ),

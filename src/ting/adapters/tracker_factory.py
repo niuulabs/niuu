@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.models import (
     IntegrationConnection,
     IntegrationType,
@@ -74,7 +75,9 @@ class TrackerAdapterFactory(ImportConnections):
         member_projects: Callable[[str], Awaitable[tuple[list[TeamProject], list[str]]]]
         | None = None,
         usage_log: IntegrationUsageLog | None = None,
+        adapters: ConnectionAdapters | None = None,
     ) -> None:
+        self._adapters = adapters or ConnectionAdapters()
         self._integration_repo = integration_repo
         self._credential_store = credential_store
         self._pool = pool
@@ -85,7 +88,7 @@ class TrackerAdapterFactory(ImportConnections):
         self, conn: IntegrationConnection, resolved_adapter: str, cred: dict[str, Any]
     ) -> TrackerPort:
         """Build the tracker adapter a connection names, bound to the connection."""
-        cls = import_class(resolved_adapter)
+        cls = import_class(self._adapters.require(resolved_adapter))
         kwargs = {**_normalize_tracker_credentials(resolved_adapter, cred), **conn.config}
         if self._pool is not None:
             kwargs["pool"] = self._pool
