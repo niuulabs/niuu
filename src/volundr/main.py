@@ -25,6 +25,7 @@ from niuu.adapters.inbound.rest_pats import create_pats_router
 from niuu.adapters.inbound.rest_realms import create_realms_router
 from niuu.adapters.outbound.git_registry import create_provenance_verifier
 from niuu.adapters.postgres_credential_refresh_lock import PostgresCredentialRefreshLock
+from niuu.adapters.postgres_forge_nonces import PostgresForgeRequestNonces
 from niuu.adapters.postgres_realms import PostgresRealmRepository
 from niuu.build_identity import build_identity
 from niuu.cap_telemetry import health_counts
@@ -69,6 +70,7 @@ from volundr.adapters.inbound.rest_compute_metadata import create_compute_metada
 from volundr.adapters.inbound.rest_credentials import create_canonical_credentials_router
 from volundr.adapters.inbound.rest_events import create_events_router
 from volundr.adapters.inbound.rest_forge_mcp import create_forge_mcp_router
+from volundr.adapters.inbound.rest_forge_peer import create_forge_peer_router
 from volundr.adapters.inbound.rest_git import create_git_router
 from volundr.adapters.inbound.rest_guild import create_guild_router
 from volundr.adapters.inbound.rest_integrations import create_canonical_integrations_router
@@ -204,6 +206,7 @@ from volundr.composition_builders import (  # noqa: F401
     _sign_forge_platform_events,
     _start_sleipnir_bus,
     _validate_remote_room_role_config,
+    build_forge_peering,
     create_integration_repository,
     create_oauth_client_registry,
     create_oauth_token_refresh_service,
@@ -2513,6 +2516,22 @@ def create_app(
             )
             app.include_router(session_log_router)
             app.include_router(create_guild_router(guild_membership, prefix="/api/v1/forge"))
+            forge_peering = await build_forge_peering(
+                settings,
+                guild_membership,
+                store=credential_store,
+                lock=PostgresCredentialRefreshLock(pool),
+                nonces=PostgresForgeRequestNonces(pool),
+            )
+            if forge_peering is not None:
+                app.include_router(
+                    create_forge_peer_router(
+                        forge_id=forge_peering.signer.forge_id,
+                        public_key=forge_peering.signer.public_key,
+                        verifier=forge_peering.verifier,
+                        get_session=session_service.get_session,
+                    )
+                )
             if artifact_service is not None:
                 app.include_router(
                     create_artifacts_router(

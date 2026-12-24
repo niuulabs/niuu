@@ -9,16 +9,19 @@ from fastapi import FastAPI
 from starlette.types import ASGIApp
 
 from niuu.adapters.inbound.rest_guild_join import create_guild_join_router
+from niuu.adapters.inbound.rest_guild_peering import create_guild_peering_router
 from niuu.adapters.inbound.rest_instances import create_instances_router
 from niuu.adapters.inbound.rest_pats import create_workload_identity_jwks_router
 from niuu.adapters.inbound.rest_volundr import create_volundr_router
 from niuu.adapters.node_signature import Ed25519NodeVerifier
 from niuu.adapters.outbound import guild_transport
+from niuu.adapters.outbound.forge_peering_http import HttpForgeKeyReader
 from niuu.adapters.outbound.http_agent_directory import HttpAgentDirectoryClient
 from niuu.adapters.outbound.http_observatory_topology import (
     HttpObservatoryTopologyClient,
 )
 from niuu.adapters.pat_revocation_middleware import PATRevocationMiddleware
+from niuu.adapters.postgres_forge_nonces import PostgresForgeRequestNonces
 from niuu.adapters.postgres_guild_join import PostgresGuildJoinRepository
 from niuu.adapters.postgres_instances import PostgresInstanceRepository
 from niuu.adapters.postgres_nodes import PostgresNodeRepository
@@ -34,6 +37,7 @@ from niuu.domain import transport_security
 from niuu.domain.models import InstanceKind, InstanceVisibility
 from niuu.domain.services.agent_directory import AgentDirectoryAggregationService
 from niuu.domain.services.guild_join import GuildJoinService, IdentityTrustConfig
+from niuu.domain.services.guild_peering import GuildForgeTrust
 from niuu.domain.services.instance_health import InstanceHealthChecker
 from niuu.domain.services.instances import InstanceService
 from niuu.domain.services.observatory_fragments import ObservatoryFragmentInboxService
@@ -295,6 +299,20 @@ def create_app(
                 app.include_router(
                     create_guild_join_router(guild_join_service, node_verifier=node_verifier)
                 )
+                peering = loaded_settings.guild.peering
+                if peering.enabled:
+                    app.include_router(
+                        create_guild_peering_router(
+                            GuildForgeTrust(
+                                instance_repository,
+                                instance_service,
+                                HttpForgeKeyReader(timeout_seconds=peering.request_timeout_seconds),
+                            ),
+                            nonces=PostgresForgeRequestNonces(pool),
+                            max_age_seconds=peering.signature_max_age_seconds,
+                            timeout_seconds=peering.request_timeout_seconds,
+                        )
+                    )
 
                 yield
             finally:

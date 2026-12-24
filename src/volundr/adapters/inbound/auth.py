@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import Depends, HTTPException, Request, status
 
 from identity.adapters.http_auth import extract_principal as _extract_identity_principal
+from niuu.adapters.inbound.auth import vouched_principal
 from volundr.domain.models import Principal, User
 from volundr.domain.ports import (
     AuthorizationPort,
@@ -76,6 +77,9 @@ async def extract_principal(request: Request) -> Principal:
         presents_unverified_session_token,
     )
 
+    vouched = vouched_principal(request)
+    if vouched is not None:
+        return vouched
     claims = forge_session_claims(request)
     if claims is not None:
         return claims.principal()

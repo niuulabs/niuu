@@ -39,6 +39,17 @@ _UNAUTHENTICATED_READ_PATHS = frozenset(
 #: route itself. Exempted here the same way the workload JWKS endpoint is:
 #: a different, but equally real, authentication mechanism for this path.
 _NODE_SIGNED_PATH = re.compile(r"/api/v1/niuu/guild/nodes/[^/]+/(heartbeat|leave)")
+#: The Guild's routes for requests a Forge signs (``niuu.domain.forge_peering``), verified
+#: inside the route; and the public lookup of a signer's key, which is not a secret.
+_FORGE_SIGNED_PATH = re.compile(r"/api/v1/niuu/guild/peer/(requests|directory)")
+_FORGE_KEY_LOOKUP_PATH = re.compile(r"/api/v1/niuu/guild/peer/forges/[^/]+")
+
+
+def _signed_route(method: str, path: str) -> bool:
+    """A route authenticated by something other than a bearer, or public by design."""
+    if method == "POST":
+        return bool(_NODE_SIGNED_PATH.fullmatch(path) or _FORGE_SIGNED_PATH.fullmatch(path))
+    return method == "GET" and bool(_FORGE_KEY_LOOKUP_PATH.fullmatch(path))
 
 
 class PATRevocationMiddleware:
@@ -112,8 +123,8 @@ class PATRevocationMiddleware:
             )
             return
         if scope["type"] == "http":
-            if self._authenticate_http and not (
-                scope.get("method") == "POST" and _NODE_SIGNED_PATH.fullmatch(scope["path"])
+            if self._authenticate_http and not _signed_route(
+                str(scope.get("method", "")), scope["path"]
             ):
                 if not isinstance(identity, HeaderAuthenticationPort):
                     await JSONResponse(

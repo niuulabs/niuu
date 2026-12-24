@@ -2810,9 +2810,13 @@ def create_router(
                 raise HTTPException(status_code=401, detail="Reader identity is required")
             return None
 
-        from volundr.adapters.inbound.auth import extract_principal
+        from volundr.adapters.inbound.auth import extract_principal, vouched_principal
 
         principal = await extract_principal(request)
+        if vouched_principal(request) is not None:
+            # Another Forge's word about its session never creates a user here or
+            # changes their tenant role; only their own sign-in does.
+            return principal
 
         from niuu.ports.identity import UserProvisioningError
 

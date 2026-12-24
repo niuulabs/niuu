@@ -149,6 +149,27 @@ data:
                                 safe_regex:
                                   google_re2: {}
                                   regex: "^/api/v1/niuu/guild/nodes/[^/]+/(heartbeat|leave)$"
+                            {{- if .Values.guild.peering.enabled }}
+                            # Requests a Forge signs for one of its sessions carry no bearer
+                            # JWT; the route verifies the Ed25519 signature
+                            # (niuu.adapters.forge_request_signature). Exact routes and methods.
+                            - match:
+                                safe_regex:
+                                  google_re2: {}
+                                  regex: "^/api/v1/niuu/guild/peer/(requests|directory)$"
+                                headers:
+                                  - name: ":method"
+                                    exact_match: "POST"
+                            # A signer's public key and tenants: not secret, read by the
+                            # Forge that has to check a signature.
+                            - match:
+                                safe_regex:
+                                  google_re2: {}
+                                  regex: "^/api/v1/niuu/guild/peer/forges/[^/]+$"
+                                headers:
+                                  - name: ":method"
+                                    exact_match: "GET"
+                            {{- end }}
                             - match:
                                 prefix: "/"
                               requires:

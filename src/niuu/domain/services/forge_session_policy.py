@@ -211,6 +211,23 @@ def match_policy(method: str, path: str) -> tuple[RoutePolicy, dict[str, str]] |
     return None
 
 
+#: The routes of :data:`ROUTE_POLICIES` a session on **another** Forge may call, through a
+#: request its own Forge signed (``niuu.domain.forge_peering``). Deny by default: a route
+#: absent here is closed across Forges. No route bound to the session itself (``OWN``) can
+#: be here, since that session is not on the receiving Forge.
+PEER_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", f"{FORGE_PREFIX}/sessions"),
+        ("GET", _S),
+        ("GET", f"{_S}/status"),
+        ("GET", f"{_S}/log"),
+        ("GET", f"{_S}/log/head"),
+        ("GET", f"{_S}/transcript"),
+        ("GET", f"{_S}/message-deliveries/{{request_id}}"),
+    }
+)
+
+
 class SessionPolicyRefusedError(Exception):
     """A session credential may not make this call (route or scope)."""
 
@@ -230,6 +247,22 @@ def admitted_route(
     if policy.scope is not None and policy.scope not in scopes:
         raise SessionPolicyRefusedError(f"Token is missing the required scope: {policy.scope}")
     return matched
+
+
+def admitted_peer_route(
+    method: str, path: str, scopes: tuple[str, ...]
+) -> tuple[RoutePolicy, dict[str, str]]:
+    """:func:`admitted_route` for a session on another Forge: also in :data:`PEER_ROUTES`.
+
+    A path with ``.`` or ``..`` segments is refused: it would be judged as one route and
+    served as another.
+    """
+    if any(segment in (".", "..") for segment in path.split("/")):
+        raise SessionPolicyRefusedError(f"Not a canonical path: {path}")
+    policy, params = admitted_route(method, path, scopes)
+    if (policy.method, policy.template) not in PEER_ROUTES:
+        raise SessionPolicyRefusedError(f"A session on another Forge may not call {method} {path}")
+    return policy, params
 
 
 def policy_refusal(method: str, path: str, scopes: tuple[str, ...]) -> str | None:
