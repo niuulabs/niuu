@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from starlette.types import ASGIApp
 
+from niuu.adapters.inbound.message_log_page import create_message_log_page_router
 from niuu.adapters.inbound.rest_guild_join import create_guild_join_router
 from niuu.adapters.inbound.rest_instances import create_instances_router
 from niuu.adapters.inbound.rest_pats import create_workload_identity_jwks_router
@@ -255,6 +256,7 @@ def create_app(
                         ),
                     )
                 )
+                app.include_router(create_message_log_page_router(embedded_forge_app))
                 app.include_router(
                     create_volundr_router(
                         instance_service,

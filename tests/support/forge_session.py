@@ -160,6 +160,7 @@ def build_forge_app(
     presented_file_quota: Any = None,
     projects: bool = False,
     pod_manager: Any = None,
+    message_log: Any = None,
     **service_kwargs: Any,
 ):
     """The Forge app slice. ``tokens=None`` builds one; pass ``False`` for none."""
@@ -214,8 +215,10 @@ def build_forge_app(
             session_participant_service=make_session_participant_service(session_service),
             presented_file_store=presented_file_store,
             project_service=project_service,
+            message_log=message_log,
         )
     )
+    app.state.message_log = message_log  # as volundr.main composes it
     if presented_file_store is not None:
         from volundr.adapters.inbound.rest_presented_files import create_presented_files_router
         from volundr.domain.presented_files import PresentedFileQuota

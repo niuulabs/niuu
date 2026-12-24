@@ -40,6 +40,14 @@ if TYPE_CHECKING:
     from .session import SessionService
 
 
+class NoActiveEndpointError(ValueError):
+    """The session exists, but nothing is running that could be spoken to."""
+
+    def __init__(self, session_id: UUID, session: Session) -> None:
+        super().__init__(f"Session {session_id} has no active endpoint")
+        self.session = session
+
+
 class ForgeService:
     """Compose the session, stats, pricing, and token services behind Forge routes."""
 
@@ -580,7 +588,7 @@ class ForgeService:
         if session is None:
             raise LookupError(f"Session not found: {session_id}")
         if not session.chat_endpoint:
-            raise ValueError(f"Session {session_id} has no active endpoint")
+            raise NoActiveEndpointError(session_id, session)
         return session, broker_base_url(session.chat_endpoint)
 
     async def get_transcript(self, session_id: UUID, *, tail_turns: int = 0) -> dict:

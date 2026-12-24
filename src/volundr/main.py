@@ -11,21 +11,25 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from niuu.adapters.inbound.message_log_page import MessageLogPage
 from niuu.adapters.inbound.rest_credentials_settings import create_credentials_settings_router
 from niuu.adapters.inbound.rest_integrations_settings import create_integrations_settings_router
 from niuu.adapters.inbound.rest_pats import create_pats_router
 from niuu.adapters.inbound.rest_realms import create_realms_router
+from niuu.adapters.outbound.tailscale_devices import TailscaleOwnerDevices
 from niuu.adapters.postgres_credential_refresh_lock import PostgresCredentialRefreshLock
 from niuu.adapters.postgres_realms import PostgresRealmRepository
 from niuu.build_identity import build_identity
 from niuu.cors import apply_cors_middleware
 from niuu.domain.guild_membership import GuildInstance
+from niuu.domain.services.message_log import MessageLog
 from niuu.domain.services.realm import RealmService
 from niuu.service_integrations import (
     has_seeded_linear_integration as _has_seeded_linear_integration,
@@ -98,6 +102,10 @@ from volundr.adapters.outbound.memory_secrets import InMemorySecretManager
 from volundr.adapters.outbound.notification_image_fetcher import SessionLookup
 from volundr.adapters.outbound.pg_event_sink import PostgresEventSink
 from volundr.adapters.outbound.pg_message_delivery import PostgresMessageDelivery
+from volundr.adapters.outbound.pg_message_log import (
+    PostgresMessageLog,
+    PostgresMessageLogReader,
+)
 from volundr.adapters.outbound.pg_session_event_log import PostgresSessionEventLog
 from volundr.adapters.outbound.postgres import PostgresSessionRepository
 from volundr.adapters.outbound.postgres_admin_settings import PostgresAdminSettingsRepository
@@ -1680,6 +1688,35 @@ def create_app(
                 )
                 app.state.project_service = project_service
 
+            message_log = None
+            if settings.message_log.enabled:
+                message_log = MessageLog(
+                    PostgresMessageLog(
+                        pool, write_timeout_seconds=settings.message_log.write_timeout_seconds
+                    ),
+                    write_timeout_seconds=settings.message_log.write_timeout_seconds,
+                    max_parallel_writes=settings.message_log.max_parallel_writes,
+                    pause_seconds=settings.message_log.pause_seconds,
+                )
+
+            if settings.message_log.reader_devices:
+                # Served by the Niuu host, which sees the device's own connection.
+                app.state.message_log_page = MessageLogPage(
+                    PostgresMessageLogReader(
+                        pool,
+                        page_entries=settings.message_log.page_entries,
+                        timeout_seconds=settings.message_log.read_timeout_seconds,
+                    ),
+                    TailscaleOwnerDevices(
+                        settings.message_log.reader_devices,
+                        socket_path=settings.message_log.tailscale_socket,
+                        timeout_seconds=settings.message_log.tailscale_timeout_seconds,
+                    ),
+                    log=message_log,
+                    host_name=resolve_tailnet_name(settings),
+                    time_zone=ZoneInfo(settings.message_log.reader_time_zone),
+                )
+
             # Create and include routers
             forge_router = create_router(
                 session_service,
@@ -1727,6 +1764,7 @@ def create_app(
                 # Local brokers always get Forge's address, without which none can claim.
                 brokers_claim_messages=pod_manager.runtime_backend == "process",
                 message_broker_wait_seconds=settings.message_broker_wait_seconds,
+                message_log=message_log,
             )
             app.include_router(forge_router)
             app.include_router(
@@ -2115,6 +2153,8 @@ def create_app(
 
             # Store for access in routes if needed
             app.state.session_service = session_service
+            # The Niuu host's front door logs what never reaches this app's send route.
+            app.state.message_log = message_log
             app.state.stats_service = stats_service
             app.state.token_service = token_service
             app.state.pod_manager = pod_manager
@@ -2338,6 +2378,10 @@ def create_app(
         if speak is not None:
             # Spoken reports taken, repeats and refusals (LEX-3067).
             health["notification_speak"] = asdict(speak)
+        message_log = getattr(app.state, "message_log", None)
+        if message_log is not None:
+            # Messages without an entry since this start, and the time of the last one.
+            health["message_log"] = message_log.health()
         gateway = getattr(app.state, "push_gateway", None)
         if gateway is not None:
             # Passive, silent, rate-downgraded, stream-capped, spoken, held (LEX-3067).

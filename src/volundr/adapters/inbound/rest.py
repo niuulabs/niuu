@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from niuu.adapters.inbound.logged_send import send_logged
 from niuu.adapters.inbound.session_file_stream import (
     IDENTITY_ENCODING,
     body_headers,
@@ -39,6 +40,7 @@ from niuu.domain.broker_contract import BROKER_CONTRACT, contract_state
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
+from niuu.domain.message_log import MessageEntry, SenderProof, keeps_text
 from niuu.domain.message_sender import (
     SENDER_NODE_HEADER,
     SenderError,
@@ -56,6 +58,7 @@ from niuu.domain.presented_files import (
     PRESENTED_FILE_LIVE_CACHE,
     presented_file_safety_headers,
 )
+from niuu.domain.services.message_log import LoggedMessage, MessageLog
 from niuu.domain.services.token_scope import (
     FORGE_NOTIFY_SCOPE,
     FORGE_SESSION_LIFECYCLE_SCOPE,
@@ -210,6 +213,7 @@ from volundr.domain.services import (
 )
 from volundr.domain.services.attachments_index import KINDS as ATTACHMENT_KINDS
 from volundr.domain.services.attachments_index import filter_attachments
+from volundr.domain.services.forge import NoActiveEndpointError
 from volundr.domain.services.forge_session_launch import (
     FORGE_MCP_KEY,
     ForgeMcpGrantChangeRefusedError,
@@ -2664,6 +2668,7 @@ def create_router(
     message_deliveries: MessageDeliveryRepository | None = None,
     brokers_claim_messages: bool = False,
     message_broker_wait_seconds: float = 8.0,
+    message_log: MessageLog | None = None,
 ) -> APIRouter:
     """Create FastAPI router with session, stats, token, repo, and SSE endpoints."""
     router = APIRouter(prefix=prefix)
@@ -5072,11 +5077,30 @@ def create_router(
             raise HTTPException(status_code=400, detail="Invalid request_id")
 
         principal = await extract_principal(request)
-        sender = await _named_sender(
-            request, principal, body.get("sender")
-        ) or sender_for_request_id(req_id)
+        by_session = principal is not None and principal.token_use == FORGE_SESSION_TOKEN_USE
+        unnamed = sender_for_request_id(req_id)
+        if by_session:
+            unnamed = session_sender(session_id=principal.bound_session_id, name="", host="")
+        try:
+            named = await _looked_up(
+                MessageEntry(
+                    session_id, unnamed, "credential" if by_session else "inferred", req_id
+                ),
+                _named_sender(request, principal, body.get("sender")),
+            )
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_403_FORBIDDEN:
+                await _log_refusal(session_id, unnamed, "credential", req_id, exc.status_code)
+            raise
+        proof: SenderProof = "named" if named is not None else "inferred"
         return await _deliver_session_message(
-            request, principal, session_id, content=content, req_id=req_id, sender=sender
+            request,
+            principal,
+            session_id,
+            content=content,
+            req_id=req_id,
+            sender=named or sender_for_request_id(req_id),
+            sender_proof="credential" if by_session else proof,
         )
 
     @router.post(
@@ -5201,6 +5225,7 @@ def create_router(
                 content=record.answer.content,
                 req_id=body.request_id,
                 sender=user_sender(),
+                sender_proof="answer",
             )
         except HTTPException as exc:
             # Recorded but not delivered: the same request_id delivers it again.
@@ -5311,6 +5336,36 @@ def create_router(
         )
         return ws_url, connect_kwargs
 
+    async def _log_refusal(
+        session_id: UUID,
+        sender: dict[str, Any],
+        sender_proof: SenderProof,
+        request_id: str,
+        status_code: int,
+    ) -> None:
+        """An entry without text for a message that was turned away before its delivery."""
+        if message_log is None:
+            return
+        entry = MessageEntry(session_id, sender, sender_proof, request_id)
+        await message_log.message(entry).answered(status_code)
+
+    async def _looked_up[T](entry: MessageEntry, lookup: Awaitable[T]) -> T:
+        """The first lookup for a message; when it breaks, that has an entry or a gap too.
+        A refusal is its caller's to log."""
+        if message_log is None:
+            return await lookup
+        logged = message_log.message(entry)
+        try:
+            return await lookup
+        except HTTPException:
+            raise
+        except asyncio.CancelledError:
+            logged.cancelled()
+            raise
+        except Exception:
+            await logged.failed()
+            raise
+
     async def _deliver_session_message(
         request: Request,
         principal: Principal,
@@ -5319,6 +5374,37 @@ def create_router(
         content: str,
         req_id: str,
         sender: dict[str, Any],
+        sender_proof: SenderProof,
+    ) -> Response:
+        """``_send_to_session``, with an entry in the message log when that is on."""
+        logged = None
+        if message_log is not None:
+            text = content if keeps_text(sender) else None
+            logged = message_log.message(
+                MessageEntry(session_id, sender, sender_proof, req_id, body=text)
+            )
+        return await send_logged(
+            logged,
+            _send_to_session(
+                request,
+                principal,
+                session_id,
+                content=content,
+                req_id=req_id,
+                sender=sender,
+                logged=logged,
+            ),
+        )
+
+    async def _send_to_session(
+        request: Request,
+        principal: Principal,
+        session_id: UUID,
+        *,
+        content: str,
+        req_id: str,
+        sender: dict[str, Any],
+        logged: LoggedMessage | None,
     ) -> Response:
         from websockets.asyncio.client import connect
 
@@ -5395,6 +5481,7 @@ def create_router(
             raise _refusal(status.HTTP_409_CONFLICT, code, detail)
 
         first = True
+        entered = logged is None
         claims = False
         while True:
             # Read again on every pass: a session that was starting may be stopping now.
@@ -5405,7 +5492,12 @@ def create_router(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Session not found: {session_id}",
                 )
-            except ValueError:
+            except ValueError as exc:
+                if logged is not None and first and isinstance(exc, NoActiveEndpointError):
+                    stopped = exc.session
+                    if stopped.owner_id in (None, "", principal.user_id):
+                        logged.describe(session_name=stopped.name, session_owner=stopped.owner_id)
+                        logged.refuse_with_text("no_active_endpoint")
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Session {session_id} has no active endpoint",
@@ -5418,6 +5510,13 @@ def create_router(
             # Only a broker that claims before it dispatches is held by a refusal. A flock
             # session's messages go to its room, which claims nothing.
             claims = brokers_claim_messages and session.workload_type == "session"
+            if logged is not None and not entered:
+                entered = True
+                logged.describe(session_name=session.name, session_owner=session.owner_id)
+                began = loop.time()
+                await logged.leaving()
+                deadline += loop.time() - began  # the entry's time is not the broker's
+                continue  # the session may have begun to stop meanwhile
             if first and message_deliveries is not None:
                 try:
                     await message_deliveries.reopen(session_id, req_id, payload_hash)
@@ -5617,16 +5716,9 @@ def create_router(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="A session sends through POST /sessions/{id}/messages on its own node",
             )
-        target = await forge.get_session(session_id)
-        if target is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Session not found: {session_id}",
-            )
-        refusal = relay_refusal(data.sender, target)
-        if refusal is not None:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=refusal)
         attested = data.sender
+        req_id = data.request_id or str(uuid4())
+        unfit: SenderError | None = None
         try:
             sender = session_sender(
                 session_id=str(attested.session_id),
@@ -5635,7 +5727,25 @@ def create_router(
                 relayed=True,
             )
         except SenderError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            unfit = exc
+            sender = session_sender(session_id=str(attested.session_id), name="", host="")
+        target = await _looked_up(
+            MessageEntry(session_id, sender, "relay", req_id), forge.get_session(session_id)
+        )
+        refusal = None if target is None else relay_refusal(attested, target)
+        if target is None:
+            await _log_refusal(session_id, sender, "relay", req_id, status.HTTP_404_NOT_FOUND)
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+        if refusal is not None:
+            await _log_refusal(session_id, sender, "relay", req_id, status.HTTP_403_FORBIDDEN)
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=refusal)
+        if unfit is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(unfit)
+            ) from unfit
         logger.info(
             "Relayed message from session %s on %s to %s",
             attested.session_id,
@@ -5647,8 +5757,9 @@ def create_router(
             principal,
             session_id,
             content=data.content,
-            req_id=data.request_id or str(uuid4()),
+            req_id=req_id,
             sender=sender,
+            sender_proof="relay",
         )
 
     @router.get(

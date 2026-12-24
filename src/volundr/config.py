@@ -17,6 +17,7 @@ import os
 import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 from pydantic_settings import (
@@ -2169,6 +2170,75 @@ class NotificationStorageWatchConfig(BaseModel):
     )
 
 
+class MessageLogConfig(BaseModel):
+    """One entry per message sent to a session through Forge, and what became of it (P-35).
+
+    A message goes out even when its entry cannot be written. Each such gap is a line in the
+    journal and counted under ``message_log`` in ``/health``.
+    """
+
+    enabled: bool = Field(default=False)
+    write_timeout_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=2.0,
+        description=(
+            "Longest a message waits for its entry, and an answer for its outcome, waiting "
+            "for a connection included. After that the message goes out without an entry."
+        ),
+    )
+    max_parallel_writes: int = Field(
+        default=4,
+        gt=0,
+        le=4,
+        description=(
+            "Database connections the log may hold at once. With one more for reading they "
+            "may be half of database.max_pool_size: sending needs the rest while a table is "
+            "locked."
+        ),
+    )
+    pause_seconds: float = Field(
+        default=60.0,
+        ge=60.0,
+        description=(
+            "After a write ran into write_timeout_seconds, messages go out without an entry "
+            "for this long instead of each waiting; every one is reported as a gap."
+        ),
+    )
+    reader_devices: list[Annotated[str, Field(pattern=r"^[1-9]\d{0,15}:[A-Za-z0-9]{8,64}$")]] = (
+        Field(
+            default_factory=list,
+            description=(
+                "The owner's devices that may read the log at /api/v1/forge/message-log, each as "
+                "<Tailscale user id>:<stable node id>. Without any there is no such page."
+            ),
+        )
+    )
+    reader_time_zone: str = Field(default="UTC", description="In which the page shows times.")
+    page_entries: int = Field(default=50, gt=0, description="Entries on a page; then 'older'.")
+    read_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description="Longest a search takes. After that the page names the days it has searched.",
+    )
+    tailscale_socket: str = Field(
+        default="/var/run/tailscale/tailscaled.sock",
+        description="The local Tailscale daemon, which says whose device is calling.",
+    )
+    tailscale_timeout_seconds: float = Field(
+        default=1.0, gt=0, description="No answer from it by then: nobody may read."
+    )
+
+    @field_validator("reader_time_zone")
+    @classmethod
+    def _time_zone_exists(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError(f"message_log.reader_time_zone: no time zone {value!r}") from exc
+        return value
+
+
 class PresentedFilesConfig(BaseModel):
     """Durable presented files (control-plane F2).
 
@@ -4289,6 +4359,7 @@ class Settings(BaseSettings):
         ),
     )
     conversation_recent_max_bytes: int = Field(default=256 * 1024, ge=4096)
+    message_log: MessageLogConfig = Field(default_factory=MessageLogConfig)
     message_broker_wait_seconds: float = Field(
         default=8.0,
         ge=0,
@@ -4569,6 +4640,20 @@ class Settings(BaseSettings):
                 "or set push.enabled: false"
             )
         return self
+
+    @model_validator(mode="after")
+    def _message_log_leaves_connections(self) -> "Settings":
+        """Sending needs connections of the same pool while the log waits for a locked table."""
+        writers = self.message_log.max_parallel_writes if self.message_log.enabled else 0
+        readers = 1 if self.message_log.reader_devices else 0
+        if 2 * (writers + readers) <= self.database.max_pool_size:
+            return self
+        raise ValueError(
+            f"message_log can hold {writers + readers} connections (max_parallel_writes, and one "
+            "to read), which is more than half of database.max_pool_size "
+            f"({self.database.max_pool_size}): lower max_parallel_writes, raise the pool, or set "
+            "message_log.enabled: false and no reader_devices"
+        )
 
     @model_validator(mode="after")
     def _attachment_timeouts_line_up(self) -> "Settings":

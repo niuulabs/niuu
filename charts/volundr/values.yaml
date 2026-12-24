@@ -1390,6 +1390,25 @@ config:
   # -- Fewest rows a bookmark list reads per query while skipping sessions the reader lost
   # (bounds queries per page, never the page)
   bookmarkListScanBatch: 200
+  # -- One entry per message sent to a session through Forge. A message goes out even when
+  # its entry cannot be written; /health counts those gaps under message_log
+  messageLog:
+    enabled: false
+    # -- Longest a message waits for its entry (seconds)
+    writeTimeoutSeconds: 2.0
+    # -- Database connections the log may hold at once; keep well below the pool's size
+    maxParallelWrites: 4
+    # -- After a time-out, messages go out without an entry for this long (seconds)
+    pauseSeconds: 60.0
+    # -- The owner's devices that may read the log, each "<Tailscale user id>:<stable node id>";
+    # needs the node's Tailscale socket. Empty: no page
+    readerDevices: []
+    # -- Time zone of the page
+    readerTimeZone: UTC
+    # -- Entries on a page
+    pageEntries: 50
+    # -- Longest a search takes (seconds)
+    readTimeoutSeconds: 5.0
   # -- Timeout (seconds) for the runtime-version health probe against a session's runtime
   runtimeHealthTimeoutSeconds: 3.0
   # -- Session downloads, presented files and uploads relayed by Forge (LEX-3349). Bodies

@@ -117,11 +117,11 @@ class Broker:
 
 
 class Forge:
-    def __init__(self) -> None:
+    def __init__(self, *, deliveries=None, message_log=None) -> None:
         self.port = _free_port()
         self.sessions = InMemorySessionRepository()
         self.pods = MockPodManager()
-        self.deliveries = InMemoryMessageDeliveries()
+        self.deliveries = deliveries or InMemoryMessageDeliveries()
         self.registry = SkuldPortRegistry(dev_identity=True)
         service = SessionService(self.sessions, self.pods)
         self.app = FastAPI()
@@ -132,6 +132,7 @@ class Forge:
                 message_deliveries=self.deliveries,
                 brokers_claim_messages=True,
                 message_broker_wait_seconds=WAIT_SECONDS,
+                message_log=message_log,
             )
         )
         register_session_proxy_routes(self.app, self.registry)

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -12,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import (
@@ -60,6 +62,7 @@ from niuu.adapters.inbound.forge_notification_feed import (
     merge_newest,
 )
 from niuu.adapters.inbound.forge_session_stream import merge_events, remote_events
+from niuu.adapters.inbound.logged_send import send_logged
 from niuu.adapters.inbound.remote_urls import (
     build_remote_url,
 )
@@ -105,7 +108,13 @@ from niuu.domain.bookmark_cursor import (
     encode_reader,
 )
 from niuu.domain.guild_membership import GuildInstance, GuildMembership
-from niuu.domain.message_sender import SENDER_NODE_HEADER
+from niuu.domain.message_log import MessageEntry, SenderProof, keeps_text
+from niuu.domain.message_sender import (
+    SENDER_NODE_HEADER,
+    parse_claimed_sender,
+    sender_for_request_id,
+    session_sender,
+)
 from niuu.domain.models import InstanceKind, Principal, RegisteredInstance
 from niuu.domain.notifications import (
     notification_attachment_url,
@@ -124,6 +133,7 @@ from niuu.domain.presented_files import (
 )
 from niuu.domain.services.forge_session_policy import policy_refusal
 from niuu.domain.services.instances import InstanceService
+from niuu.domain.services.message_log import LoggedMessage, MessageLog
 from niuu.domain.services.token_scope import FORGE_SESSION_TOKEN_USE
 from niuu.domain.session_icon import ICON_MAX_INPUT_BYTES, ICON_MEDIA_TYPE
 from niuu.domain.session_owners import SessionOwners
@@ -856,6 +866,61 @@ async def _request_remote(
             **request_kwargs,
         )
     return response
+
+
+#: What the send route accepts as a request id.
+_MESSAGE_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
+
+
+def _message_log_entry(
+    principal: Principal, session_id: str, body: dict[str, Any], *, relayed: bool
+) -> MessageEntry | None:
+    """The message as the front door sees it; ``None`` when no send route would take it."""
+    content, request_id = body.get("content"), body["request_id"]
+    if not isinstance(content, str) or not content.strip():
+        return None
+    if not isinstance(request_id, str) or not _MESSAGE_REQUEST_ID.fullmatch(request_id):
+        return None
+    claimed = body.get("sender")
+    proof: SenderProof = "inferred" if claimed is None else "named"
+    try:
+        if relayed:
+            proof = "relay"
+            sender = _attested_sender(claimed, relayed=True)
+        elif _is_session_principal(principal):
+            proof = "credential"
+            sender = _attested_sender({"session_id": principal.bound_session_id})
+        elif claimed is None:
+            sender = sender_for_request_id(request_id)
+        else:
+            sender = parse_claimed_sender(claimed)
+        target = UUID(session_id)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return MessageEntry(
+        target, sender, proof, request_id, body=content if keeps_text(sender) else None
+    )
+
+
+def _json_or_none(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except (ValueError, RecursionError):
+        return None
+
+
+def _passed_on(logged: LoggedMessage | None) -> contextlib.AbstractContextManager[None]:
+    """Around a request that may stay in this process: its send route then has the entry."""
+    return contextlib.nullcontext() if logged is None else logged.passed_on()
+
+
+def _attested_sender(attested: dict[str, Any], *, relayed: bool = False) -> dict[str, Any]:
+    return session_sender(
+        session_id=str(UUID(attested["session_id"])),
+        name=attested.get("session_name") or "",
+        host=attested.get("instance_name") or "",
+        relayed=relayed,
+    )
 
 
 async def _request_embedded(
@@ -5459,8 +5524,41 @@ def create_volundr_router(
             status_code=response.status_code,
         )
 
+    def _logged_message(
+        principal: Principal, session_id: str, body: dict[str, Any], *, relayed: bool = False
+    ) -> tuple[LoggedMessage | None, dict[str, Any]]:
+        """The entry for a message at this door, and the body with a request id of its own.
+
+        Every place the message passes then speaks of it by the same id. Nothing changes
+        while the log is off.
+        """
+        log: MessageLog | None = getattr(
+            getattr(embedded_forge_app, "state", None), "message_log", None
+        )
+        if log is None:
+            return None, body
+        body = {**body, "request_id": body.get("request_id") or str(uuid4())}
+        entry = _message_log_entry(principal, session_id, body, relayed=relayed)
+        if entry is None:
+            return None, body
+        return log.relayed_message(entry) if relayed else log.message(entry), body
+
+    async def _leaving(
+        logged: LoggedMessage | None, session_host: str, session: object = None
+    ) -> None:
+        """Just before a message goes to another machine."""
+        if logged is None:
+            return
+        name = session.get("name") if isinstance(session, dict) else None
+        logged.describe(session_host=session_host, session_name=name)
+        await logged.leaving()
+
     async def _relay_session_message(
-        request: Request, principal: Principal, session_id: str, body: dict[str, Any]
+        request: Request,
+        principal: Principal,
+        session_id: str,
+        body: dict[str, Any],
+        logged: LoggedMessage | None,
     ) -> JSONResponse:
         """A session's message to a session on another node (LEX-1710).
 
@@ -5469,10 +5567,11 @@ def create_volundr_router(
         allows it only for the sender's parent or project. A target no node of this
         Guild knows goes to the Guild this host belongs to (``guild.url``).
         """
-        relay_body = {
-            "content": body.get("content", ""),
-            "sender": await _sender_attestation(request, principal),
-        }
+        attested = await _sender_attestation(request, principal)
+        if logged is not None:
+            with contextlib.suppress(ValueError):  # a name the other node will refuse
+                logged.describe(sender=_attested_sender(attested))
+        relay_body = {"content": body.get("content", ""), "sender": attested}
         if body.get("request_id"):
             relay_body["request_id"] = body["request_id"]
         path = f"/sessions/{session_id}/messages/relayed"
@@ -5515,6 +5614,8 @@ def create_volundr_router(
                 )
             if probe.status_code != status.HTTP_200_OK:
                 continue
+            if logged is not None:
+                await _leaving(logged, instance.name, _json_or_none(probe))
             response = await _request_remote(
                 instance,
                 request,
@@ -5531,6 +5632,7 @@ def create_volundr_router(
                 f"Session not found: {session_id} (not on this node, and this host belongs "
                 "to no Guild: set guild.url to reach sessions on other nodes)",
             )
+        await _leaving(logged, guild_membership.guild_url)
         try:
             async with httpx.AsyncClient(timeout=RELAY_TIMEOUT_SECONDS) as client:
                 response = await client.post(
@@ -5564,19 +5666,34 @@ def create_volundr_router(
                 status.HTTP_403_FORBIDDEN,
                 "A session sends through POST /sessions/{id}/messages on its own node",
             )
-        instance, _ = await _find_session_owner(
+        logged, body = _logged_message(principal, session_id, body, relayed=True)
+        return await send_logged(
+            logged, _pass_relay_on(request, session_id, body, principal, logged)
+        )
+
+    async def _pass_relay_on(
+        request: Request,
+        session_id: str,
+        body: dict[str, Any],
+        principal: Principal,
+        logged: LoggedMessage | None,
+    ) -> Response:
+        instance, target = await _find_session_owner(
             service, principal, request, session_id, embedded_app=embedded_forge_app
         )
-        response = await _request_remote(
-            instance,
-            request,
-            method="POST",
-            path=f"/sessions/{session_id}/messages/relayed",
-            json_body=body,
-            embedded_app=embedded_forge_app,
-            node_relay=not _uses_embedded_transport(instance),
-            timeout=RELAY_TIMEOUT_SECONDS,
-        )
+        if not _uses_embedded_transport(instance):
+            await _leaving(logged, instance.name, target)
+        with _passed_on(logged):
+            response = await _request_remote(
+                instance,
+                request,
+                method="POST",
+                path=f"/sessions/{session_id}/messages/relayed",
+                json_body=body,
+                embedded_app=embedded_forge_app,
+                node_relay=not _uses_embedded_transport(instance),
+                timeout=RELAY_TIMEOUT_SECONDS,
+            )
         return _relay_answer(response, session_id)
 
     @router.post("/sessions/{session_id}/messages")
@@ -5586,6 +5703,19 @@ def create_volundr_router(
         body: dict[str, Any] = Body(default_factory=dict),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
+        logged, body = _logged_message(principal, session_id, body)
+        return await send_logged(
+            logged, _send_message(request, session_id, body, principal, logged)
+        )
+
+    async def _send_message(
+        request: Request,
+        session_id: str,
+        body: dict[str, Any],
+        principal: Principal,
+        logged: LoggedMessage | None,
+    ) -> Response:
+        """Send it to the session's node. ``logged`` when the message log is on."""
         if _is_session_principal(principal) and not request.query_params.get("instance_id"):
             local = await _local_session_instance(service, principal, request)
             probe = await _request_remote(
@@ -5597,7 +5727,7 @@ def create_volundr_router(
                 timeout=5.0,
             )
             if probe.status_code == status.HTTP_404_NOT_FOUND:
-                return await _relay_session_message(request, principal, session_id, body)
+                return await _relay_session_message(request, principal, session_id, body, logged)
         elif _is_session_principal(principal):
             try:
                 selected = await _resolve_target_instance(
@@ -5608,28 +5738,33 @@ def create_volundr_router(
                 # the Guild this host belongs to knows it (LEX-1738).
                 if exc.status_code != status.HTTP_404_NOT_FOUND or guild_membership is None:
                     raise
-                return await _relay_session_message(request, principal, session_id, body)
+                return await _relay_session_message(request, principal, session_id, body, logged)
             if not _uses_embedded_transport(selected):
-                return await _relay_session_message(request, principal, session_id, body)
-        instance, _ = await _find_session_owner(
+                return await _relay_session_message(request, principal, session_id, body, logged)
+        instance, target = await _find_session_owner(
             service,
             principal,
             request,
             session_id,
             embedded_app=embedded_forge_app,
         )
-        response = await _request_remote(
-            instance,
-            request,
-            method="POST",
-            path=f"/sessions/{session_id}/messages",
-            json_body=body,
-            # The in-process Forge records a sending session's node from this (LEX-1910).
-            extra_headers=(
-                {SENDER_NODE_HEADER: instance.name} if _uses_embedded_transport(instance) else None
-            ),
-            embedded_app=embedded_forge_app,
-        )
+        if not _uses_embedded_transport(instance):
+            await _leaving(logged, instance.name, target)
+        with _passed_on(logged):
+            response = await _request_remote(
+                instance,
+                request,
+                method="POST",
+                path=f"/sessions/{session_id}/messages",
+                json_body=body,
+                # The in-process Forge records a sending session's node from this (LEX-1910).
+                extra_headers=(
+                    {SENDER_NODE_HEADER: instance.name}
+                    if _uses_embedded_transport(instance)
+                    else None
+                ),
+                embedded_app=embedded_forge_app,
+            )
         _ensure_message_delivered(response)
         payload = response.json()
         return JSONResponse(
