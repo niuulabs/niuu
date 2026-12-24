@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
+from niuu.domain.credential_names import CredentialName
 from volundr.adapters.inbound.auth import extract_principal
 from volundr.adapters.outbound.codex_credential_broker import CodexCredentialBrokerError
 from volundr.domain.models import Principal
@@ -12,7 +13,9 @@ from volundr.domain.ports import CodexCredentialBrokerPort
 
 
 class CodexTokenRequest(BaseModel):
-    credential_name: str = Field(default="codex-credentials", min_length=1, max_length=253)
+    credential_name: CredentialName = Field(
+        default="codex-credentials", min_length=1, max_length=253
+    )
     credential_field: str = Field(default="auth.json", min_length=1, max_length=253)
     force_refresh: bool = False
     previous_access_token_sha256: str = Field(default="", max_length=64)

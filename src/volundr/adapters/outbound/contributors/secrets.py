@@ -276,7 +276,10 @@ class SecretInjectionContributor(SessionContributor):
             ):
                 file_mappings[git_token_path(conn.id)] = "token"
 
-            if env_mappings or file_mappings or provider is None:
+            # A connection with no credential (a model server, say) has nothing to
+            # inject. One that declares targets but names none is refused below.
+            names_credential = provider is None and bool(conn.credential_name)
+            if env_mappings or file_mappings or names_credential:
                 mappings.append(
                     CredentialMapping(
                         credential_name=conn.credential_name,

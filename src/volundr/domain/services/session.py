@@ -456,6 +456,20 @@ class SessionService:
             provider.name,
         )
 
+    async def require_access(
+        self, session_id: UUID, principal: Principal | None, action: str
+    ) -> None:
+        """``_check_access`` by id, on the stored row (no pod reconcile).
+
+        Raises:
+            SessionNotFoundError: No such session.
+            SessionAccessDeniedError: The principal lacks permission.
+        """
+        session = await self._repository.get(session_id)
+        if session is None:
+            raise SessionNotFoundError(session_id)
+        await self._check_access(session, principal, action)
+
     async def _check_access(
         self,
         session: Session,

@@ -22,6 +22,7 @@ from niuu.adapters.postgres_integration_usage import PostgresIntegrationUsageLog
 from niuu.adapters.postgres_integrations import PostgresIntegrationRepository
 from niuu.cap_telemetry import health_counts
 from niuu.cors import apply_cors_middleware
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.models import Principal
 from niuu.mesh.attestation import MeshSigner
 from niuu.mesh.platform_events import SigningBus
@@ -813,6 +814,7 @@ def create_app(
                 pool=pool,
                 member_projects=TeamProjects(volundr_factory, guild_registry_client),
                 usage_log=integration_stores.usage_log,
+                adapters=ConnectionAdapters(settings.shared_integrations.adapters),
             )
 
             # Seed Linear integration from config so the tracker factory
@@ -1582,7 +1584,11 @@ def create_app(
             app.dependency_overrides[resolve_llm] = _resolve_llm
 
             # Wire notification service
-            channel_factory = NotificationChannelFactory(integration_repo, credential_store)
+            channel_factory = NotificationChannelFactory(
+                integration_repo,
+                credential_store,
+                adapters=ConnectionAdapters(settings.shared_integrations.adapters),
+            )
             app.state.channel_factory = channel_factory
 
             subscription_channels = SubscriptionChannelResolver(notification_sub_repo)

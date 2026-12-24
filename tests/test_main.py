@@ -744,7 +744,7 @@ class TestLifespan:
             yield mock_pool
 
         settings = Settings()
-        settings.integrations.seed_connections = [{"owner_id": "u1"}]
+        settings.integrations.seed_connections = [MagicMock(adapter="")]
         settings.linear.enabled = True
         settings.linear.api_key = "lin-test"
         settings.telegram_ingress.enabled = False

@@ -1159,8 +1159,9 @@ mount sink secrets with `extraEnv`. `GET /api/v1/forge/feature-flags` reports
 The shared sink port is `niuu.ports.notifications.NotificationSink`. A custom sink
 implements `name` and `async send(OutboundNotification) -> DeliveryResult`, and raises
 `NotificationDeliveryError(retryable=…)` on failure. It can then be named in
-`notifications.sinks`, or stored as the adapter of a messaging integration whose slug is
-not in `integration_sinks`.
+`notifications.sinks`, or mapped to an integration slug in
+`notifications.integration_sinks`. A messaging connection may also store it as its adapter,
+but only when the integration catalog declares that class.
 
 ## Storage
 

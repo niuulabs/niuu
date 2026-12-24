@@ -12,6 +12,14 @@ from fastapi.testclient import TestClient
 
 from volundr.adapters.inbound.rest_local_git import create_local_git_router
 from volundr.domain.ports import GitWorkspacePort, SessionRepository
+from volundr.domain.services.session import SessionService
+
+
+def _permitting_session_service() -> MagicMock:
+    """Access is covered by test_rest_session_access; these tests are about git."""
+    service = MagicMock(spec=SessionService)
+    service.require_access = AsyncMock()
+    return service
 
 
 def _make_session(session_id=None):
@@ -65,6 +73,7 @@ def _make_client(
         mock_git_workspace,
         session_repository=mock_session_repo,
         sessions_base=sessions_base,
+        session_service=_permitting_session_service(),
     )
     app.include_router(router)
     return TestClient(app)

@@ -26,6 +26,7 @@ from identity.models import (  # noqa: F401
     UserStatus,
 )
 from niuu.domain import models as shared_models
+from niuu.domain.credential_names import require_credential_name
 from niuu.domain.services.forge_session_token import IssuedForgeSessionToken
 from tracker.models import ProjectMapping, TrackerConnectionStatus, TrackerIssue  # noqa: F401
 from volundr.domain.projects import SessionCoordination
@@ -1608,6 +1609,7 @@ class CredentialMapping:
     provider: dict | None = None
 
     def __post_init__(self) -> None:
+        require_credential_name(self.credential_name)
         if not isinstance(self.env_mappings, dict):
             object.__setattr__(self, "env_mappings", dict(self.env_mappings))
         if not isinstance(self.file_mappings, dict):
