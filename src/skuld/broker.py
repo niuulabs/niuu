@@ -257,6 +257,15 @@ PROJECTED_STATE_READS: tuple[tuple[frozenset[str], frozenset[str], str], ...] = 
 )
 
 
+def _latest_peer_message(frame) -> str | None:
+    """A peer message is logged whole at every state change; only its latest state matters."""
+    if frame.kind != PEER_MESSAGE_FRAME:
+        return None
+    envelope = frame.payload.get("envelope")
+    message_id = envelope.get("message_id") if isinstance(envelope, dict) else None
+    return message_id if isinstance(message_id, str) and message_id else None
+
+
 def _sanitize_log(value: object) -> str:
     """Sanitize a value for safe log output (prevent log injection)."""
     return str(value).replace("\n", "\\n").replace("\r", "\\r")
@@ -5084,6 +5093,7 @@ class Broker(
             path=path,
             kinds=RUNTIME_STATE_FRAME_KINDS,
             head=head,
+            latest_by=_latest_peer_message,
             **budget,
         )
         for kinds, payload_keys, what in PROJECTED_STATE_READS:
