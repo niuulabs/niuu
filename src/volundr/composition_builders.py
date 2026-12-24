@@ -618,6 +618,19 @@ def create_project_team_service(
     return teams
 
 
+def project_identity(settings: Settings, guild_membership: GuildMembership | None) -> str:
+    """The name this Forge is configured to use in project links.
+
+    ``projects.instance_id``, else its instance id in its Guild (the id its sessions are
+    already stamped with); empty when neither is configured.
+    """
+    if settings.projects.instance_id:
+        return settings.projects.instance_id
+    if guild_membership is None or guild_membership.instance is None:
+        return ""
+    return guild_membership.instance.id
+
+
 def _create_codex_credential_broker(
     settings: Settings,
     *,

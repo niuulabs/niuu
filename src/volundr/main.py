@@ -212,6 +212,7 @@ from volundr.composition_builders import (  # noqa: F401
     create_project_team_service,
     create_session_voice_service,
     integration_database_pool,
+    project_identity,
     require_memory_credentials,
     require_presented_file_uploads,
     with_oauth_device_runner,
@@ -2085,11 +2086,13 @@ def create_app(
                     raise TypeError("Project repository adapter must implement ProjectRepository")
                 if not isinstance(project_workspace, ProjectWorkspace):
                     raise TypeError("Project workspace adapter must implement ProjectWorkspace")
+                configured_identity = project_identity(settings, guild_membership)
                 project_service = ProjectService(
                     project_repository,
                     project_workspace,
                     session_service,
-                    instance_id=project_config.instance_id or settings.server_public_host,
+                    instance_id=configured_identity or settings.server_public_host,
+                    former_instance_id=settings.server_public_host if configured_identity else "",
                     members=project_member_repository,
                     users=user_repository,
                 )
@@ -2528,7 +2531,7 @@ def create_app(
                     InstanceIdentity(
                         host=resolve_host(settings),
                         tailnet_name=resolve_tailnet_name(settings),
-                        instance_id=settings.projects.instance_id,
+                        instance_id=project_identity(settings, guild_membership),
                     )
                 )
             )

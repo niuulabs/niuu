@@ -79,6 +79,17 @@ A session joins a project through `coordination` on create (or
 | `objective` | The assignment text in the project briefing |
 | `context_revision` | Optional guard against launching on stale context |
 
+A parent may run on another Forge: name it by its Guild instance id and create
+or assign through the Guild. The link stores the parent Forge's **project
+name**, and a Forge reads a parent under its own name as one of its own
+sessions, so each Forge of a Guild needs its own. A Forge's project name is
+`projects.instance_id`, else `guild.instanceId`, else `server_public_host`
+(which is only unique on its own). Two Forges with the same name are refused
+with 409.
+
+A session's own credential stays on its Forge, so its Forge MCP tools neither
+list nor create sessions on another one (see `docs/operator/forge-mcp.md`).
+
 `dispatch_id` on create makes a launch idempotent: the same caller-saved id
 always maps to the same session, across dropped responses, restarts and
 replicas. Workflow runs use the same nesting: a run's members sit under the
