@@ -28,6 +28,8 @@ from niuu.forge_mcp import (
     ForgeMcpLimits,
     ForgeMcpNotifyMode,
     ForgeMcpToolbox,
+    MachineListing,
+    SessionListing,
     ToolResult,
     UnknownToolError,
 )
@@ -86,6 +88,10 @@ class FakeClient(ForgeClient):
         if self.sessions is not None:
             return self.sessions
         return [_session(str(uuid.uuid4())) for _ in range(5)]
+
+    async def list_machines(self):
+        self._record("list_machines", None)
+        return MachineListing([{"instance_id": "i-1", "machines": []}])
 
     async def get_session(self, session_id, *, instance_id):
         self._record("get_session", (session_id, instance_id))
@@ -363,6 +369,7 @@ class TestToolList:
         assert [tool["name"] for tool in tools] == list(TOOL_NAMES)
         assert set(TOOL_NAMES) == {
             "environment",
+            "list_machines",
             "notify",
             "report_artifact",
             "request_secret",
@@ -2564,3 +2571,41 @@ class TestATeamsConversationIsShownInItsRoom:
         await toolbox.call("mesh_send", {"peer": "p-1", "content": "hello"})
 
         assert host.room_posts == []
+
+
+class TestForgesThatCannotBeAsked:
+    """A listing missing a Forge says so; it is never passed off as complete."""
+
+    @staticmethod
+    def _without(client: FakeClient, *names: str) -> None:
+        async def listing(params):
+            return SessionListing(await client.list_sessions(params), names)
+
+        client.list_sessions_listing = listing
+
+    async def test_list_sessions_names_them(self) -> None:
+        toolbox, client, _ = _toolbox()
+        self._without(client, "edge (instance_id i-2): could not be reached")
+
+        result = await toolbox.call("list_sessions", {})
+
+        assert result.structured["unavailable_instances"] == [
+            "edge (instance_id i-2): could not be reached"
+        ]
+        assert "incomplete" in result.structured["note"]
+
+    async def test_an_unknown_name_names_them_too(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.MESSAGE)
+        client.sessions = []
+        self._without(client, "edge (instance_id i-2): could not be reached")
+
+        result = await toolbox.call("send_message", {"to": "ghost", "content": "hello"})
+
+        assert result.is_error and "could not be asked: edge" in result.text
+
+    async def test_a_complete_listing_says_nothing(self) -> None:
+        toolbox, _, _ = _toolbox()
+
+        result = await toolbox.call("list_sessions", {})
+
+        assert "unavailable_instances" not in result.structured

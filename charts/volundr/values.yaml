@@ -1177,6 +1177,20 @@ guild:
   instanceName: ""
   # -- This Forge's instance slug in that Guild (required with url)
   instanceSlug: ""
+  # -- Requests between the Guild's Forges on behalf of their sessions
+  # (docs/operator/forge-peering.md). This changes how Forges authenticate each other.
+  peering:
+    # -- Sign requests for this Forge's sessions and accept other Forges' signed requests.
+    # Needs url, instanceId, instanceName, instanceSlug and a credential store that can
+    # keep this Forge's signing key (owner "forge").
+    enabled: false
+    # -- Refuse a signed request whose timestamp differs more than this from this host's clock.
+    signatureMaxAgeSeconds: 30
+    # -- How long one request to another Forge, through the Guild, may take.
+    requestTimeoutSeconds: 60
+    # -- How long a Guild-wide listing or session search waits for each other Forge before
+    # naming it unavailable. Keep it below the Forge MCP's request timeout (20 s).
+    discoveryTimeoutSeconds: 10
 
 # Memory a project owns (see docs/operator/project-memory.md). Its mounts are resolved
 # against a Mimir registry when they are added and at every launch.

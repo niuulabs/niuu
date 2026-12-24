@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from niuu.adapters.inbound.auth import extract_principal
 from niuu.domain.models import InstanceKind, Principal, RegisteredInstance, RegisteredNode
+from niuu.domain.node_auth import NODE_ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER
 from niuu.domain.services.guild_join import (
     GuildJoinAccessError,
     GuildJoinError,
@@ -35,11 +36,6 @@ from niuu.domain.services.guild_join import (
 )
 from niuu.domain.services.token_scope import NODE_JOIN_SCOPE, require_scope
 from niuu.ports.node_verifier import NodeSignatureError, RegisteredNodeVerifier
-
-#: Signature-carrying request headers a joined node must send.
-NODE_ID_HEADER = "x-niuu-node-id"
-TIMESTAMP_HEADER = "x-niuu-timestamp"
-SIGNATURE_HEADER = "x-niuu-signature"
 
 #: Same uniform message the verifier itself uses — an unknown/malformed node
 #: id must be indistinguishable from a bad signature.

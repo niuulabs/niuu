@@ -8,6 +8,13 @@ routes that must stay JWT-gated. tests/test_charts pins the regex to
 volundr.domain.guest_credentials.METADATA_CREDENTIALS_PATH.
 */ -}}
 {{- $guestMetadataPath := "^/api/v1/internal/compute/metadata/credentials$" }}
+{{- /*
+Cross-Forge requests (niuu.domain.forge_peering): another Forge's request carries an
+Ed25519 signature instead of a JWT, verified inside the route, and the public half of this
+Forge's key is not a secret. Exactly these two routes and methods. tests/test_charts pins
+both to the paths in niuu.domain.forge_peering.
+*/ -}}
+{{- $peerRoutes := list (dict "method" "POST" "regex" "^/api/v1/forge/peer/requests$") (dict "method" "GET" "regex" "^/api/v1/forge/peer/key$") }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -88,6 +95,24 @@ data:
                                 envoy.filters.http.ext_authz:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
+                            {{- end }}
+                            {{- if .Values.guild.peering.enabled }}
+                            {{- range $peerRoutes }}
+                            - match:
+                                safe_regex:
+                                  google_re2: {}
+                                  regex: {{ .regex | quote }}
+                                headers:
+                                  - name: ":method"
+                                    exact_match: {{ .method | quote }}
+                              route:
+                                cluster: local_service
+                                timeout: {{ $.Values.envoy.upstreamTimeout }}
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
+                            {{- end }}
                             {{- end }}
                             - match:
                                 prefix: "/"
@@ -193,6 +218,17 @@ data:
                                 headers:
                                   - name: ":method"
                                     exact_match: "POST"
+                            {{- end }}
+                            {{- if .Values.guild.peering.enabled }}
+                            {{- range $peerRoutes }}
+                            - match:
+                                safe_regex:
+                                  google_re2: {}
+                                  regex: {{ .regex | quote }}
+                                headers:
+                                  - name: ":method"
+                                    exact_match: {{ .method | quote }}
+                            {{- end }}
                             {{- end }}
                             - match:
                                 prefix: "/"

@@ -254,9 +254,11 @@ class ForgeService:
             role=coordination.role if coordination is not None else None,
         )
         mcp_servers = getattr(data, "mcp_servers", None)
+        placement = getattr(data, "workload_config", None) or {}
         if isinstance(mcp_servers, list) and mcp_servers:
             self._session_service.check_mcp_servers(mcp_servers)
-            self._session_service.with_mcp_server_hosts(mcp_servers, data.workload_config or {})
+            placement = self._session_service.with_mcp_server_hosts(mcp_servers, placement)
+        self._session_service.require_host_placement(placement)
         hosted_by = getattr(data, "hosted_by", None)
         if isinstance(hosted_by, UUID):
             await self._require_open_unit(hosted_by, data, principal)
@@ -281,6 +283,17 @@ class ForgeService:
         # No slot, no record: a session created only to fail would sit in the
         # list as an error the person did not ask for.
         await self._session_service.ensure_capacity()
+        if existing is None and data.resource_config:
+            unit_id = getattr(data, "hosted_by", None)
+            if isinstance(unit_id, UUID):
+                await self._session_service.ensure_member_size(unit_id, dict(data.resource_config))
+            else:
+                await self._session_service.ensure_launch_size(
+                    model=data.model,
+                    workload_config=without_resolved_connections(data.workload_config or {}),
+                    mcp_servers=list(getattr(data, "mcp_servers", None) or []),
+                    resource_config=dict(data.resource_config),
+                )
         session = existing or await self._session_service.create_session(
             name=data.name,
             model=data.model,
@@ -1100,6 +1113,10 @@ class ForgeService:
     async def get_broker_target(self, session: Session) -> SessionProxyTarget | None:
         """The broker target Forge dials for ``session``; None means its chat endpoint."""
         return await self._session_service.broker_target(session)
+
+    async def get_server_broker_target(self, session: Session) -> SessionProxyTarget | None:
+        """The in-cluster broker target for work with no user credential to present."""
+        return await self._session_service.server_broker_target(session)
 
     async def get_transcript(self, session_id: UUID, *, tail_turns: int = 0) -> dict:
         """The persisted transcript; ``tail_turns > 0`` lets the durable rebuild read only

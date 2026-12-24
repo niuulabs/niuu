@@ -20,9 +20,11 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from niuu.adapters.inbound.auth import vouched_session
 from niuu.cap_telemetry import record_degraded
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.credential_names import CredentialName
+from niuu.domain.forge_peering import VouchedSession
 from niuu.domain.guild_membership import GuildMembership
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
@@ -98,6 +100,7 @@ from volundr.domain.execution_catalog import (
     ExecutionCatalogNotFoundError,
     ExecutionPlanMismatchError,
     ExecutionSelectionError,
+    HostPlacementError,
 )
 from volundr.domain.history_import import (
     HistoryImportConflictError,
@@ -299,6 +302,8 @@ def _execution_catalog_http_error(
     exc: ExecutionCatalogError | ExecutionSelectionError,
 ) -> HTTPException:
     """Map only explicit execution-catalog failures to stable public responses."""
+    if isinstance(exc, HostPlacementError):
+        return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
     if isinstance(exc, (ExecutionSelectionError, ExecutionCatalogNotFoundError)):
         return HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -2751,15 +2756,20 @@ def create_router(
         )
 
     async def _broker_request(
-        session: Session, base_url: str, *path_segments: str
+        session: Session, base_url: str, *path_segments: str, in_cluster: bool = False
     ) -> tuple[str, dict[str, str]]:
         """The URL and routing headers that reach ``path_segments`` on the session's broker.
 
         A pod manager that names its broker target (VM sessions, whose chat endpoint is
         Forge's own session proxy) is dialled there; every other session is reached at
-        its chat endpoint ``base_url``.
+        its chat endpoint ``base_url``. ``in_cluster`` is for a read with no user
+        credential to present at that endpoint (a session on another Forge).
         """
-        target = await forge.get_broker_target(session)
+        target = await (
+            forge.get_server_broker_target(session)
+            if in_cluster
+            else forge.get_broker_target(session)
+        )
         if target is not None:
             return broker_target_request(target, *path_segments)
         return _http_proxy_target(_session_proxy_url(base_url, *path_segments))
@@ -2811,6 +2821,10 @@ def create_router(
         from volundr.adapters.inbound.auth import extract_principal
 
         principal = await extract_principal(request)
+        if vouched_session(request) is not None:
+            # Another Forge's word about its session never creates a user here or
+            # changes their tenant role; only their own sign-in does.
+            return principal
 
         from niuu.ports.identity import UserProvisioningError
 
@@ -3515,6 +3529,15 @@ def create_router(
         """
         principal = await _optional_principal(request)
         require_own_target(guild_membership, data)
+        vouched = vouched_session(request)
+        snapshot = vouched.launch.project if vouched and vouched.launch else None
+        if (
+            snapshot is not None
+            and project_service is not None
+            and data.coordination is not None
+            and str(data.coordination.project_id) == snapshot.id
+        ):
+            await project_result(project_service.hold_copy(snapshot, principal))
         if project_team_service is not None and data.coordination is not None:
             # On a copy of the project, the launch sees the team as its home has it. Only a
             # person's own login can ask the Guild for that.
@@ -5132,7 +5155,9 @@ def create_router(
         # Verify the caller owns this session
         principal = await extract_principal(request)
         session = await _message_target(session_id, principal)
-        frame = await _message_frame(principal, session, content, req_id, body)
+        frame = await _message_frame(
+            principal, session, content, req_id, body, vouched=vouched_session(request)
+        )
         return await _deliver_session_frame(request, session_id, session, req_id, frame)
 
     async def _message_target(session_id: UUID, principal: Principal) -> Session:
@@ -5170,12 +5195,15 @@ def create_router(
         content: str,
         req_id: str,
         body: dict,
+        *,
+        vouched: VouchedSession | None = None,
     ) -> dict[str, Any]:
         """The WebSocket frame for a message: an envelope from a session, a user turn otherwise.
 
         A session caller's envelope is stamped here from its verified credential and the
         live session row; the sender is never read from the body. A person keeps the plain
-        user turn.
+        user turn. For a session on another Forge (``vouched``) the sender is what that
+        Forge signed.
         """
         if principal.token_use != FORGE_SESSION_TOKEN_USE:
             if "peer" in body:
@@ -5198,12 +5226,21 @@ def create_router(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="A session credential names the session it is bound to",
             )
-        caller = await forge.get_session(UUID(principal.bound_session_id))
-        if caller is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Calling session not found: {principal.bound_session_id}",
+        if vouched is not None:
+            caller_address = PeerAddress(
+                kind=PeerKind.SESSION,
+                id=vouched.claim.session_id,
+                name=vouched.claim.session_name,
+                node=vouched.forge_name,
             )
+        else:
+            caller = await forge.get_session(UUID(principal.bound_session_id))
+            if caller is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Calling session not found: {principal.bound_session_id}",
+                )
+            caller_address = _session_address(caller)
         in_reply_to = body.get("in_reply_to") or ""
         urgent = body.get("urgent", False)
         if not isinstance(in_reply_to, str) or not isinstance(urgent, bool):
@@ -5211,7 +5248,6 @@ def create_router(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="in_reply_to must be a string and urgent true or false",
             )
-        caller_address = _session_address(caller)
         recipient = _session_address(session)
         try:
             if "peer" in body:
@@ -5283,8 +5319,14 @@ def create_router(
         auth = request.headers.get("authorization", "")
         if auth.startswith("Bearer ") and auth.removeprefix("Bearer ").strip():
             headers["Authorization"] = auth
+        # A sender on another Forge brings no bearer to present at a public chat endpoint:
+        # reach the broker inside the cluster, as Forge's own background work does.
         try:
-            target = await forge.get_broker_target(session)
+            target = await (
+                forge.get_server_broker_target(session)
+                if vouched_session(request) is not None
+                else forge.get_broker_target(session)
+            )
         except ValueError as e:
             await _unreachable(e)
         if target is not None:
@@ -5867,9 +5909,12 @@ def create_router(
                     headers["Authorization"] = auth
 
                 t_fetch = time.perf_counter()
+                vouched = vouched_session(request) is not None
                 proxy_url, routing_headers = await _broker_request(
-                    live_session, base_url, "api", "conversation", "history"
+                    live_session, base_url, "api", "conversation", "history", in_cluster=vouched
                 )
+                if vouched:
+                    routing_headers[ROOM_ROLE_HEADER] = "owner"
                 headers.update(routing_headers)
                 # WEDGE GRACE (2026-07-12): a huge session's broker can stall for seconds
                 # mid-append (it synchronously rewrites its whole conversation snapshot — a

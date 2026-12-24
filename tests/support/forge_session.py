@@ -135,6 +135,7 @@ class ForgeApp:
     tokens: ForgeSessionTokenService
     log: InMemoryLog
     participants: Any = None
+    projects: Any = None
 
     async def session(self, name: str = "self", owner: str = OWNER, **extra: Any) -> Session:
         session = Session(name=name, owner_id=owner, tenant_id=TENANT, **extra)
@@ -164,6 +165,7 @@ def build_forge_app(
     presented_file_quota: Any = None,
     presented_file_max_bytes: int = 1 << 20,
     projects: bool = False,
+    project_instance_id: str = "thor",
     project_members: Any = None,
     no_notifications: bool = False,
     router_kwargs: dict[str, Any] | None = None,
@@ -213,7 +215,7 @@ def build_forge_app(
             MemoryProjects(members),
             AsyncMock(spec=ProjectWorkspace),
             session_service,
-            instance_id="thor",
+            instance_id=project_instance_id,
             members=members,
             users=InMemoryUsers(),
         )
@@ -281,6 +283,7 @@ def build_forge_app(
         tokens=minted,
         log=log,
         participants=participants,
+        projects=project_service,
     )
 
 

@@ -638,6 +638,15 @@ data:
       instance_id: {{ required "guild.instanceId must name this Forge in its Guild's registry (GET /api/v1/niuu/targets/volundr)" .instanceId | quote }}
       instance_name: {{ required "guild.instanceName must be this Forge's name in its Guild's registry" .instanceName | quote }}
       instance_slug: {{ required "guild.instanceSlug must be this Forge's slug in its Guild's registry" .instanceSlug | quote }}
+      {{- if .peering.enabled }}
+      peering:
+        enabled: {{ .peering.enabled }}
+        signature_max_age_seconds: {{ .peering.signatureMaxAgeSeconds }}
+        request_timeout_seconds: {{ .peering.requestTimeoutSeconds }}
+        discovery_timeout_seconds: {{ .peering.discoveryTimeoutSeconds }}
+      {{- end }}
+    {{- else if .peering.enabled }}
+    {{- fail "guild.peering.enabled needs guild.url and this Forge's guild.instanceId, instanceName and instanceSlug" }}
     {{- end }}
     {{- end }}
 

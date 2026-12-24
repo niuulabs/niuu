@@ -109,6 +109,7 @@ from volundr.domain.session_participants import (
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
 from volundr.domain.session_resize import ResizeNotSupportedError, ResizeRequest, ResizeResult
 from volundr.domain.session_runtimes import SessionRuntimeOffer
+from volundr.domain.session_size import SessionSize, SlotSize, require_size
 from volundr.domain.session_startup import SessionStartup, StartupStage
 from volundr.domain.tool_frames import names_tool
 
@@ -698,6 +699,8 @@ class PodManager(ABC):
 
     #: What resolves a unit root's members; set by ``configure_hosted_members``.
     _hosted_members: HostedMemberSource | None = None
+    #: Whether this manager chooses a machine by its tags (``workload_config.host_selector``).
+    places_on_hosts: bool = False
 
     def configure_hosted_members(self, source: HostedMemberSource) -> None:
         """Attach what resolves a unit root's members (their sessions and own specs).
@@ -872,6 +875,24 @@ class PodManager(ABC):
         Returns:
             PodStartResult containing chat_endpoint, code_endpoint, and pod_name.
         """
+
+    async def slot_sizes(self, session: Session | None = None) -> list[SlotSize]:
+        """What one session gets on each machine ``session`` may be placed on.
+
+        Empty for a runtime that sizes a session as its launch asks (a Kubernetes pod), or
+        does not know. ``None`` asks about the machines of a launch with no selector.
+        """
+        return []
+
+    async def ensure_size(self, session: Session, resources: Mapping[str, Any]) -> None:
+        """Refuse a CPU or memory request this runtime would not give.
+
+        Raises:
+            HostPlacementError: a machine the session may land on gives less.
+        """
+        slots = await self.slot_sizes(session)
+        if slots:
+            require_size(SessionSize.requested(resources), slots)
 
     async def resize(self, session: Session, request: ResizeRequest) -> ResizeResult:
         """Change a running session's CPU and memory in place, without restarting it.

@@ -1353,8 +1353,12 @@ async def _instances_serving_tags(
     *,
     tags: list[str],
     match: str,
+    own_tags: bool = True,
 ) -> tuple[list[RegisteredInstance], dict[str, str]]:
     """Instances that can serve the selector, and the ones whose hosts could not be read.
+
+    With ``own_tags=False`` only a host's tags count, as for a launch's own
+    ``workload_config.host_selector``.
 
     An instance serves it when its own tags match, or when its own tags together with
     ONE of its host tag sets do (``niuu.domain.tags.satisfiable``). Only an instance
@@ -1362,7 +1366,7 @@ async def _instances_serving_tags(
     an unreadable instance's name to the reason: it is neither eligible nor dropped
     without a trace.
     """
-    to_read = [i for i in instances if not matches_tags(i.tags, tags, match)]
+    to_read = [i for i in instances if not (own_tags and matches_tags(i.tags, tags, match))]
     unreadable: dict[str, str] = {}
     serving = {i.id for i in instances} - {i.id for i in to_read}
 
@@ -1372,7 +1376,7 @@ async def _instances_serving_tags(
         except _HostTagSetsUnreadableError as exc:
             unreadable[instance.name] = str(exc)
             return
-        if satisfiable(instance.tags, tag_sets, tags, match):
+        if satisfiable(instance.tags if own_tags else [], tag_sets, tags, match):
             serving.add(instance.id)
 
     await asyncio.gather(*(read_one(i) for i in to_read))
@@ -1512,6 +1516,56 @@ async def _resolve_target_instance(
         )
     default_instance = next((instance for instance in instances if instance.is_default), None)
     return default_instance or instances[0]
+
+
+def _host_selector_tags(body: dict[str, Any]) -> tuple[list[str], str] | None:
+    """The tags a launch's own host selector asks of a machine, when it is well formed.
+
+    A malformed one is left for the Forge that takes the launch to refuse.
+    """
+    workload_config = body.get("workload_config")
+    selector = workload_config.get(HOST_SELECTOR_KEY) if isinstance(workload_config, dict) else None
+    if not isinstance(selector, dict):
+        return None
+    tags, match = selector.get("tags"), selector.get("match") or "all"
+    if not tags or not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        return None
+    return (tags, match) if match in ("all", "any") else None
+
+
+async def _instance_for_host_selector(
+    service: InstanceService,
+    principal: Principal,
+    tags: list[str],
+    match: str,
+    *,
+    request: Request,
+    embedded_app: ASGIApp | None,
+) -> RegisteredInstance:
+    """A Forge with a host carrying ``tags``, for a launch that names no Forge.
+
+    Sending such a launch to the default Forge would ignore the selector when its
+    machines lack those tags, or when it has no machines at all.
+    """
+    instances = await service.list_visible(principal, kind=InstanceKind.VOLUNDR, enabled_only=True)
+    if _is_session_principal(principal):
+        instances = _local_only(instances)
+    serving, unreadable = await _instances_serving_tags(
+        instances, request, embedded_app, tags=tags, match=match, own_tags=False
+    )
+    if serving:
+        return next((i for i in serving if i.is_default), serving[0])
+    detail = (
+        f"No enabled Volundr instance has a host for workload_config.{HOST_SELECTOR_KEY} "
+        f"tags {sorted(tags)} (match={match})"
+    )
+    if not unreadable:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+    named = "; ".join(f"{name} ({reason})" for name, reason in sorted(unreadable.items()))
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f"{detail}, and these instances' hosts could not be read: {named}",
+    )
 
 
 async def _session_route_guard(connection: HTTPConnection) -> None:
@@ -2702,6 +2756,15 @@ def create_volundr_router(
         tags = list(target_tags) if target_tags else None
         if tags:
             _refuse_caller_host_selector(body)
+        elif not requested_instance_id and (selector := _host_selector_tags(body)):
+            instance = await _instance_for_host_selector(
+                service,
+                principal,
+                *selector,
+                request=request,
+                embedded_app=embedded_forge_app,
+            )
+            return instance, body
         instance = await _resolve_target_instance(
             service,
             principal,

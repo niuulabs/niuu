@@ -13,7 +13,7 @@ from niuu.forge_mcp.models import (
     SecretRequestError,
     ToolResult,
 )
-from niuu.forge_mcp.ports import ForgeClient, ForgeMcpHost
+from niuu.forge_mcp.ports import ForgeClient, ForgeMcpHost, MachineListing, SessionListing
 from niuu.forge_mcp.tools import (
     FEED_NOTIFY_SPEC,
     TOOL_NAMES,
@@ -33,7 +33,9 @@ __all__ = [
     "ForgeMcpLimits",
     "ForgeMcpNotifyMode",
     "ForgeMcpToolbox",
+    "MachineListing",
     "SecretRequestError",
+    "SessionListing",
     "ToolResult",
     "UnknownToolError",
 ]
