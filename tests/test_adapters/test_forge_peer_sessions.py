@@ -108,10 +108,19 @@ class Fleet:
     away: ForgeApp
     network: Network
     broker: list[dict[str, Any]] = field(default_factory=list)
+    #: Per Forge, the (user, tenant) memberships it holds from those users' own sign-ins.
+    members: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
 
 
 def over(app: FastAPI) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+def membership(held: set[tuple[str, str]]):
+    async def is_member(user_id: str, tenant_id: str) -> bool:
+        return (user_id, tenant_id) in held
+
+    return is_member
 
 
 def fleet(*, older: bool = False, projects: bool = False) -> Fleet:
@@ -134,6 +143,7 @@ def fleet(*, older: bool = False, projects: bool = False) -> Fleet:
             trust, nonces=Nonces(), max_age_seconds=30, timeout_seconds=5, transport=network
         )
     )
+    members = {forge_id: {(OWNER, TENANT)} for forge_id in forges}
     for forge_id, forge in forges.items():
         client = GuildPeerClient(
             "http://test",
@@ -164,9 +174,10 @@ def fleet(*, older: bool = False, projects: bool = False) -> Fleet:
                     max_age_seconds=30,
                 ),
                 get_session=forge.session_service.get_session,
+                is_member=membership(members[forge_id]),
             )
         )
-    return Fleet(home=forges[HOME], away=forges[AWAY], network=network)
+    return Fleet(home=forges[HOME], away=forges[AWAY], network=network, members=members)
 
 
 async def caller(forge: ForgeApp, name: str = "coordinator", *grants: str):

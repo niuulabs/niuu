@@ -106,13 +106,8 @@ VIDEO = MCPServerConfig(name="video", type="http", url="https://video.test/mcp")
 def world_with_machines(*, used: int = 0, projects: bool = True) -> Fleet:
     world = fleet(projects=projects)
     machines_on(world, world.home, HOME, None, VIDEO)
-    machines_on(
-        world,
-        world.away,
-        AWAY,
-        Hosts(("rig", ["blender"], 3, used), ("mac", ["media"], 10, 0)),
-        BLENDER,
-    )
+    world.away_hosts = Hosts(("rig", ["blender"], 3, used), ("mac", ["media"], 10, 0))
+    machines_on(world, world.away, AWAY, world.away_hosts, BLENDER)
     return world
 
 
@@ -380,6 +375,7 @@ async def with_connections(
         )
     )
     world.away.session_service._integration_repo = object()
+    world.away.session_service._integration_adapters = {"git": "x.Adapter"}
     return auth
 
 
@@ -419,6 +415,148 @@ async def test_a_connection_the_launch_has_no_claim_to_is_never_attached(
     assert worker.status is SessionStatus.FAILED
     assert "a connection of another person or project" in worker.error
     assert world.away.pod_manager.start_calls == []
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"adapter": "subprocess.Popen"}, "integration catalogue does not have"),
+        ({"slug": "unheard-of"}, "integration catalogue does not have"),
+        ({"credential_name": "folder/git"}, "not a plain name"),
+    ],
+    ids=["adapter", "slug", "credential-path"],
+)
+async def test_the_signer_does_not_choose_code_or_credential_paths(change, reason) -> None:
+    world = world_with_machines(projects=False)
+    auth = await with_connections(world, OWNER)
+    stored = (await world.home.sessions.list())[0]
+    record = {**stored.workload_config["_resolved_connections"][0], **change}
+    await world.home.sessions.update(
+        stored.model_copy(
+            update={
+                "workload_config": {
+                    **stored.workload_config,
+                    "_resolved_connections": [record],
+                }
+            }
+        )
+    )
+
+    async with over(world.home.app) as client:
+        created = await client.post(
+            f"{PREFIX}/sessions", json={"name": "x", "target_tags": ["media"]}, headers=auth
+        )
+
+    worker = await provisioned(world.away, created.json()["id"])
+    assert worker.status is SessionStatus.FAILED
+    assert reason in worker.error
+    assert world.away.pod_manager.start_calls == []
+
+
+async def test_a_forge_takes_no_launch_for_a_user_it_does_not_know() -> None:
+    world = world_with_machines()
+    world.members[AWAY].clear()  # never signed in there, whatever the signer says
+    _me, auth = await caller(world.home, "coordinator", "lifecycle")
+
+    async with over(world.home.app) as client:
+        refused = await client.post(
+            f"{PREFIX}/sessions", json={"name": "x", "target_tags": ["media"]}, headers=auth
+        )
+
+    assert refused.status_code == 403
+    assert "does not know the session's owner" in refused.json()["detail"]
+    assert await world.away.sessions.list() == []
+
+
+async def test_a_viewer_of_the_project_is_refused_as_locally() -> None:
+    world = world_with_machines()
+    project, coordinator, auth = await project_session(world, "lifecycle", role=ProjectRole.VIEWER)
+
+    async with over(world.home.app) as client:
+        refused = await client.post(
+            f"{PREFIX}/sessions",
+            json=worker_body(project, coordinator, target_tags=["media"]),
+            headers=auth,
+        )
+
+    assert refused.status_code == 403, refused.text
+    assert await world.away.sessions.list() == []
+
+
+async def test_a_retried_launch_finds_its_worker_even_when_the_machine_is_now_full() -> None:
+    world = world_with_machines()
+    project, coordinator, auth = await project_session(world, "lifecycle")
+    body = worker_body(project, coordinator, target_tags=["blender"], dispatch_id=str(uuid4()))
+
+    async with over(world.home.app) as client:
+        first = await client.post(f"{PREFIX}/sessions", json=body, headers=auth)
+        world.away_hosts.machines = (("rig", ["blender"], 3, 3),)
+        retried = await client.post(f"{PREFIX}/sessions", json=body, headers=auth)
+
+    assert first.status_code == 201, first.text
+    assert retried.status_code == 201, retried.text
+    assert retried.json()["id"] == first.json()["id"]
+    assert len(await world.away.sessions.list()) == 1
+    assert len(await world.home.sessions.list()) == 1
+
+
+async def test_tools_this_forge_offers_need_no_guild() -> None:
+    world = world_with_machines()
+    _me, auth = await caller(world.home, "coordinator", "lifecycle")
+    world.network.apps = {}  # the Guild cannot reach anything, and is not asked
+
+    async def unreachable(*_args):
+        raise AssertionError("the Guild was asked")
+
+    world.home.app.state.peer_forwarder._client.directory = unreachable
+    async with over(world.home.app) as client:
+        created = await client.post(
+            f"{PREFIX}/sessions", json={"name": "x", "mcp_servers": ["video"]}, headers=auth
+        )
+
+    assert created.status_code == 201, created.text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"instance_id": [1]},
+        {"target_tags": ["media"], "workload_config": "abc"},
+        {"dispatch_id": "no", "target_tags": ["media"]},
+    ],
+)
+async def test_odd_launch_input_is_refused_not_a_server_error(body) -> None:
+    world = world_with_machines()
+    _me, auth = await caller(world.home, "coordinator", "lifecycle")
+
+    async with over(world.home.app) as client:
+        refused = await client.post(f"{PREFIX}/sessions", json={"name": "x", **body}, headers=auth)
+
+    assert refused.status_code == 422, refused.text
+
+
+async def test_the_facade_s_other_spellings_place_the_same_way() -> None:
+    world = world_with_machines()
+    _me, auth = await caller(world.home, "coordinator", "lifecycle")
+
+    async with over(world.home.app) as client:
+        created = await client.post(
+            f"{PREFIX}/sessions", json={"name": "x", "targetTags": ["media"]}, headers=auth
+        )
+
+    assert created.status_code == 201, created.text
+    assert await world.away.sessions.get(UUID(created.json()["id"])) is not None
+
+
+def test_a_forge_at_its_own_session_cap_is_full_whatever_its_machines_have() -> None:
+    forges = [
+        forge("capped", Machine("a", ("gpu",), 8, 8), free=0),
+        forge("open", Machine("b", ("gpu",), 2, 1)),
+    ]
+
+    assert choose(forges, Need(("gpu",)), own_forge_id="capped").forge.forge_id == "open"
+    with pytest.raises(NoMachineError, match="Full: capped has no free session slot"):
+        choose(forges[:1], Need(("gpu",)), own_forge_id="capped")
 
 
 def forge(forge_id, *machines, tags=(), mcp=None, free=None) -> ForgeMachines:

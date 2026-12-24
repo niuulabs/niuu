@@ -130,6 +130,9 @@ def _fit(forge: ForgeMachines, need: Need) -> _Fit | None:
         free = None
     else:
         free = sum(machine.slots_free for machine in fitting)
+    # The Forge's own session cap binds whatever its machines still have.
+    if forge.free_sessions is not None:
+        free = forge.free_sessions if free is None else min(free, forge.free_sessions)
     return _Fit(Placement(forge, host_selector), free, fitting)
 
 
@@ -179,7 +182,7 @@ def _why_not(
     if full:
         for fit in full:
             forge = fit.placement.forge
-            if fit.machines:
+            if fit.machines and forge.free_sessions != 0:
                 lines.extend(
                     f"Full: {m.name} on {forge.name}, 0 of {m.slots} slots free."
                     for m in fit.machines

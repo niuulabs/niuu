@@ -91,7 +91,8 @@ class ProjectSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: str = Field(min_length=1)
-    slug: str = Field(min_length=1)
+    #: Empty for a project registered before projects had slugs.
+    slug: str = ""
     name: str = Field(min_length=1)
     description: str = ""
     brief: str = ""

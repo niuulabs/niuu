@@ -38,7 +38,9 @@ from niuu.domain.forge_peering import (
     SessionClaim,
 )
 from niuu.domain.services.forge_session_policy import FORGE_PREFIX
+from niuu.domain.tags import residual_selector
 from niuu.forge_mcp.credentials import is_forge_session_token
+from volundr.domain.project_ports import ProjectAccessDeniedError, ProjectConflictError
 from volundr.domain.services.machine_placement import (
     ForgeMachines,
     Need,
@@ -47,6 +49,8 @@ from volundr.domain.services.machine_placement import (
     choose,
 )
 from volundr.domain.services.peer_launch import PeerLaunches
+from volundr.domain.services.projects import ProjectNotFoundError
+from volundr.domain.session_connections import ResolvedConnectionsRecordError
 from volundr.domain.session_runtimes import HOST_SELECTOR_KEY
 
 logger = logging.getLogger(__name__)
@@ -135,6 +139,13 @@ class PeerForwarder:
             response = JSONResponse({"detail": str(exc)}, status_code=status.HTTP_502_BAD_GATEWAY)
         except NoMachineError as exc:
             response = JSONResponse({"detail": str(exc)}, status_code=status.HTTP_409_CONFLICT)
+        # This runs ahead of the app's own handlers, so its refusals are answered here.
+        except ProjectNotFoundError as exc:
+            response = JSONResponse({"detail": str(exc)}, status_code=status.HTTP_404_NOT_FOUND)
+        except ProjectAccessDeniedError as exc:
+            response = JSONResponse({"detail": str(exc)}, status_code=status.HTTP_403_FORBIDDEN)
+        except (ProjectConflictError, ResolvedConnectionsRecordError) as exc:
+            response = JSONResponse({"detail": str(exc)}, status_code=status.HTTP_409_CONFLICT)
         if response is None:  # this Forge's own app already answered
             return
         await response(scope, receive, send)
@@ -167,6 +178,9 @@ class PeerForwarder:
             located = await self._locate(claim, remote.session_id)
             if isinstance(located, Response):
                 return located
+            if located is None:
+                missing = f"Session not found on any Forge of this Guild: {remote.session_id}"
+                return JSONResponse({"detail": missing}, status_code=status.HTTP_404_NOT_FOUND)
             forge_id = located
         launch = None
         if operation.method == "POST" and operation.path.endswith(_RELAUNCH_SUFFIXES):
@@ -189,7 +203,11 @@ class PeerForwarder:
         if not isinstance(body, dict):
             await app(scope, _replay(raw), send)
             return None
-        named = body.get("instance_id") or None
+        launch_body = _normalized(body)
+        if isinstance(launch_body, Response):
+            return launch_body
+        body = launch_body
+        named = body.get("instance_id")
         need_or_refusal = _need(body)
         if isinstance(need_or_refusal, Response):
             return need_or_refusal
@@ -198,11 +216,21 @@ class PeerForwarder:
             await app(scope, _replay(raw), send)
             return None
 
-        # A named Forge is asked even with no need: one that cannot answer cannot take a
-        # launch from here either, and says so before anything is sent to it.
-        placement = await self._place(claim, app, scope, need, named)
-        target = placement.forge.forge_id
-        body = _placed(body, need, placement)
+        held = await self._already_launched(claim, body)
+        if isinstance(held, Response):
+            return held
+        if held is not None:
+            # A retry goes back to the Forge that made the session, full or not.
+            directory = {f.forge_id: f for f in await self._client.directory(claim)}
+            forge = directory.get(held) or GuildForge(held, self.forge_name, "")
+            body = _placed(body, need, _selector_on(forge, need))
+            target = held
+        else:
+            # A named Forge is asked even with no need: one that cannot answer cannot take
+            # a launch from here either, and says so before anything is sent to it.
+            placement = await self._place(claim, app, scope, need, named)
+            target = placement.forge.forge_id
+            body = _placed(body, need, placement)
 
         coordination = body.get("coordination")
         if target == self.forge_id:
@@ -223,6 +251,23 @@ class PeerForwarder:
         answer = await self._client.send(target, claim, operation, launch=launch)
         return _relayed(answer, target)
 
+    async def _already_launched(
+        self, claim: SessionClaim, body: dict[str, Any]
+    ) -> str | Response | None:
+        """The Forge that already holds the session of this launch's ``dispatch_id``."""
+        if not body.get("dispatch_id"):
+            return None
+        try:
+            dispatch_id = UUID(str(body["dispatch_id"]))
+        except ValueError:
+            return _invalid("dispatch_id must be a UUID")
+        session_id = self._launches.dispatched_session_id(claim, dispatch_id)
+        if session_id is None:
+            return None
+        if await self._launches.holds(session_id):
+            return self.forge_id
+        return await self._locate(claim, session_id)
+
     async def _place(
         self,
         claim: SessionClaim,
@@ -232,11 +277,20 @@ class PeerForwarder:
         named: str | None,
     ) -> Placement:
         """This Forge when it can take the launch, without asking any other."""
+        if named in (None, self.forge_id):
+            # Its own machines and tools first, with no Guild involved: a launch this
+            # Forge can take alone must not fail because the Guild is unreachable.
+            try:
+                own = await self._own_machines(app, scope, {})
+                return choose([own], need, own_forge_id=self.forge_id)
+            except NoMachineError:
+                pass
         directory = {f.forge_id: f for f in await self._client.directory(claim)}
         if named is not None and named not in directory:
             raise NoMachineError(f"Forge {named} is not one of this session's owner's Forges")
         unavailable: list[_Unavailable] = []
         if named in (None, self.forge_id):
+            # Again with this Forge's own tags, which only the Guild knows.
             own = await self._own_machines(app, scope, directory)
             try:
                 return choose([own], need, own_forge_id=self.forge_id)
@@ -341,8 +395,12 @@ class PeerForwarder:
             return _Unavailable(forge, answer.detail())
         return answer
 
-    async def _locate(self, claim: SessionClaim, session_id: UUID | None) -> str | Response:
-        """The Forge that holds ``session_id``, asked of every other Forge of the owner."""
+    async def _locate(self, claim: SessionClaim, session_id: UUID | None) -> str | Response | None:
+        """The Forge that holds ``session_id``, asked of every other Forge of the owner.
+
+        ``None`` when every one answered that it does not; a response when one refused or
+        could not be asked.
+        """
         forges = await self._others(claim)
         operation = PeerOperation(method="GET", path=f"{_SESSIONS_PATH}/{session_id}")
         answers = await asyncio.gather(*(self._ask(forge, claim, operation) for forge in forges))
@@ -366,10 +424,7 @@ class PeerForwarder:
                 },
                 status_code=status.HTTP_502_BAD_GATEWAY,
             )
-        return JSONResponse(
-            {"detail": f"Session not found on any Forge of this Guild: {session_id}"},
-            status_code=status.HTTP_404_NOT_FOUND,
-        )
+        return None
 
     async def _listing(
         self, claim: SessionClaim, app: ASGIApp, scope: Scope, receive: Receive
@@ -439,6 +494,39 @@ def _relayed(answer: PeerAnswer, forge_id: str) -> Response:
         media_type=answer.content_type,
         headers={INSTANCE_HEADER: forge_id} if answer.from_target else None,
     )
+
+
+def _invalid(detail: str) -> Response:
+    return JSONResponse({"detail": detail}, status_code=422)
+
+
+#: The names a launch body may also use, as the Guild's facade accepts them.
+_ALIASES = {"instanceId": "instance_id", "targetTags": "target_tags", "targetMatch": "target_match"}
+
+
+def _normalized(body: dict[str, Any]) -> dict[str, Any] | Response:
+    """The launch body under one set of names, with the fields placement reads typed."""
+    normalized = dict(body)
+    for alias, name in _ALIASES.items():
+        if alias in normalized:
+            value = normalized.pop(alias)
+            normalized.setdefault(name, value)
+    if normalized.get("instance_id") is not None and not isinstance(normalized["instance_id"], str):
+        return _invalid("instance_id must be a string")
+    normalized["instance_id"] = normalized.get("instance_id") or None
+    if normalized["instance_id"] is None:
+        del normalized["instance_id"]
+    workload = normalized.get("workload_config")
+    if workload is not None and not isinstance(workload, dict):
+        return _invalid("workload_config must be an object")
+    return normalized
+
+
+def _selector_on(forge: GuildForge, need: Need) -> Placement:
+    """What ``forge`` must still satisfy with a machine, its own tags counted."""
+    residual = residual_selector(forge.tags, need.tags, need.match)
+    selector = {"tags": list(residual[0]), "match": residual[1]} if residual else None
+    return Placement(ForgeMachines(forge.forge_id, forge.name, forge.tags), selector)
 
 
 def _need(body: dict[str, Any]) -> Need | Response:

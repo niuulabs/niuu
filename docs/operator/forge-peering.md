@@ -42,12 +42,17 @@ is refused. A Forge without machines refuses a host selector sent to it.
 
 ### What travels with a launch on another Forge
 
+A Forge takes another Forge's launch only for a user it already holds as a member of that
+tenant: start one session on each Forge yourself once. A Forge that keeps no tenant
+memberships takes no launch from another Forge.
+
 Inside the signed request: the ids and settings (no credentials) of the connections the
 calling session was launched with, and the project's name, description, brief,
 repository address, owners and the caller's role. The receiving Forge attaches only
-connections of that owner or of the project the new session joins, reads their
-credentials from its own credential store (so it must be able to), and keeps a copy of a
-project it does not hold.
+connections of that owner or of the project the new session joins, whose adapter its own
+integration catalogue has for that slug (a custom connection without a catalogue entry
+does not travel). It reads their credentials from its own credential store (so it must be
+able to), and keeps a copy of a project it does not hold.
 
 ### Not across Forges
 

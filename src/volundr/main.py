@@ -5,7 +5,7 @@ import inspect
 import logging
 import os
 import urllib.parse
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from functools import partial
@@ -527,6 +527,15 @@ def _ensure_preview_cache_dir_writable(preview_cache_dir: Path) -> None:
             "writable volume there (chart: previewCache.mountPath) or point "
             "preview_cache_dir at a writable path."
         ) from exc
+
+
+def _member_lookup(users: PostgresUserRepository) -> Callable[[str, str], Awaitable[bool]]:
+    """Whether this Forge holds a user as a member of a tenant."""
+
+    async def is_member(user_id: str, tenant_id: str) -> bool:
+        return any(m.tenant_id == tenant_id for m in await users.get_memberships(user_id))
+
+    return is_member
 
 
 async def _broadcast_periodic_updates(broadcaster: InMemoryEventBroadcaster) -> None:
@@ -1729,6 +1738,10 @@ def create_app(
                     for key, definition in settings.session_definitions.items()
                 },
                 default_definition=settings.default_definition,
+                integration_adapters={
+                    definition.slug: definition.adapter
+                    for definition in integration_registry.list_definitions()
+                },
                 integration_vendors={
                     definition.slug: definition.model_vendor
                     for definition in integration_registry.get_definitions_by_type(
@@ -2552,6 +2565,7 @@ def create_app(
                         public_key=forge_peering.signer.public_key,
                         verifier=forge_peering.verifier,
                         get_session=session_service.get_session,
+                        is_member=_member_lookup(user_repository),
                     )
                 )
             if artifact_service is not None:

@@ -234,6 +234,11 @@ async def test_refuses_a_revoked_or_unknown_forge() -> None:
 # --- the receiving Forge and the Guild, end to end ------------------------------------
 
 
+async def nobody(user_id: str, tenant_id: str) -> bool:
+    """These routes name sessions that carry their owner; no launch is made."""
+    return False
+
+
 def receiving_forge(directory: ForgeKeyDirectory, sessions: dict, nonces=None) -> FastAPI:
     """A Forge with peering on, and one read route that reports who it was called as."""
     app = FastAPI()
@@ -247,6 +252,7 @@ def receiving_forge(directory: ForgeKeyDirectory, sessions: dict, nonces=None) -
             public_key="unused",
             verifier=verifier(directory, nonces),
             get_session=get_session,
+            is_member=nobody,
         )
     )
 

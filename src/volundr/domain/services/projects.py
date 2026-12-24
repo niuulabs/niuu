@@ -250,6 +250,8 @@ class ProjectService:
         if not owners:
             raise ProjectConflictError(f"Project {project_id} arrived without an owner")
         now = datetime.now(UTC)
+        # Project and members in one write: a launch arriving meanwhile, or a stop half
+        # way, must never leave a copy its owner has no membership of.
         await self.repository.register(
             ForgeProject(
                 id=project_id,
@@ -264,11 +266,8 @@ class ProjectService:
                 revision=1,
                 created_at=now,
                 updated_at=now,
-            )
-        )
-        await self.members.replace(
-            project_id,
-            [
+            ),
+            members=[
                 ProjectMember(
                     project_id=project_id,
                     user_id=member,
@@ -534,15 +533,21 @@ class ProjectService:
             sections.append(context)
         return coordination, "\n\n".join(sections)
 
+    def _dispatch_key(self, dispatch_id: UUID, principal: Principal | None) -> UUID:
+        scope = json.dumps(self.scope(principal), separators=(",", ":"))
+        return uuid5(NAMESPACE_URL, f"forge-dispatch:{scope}:{dispatch_id}")
+
+    def dispatched_session_id(self, dispatch_id: UUID, principal: Principal | None) -> UUID:
+        """The id :meth:`dispatch` gives the session of ``dispatch_id``, on any Forge."""
+        return uuid5(self._dispatch_key(dispatch_id, principal), "session")
+
     @asynccontextmanager
     async def dispatch(self, data, principal):
         """A caller-saved UUID survives a dropped response, restart, and API replicas.
 
         Without one the launch still works; it is simply not deduplicated on retry.
         """
-        dispatch_id = data.dispatch_id or uuid4()
-        scope = json.dumps(self.scope(principal), separators=(",", ":"))
-        key = uuid5(NAMESPACE_URL, f"forge-dispatch:{scope}:{dispatch_id}")
+        key = self._dispatch_key(data.dispatch_id or uuid4(), principal)
         session_id = uuid5(key, "session")
         payload = json.dumps(data.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
         fingerprint = hashlib.sha256(payload.encode()).hexdigest()

@@ -34,20 +34,35 @@ class PeerLaunches:
         self._projects = projects
         self._forge_id = forge_id
 
-    async def context(self, claim: SessionClaim, project_id: UUID | None) -> LaunchContext:
+    async def holds(self, session_id: UUID) -> bool:
+        return await self._get_session(session_id) is not None
+
+    def dispatched_session_id(self, claim: SessionClaim, dispatch_id: UUID) -> UUID | None:
+        """The session a retried launch of ``dispatch_id`` already made, wherever it is."""
+        if self._projects is None:
+            return None
+        return self._projects.dispatched_session_id(dispatch_id, self._principal(claim))
+
+    @staticmethod
+    def _principal(claim: SessionClaim) -> Principal:
+        return Principal(
+            user_id=claim.owner_id,
+            email=claim.email,
+            tenant_id=claim.tenant_id,
+            roles=list(FORGE_SESSION_ROLES),
+        )
+
+    async def context(self, claim: SessionClaim, project_id: UUID | None) -> LaunchContext | None:
+        """``None`` when there is nothing to send: an older receiver refuses the field."""
         caller = await self._get_session(UUID(claim.session_id))
         records = connection_records_of(caller.workload_config) if caller is not None else None
         snapshot = None
         if project_id is not None and self._projects is not None:
-            principal = Principal(
-                user_id=claim.owner_id,
-                email=claim.email,
-                tenant_id=claim.tenant_id,
-                roles=list(FORGE_SESSION_ROLES),
-            )
             snapshot = await self._projects.snapshot(
-                project_id, principal, own_instance_id=self._forge_id
+                project_id, self._principal(claim), own_instance_id=self._forge_id
             )
+        if records is None and snapshot is None:
+            return None
         return LaunchContext(
             connections=tuple(records) if records is not None else None, project=snapshot
         )

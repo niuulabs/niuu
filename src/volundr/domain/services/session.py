@@ -243,6 +243,29 @@ def _refuse_foreign_connections(
                 f"{source.capitalize()} was sent with a connection of another person or "
                 f"project: {connection.id}"
             )
+        # The name becomes part of a path in the credential store.
+        name = connection.credential_name
+        if "/" in name or name in (".", ".."):
+            raise ValueError(
+                f"{source.capitalize()} was sent with a connection whose credential name "
+                f"is not a plain name: {connection.id}"
+            )
+
+
+def _refuse_unknown_adapters(
+    connections: list[IntegrationConnection], adapters: Mapping[str, str], source: str
+) -> None:
+    """Refuse a connection from another Forge whose class is not in this Forge's catalogue.
+
+    The adapter is imported and built in this process, so the signer may not choose it.
+    """
+    for connection in connections:
+        if connection.adapter and adapters.get(connection.slug) != connection.adapter:
+            raise ValueError(
+                f"{source.capitalize()} was sent with connection {connection.id}, whose "
+                f"adapter this Forge's integration catalogue does not have for "
+                f"{connection.slug!r}"
+            )
 
 
 class SessionService:
@@ -286,6 +309,7 @@ class SessionService:
         runtime_providers: Mapping[str, Iterable[str]] | None = None,
         default_definition: str = "",
         integration_vendors: Mapping[str, str] | None = None,
+        integration_adapters: Mapping[str, str] | None = None,
     ):
         if forge_session_projection is not None and not forge_session_projection.supports(
             runtime_backend
@@ -308,6 +332,8 @@ class SessionService:
             for slug, vendor in (integration_vendors or {}).items()
             if vendor
         }
+        #: Catalogue slug to adapter class: all a connection from another Forge may name.
+        self._integration_adapters = dict(integration_adapters or {})
         self._presented_file_store = presented_file_store
         self._secret_cleanup = secret_cleanup
         self._mesh_identity = mesh_identity
@@ -1829,6 +1855,7 @@ class SessionService:
             source = f"session {principal.bound_session_id}"
             recorded = connections_from_records(principal.vouched_connections)
             _refuse_foreign_connections(session, principal, recorded, source)
+            _refuse_unknown_adapters(recorded, self._integration_adapters, source)
         if recorded is None:
             caller = await self._calling_session(principal)
             source = f"session {caller.id}"
@@ -1872,7 +1899,11 @@ class SessionService:
             ) from exc
         caller = await self._repository.get(caller_id)
         if caller is None:
-            raise ValueError(f"Session {caller_id} that launched this one no longer exists")
+            raise ValueError(
+                f"Session {caller_id} that launched this one is not on this Forge: it no "
+                "longer exists, or it runs on another Forge and was started before Forge "
+                "recorded its connections (restart it)"
+            )
         return caller
 
     async def _looked_up_connections(
