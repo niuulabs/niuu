@@ -68,7 +68,8 @@ stages:
 
           ## Instructions
 
-          1. Fetch the PR diff: `gh pr diff {event.pr_number} --repo {event.repo}`
+          1. Read the changes: `git diff origin/{event.base_branch}...HEAD`
+             (this audit is read-only, so `gh` may not be available).
           2. Check for OWASP Top 10 issues (injection, XSS, CSRF, insecure direct object refs, etc.).
           3. Search for hardcoded secrets, API keys, or passwords in changed files.
           4. Verify input validation at system boundaries (API endpoints, user input handlers).

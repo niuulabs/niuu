@@ -1060,7 +1060,7 @@ class DispatchService:
                 tracker_issue_url="",
                 system_prompt=self._config.default_system_prompt,
                 initial_prompt=tpl_run.prompt,
-                profile=tpl_run.persona or None,
+                persona=tpl_run.persona or None,
                 integration_ids=integration_ids,
             )
             request = with_host_selector(request, volundr, saga.target_tags, saga.target_match)

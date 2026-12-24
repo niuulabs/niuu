@@ -475,7 +475,7 @@ class VolundrHTTPAdapter(VolundrPort):
                     "definition": request.definition,
                     "workload_type": request.workload_type,
                     "workload_config": request.workload_config,
-                    "launch_spec": request.profile,
+                    **({"persona_name": request.persona} if request.persona else {}),
                     "integration_ids": request.integration_ids,
                     "credential_names": request.credential_names,
                     **(
