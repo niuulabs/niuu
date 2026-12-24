@@ -133,6 +133,9 @@ class FakeRuntime(VmRuntime):
     async def stop(self, lease, bootstrap):
         self.calls.append(("stop", bootstrap))
 
+    async def delete_preserved(self, session_id):
+        self.calls.append(("delete_preserved", session_id))
+
     async def launch_lost(self, lease, bootstrap):
         self.calls.append(("launch_lost", bootstrap))
         return True
@@ -193,6 +196,7 @@ class BareRuntime(VmRuntime):
         return True
 
     async def stop(self, lease, bootstrap): ...
+    async def delete_preserved(self, session_id): ...
     async def close(self): ...
 
 
@@ -617,6 +621,15 @@ async def test_stopping_on_a_refused_platform_reaches_the_child():
     await runtime.recycle(_lease(DARWIN), bootstrap)
 
     assert [call[0] for call in darwin.calls[-2:]] == ["stop", "recycle"]
+
+
+async def test_a_deleted_session_is_forgotten_on_every_platform():
+    linux, darwin = _both()
+    session_id = uuid4()
+
+    await _runtime(linux, darwin).delete_preserved(session_id)
+
+    assert linux.calls[-1] == darwin.calls[-1] == ("delete_preserved", session_id)
 
 
 async def test_a_platform_without_a_runtime_raises():

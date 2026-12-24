@@ -124,6 +124,14 @@ async def test_stop_archives_before_recycle_and_cleanup_is_idempotent(setup):
     assert manager._cleanup_resources.await_count == 2
 
 
+async def test_a_deleted_sessions_stop_archives_nothing(setup):
+    _, runtime, manager, _, _, bootstrap, lease = setup
+    binding = lease.binding.model_copy(update={"discard": True})
+    await runtime.stop(lease.model_copy(update={"binding": binding}), bootstrap)
+    manager.stop.assert_awaited_once()
+    runtime._archive_data.assert_not_called()
+
+
 async def test_archive_failure_does_not_delete_sandbox(setup):
     _, runtime, manager, _, _, bootstrap, lease = setup
     runtime._archive_data.side_effect = OSError("disk full")

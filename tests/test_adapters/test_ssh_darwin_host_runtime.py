@@ -711,6 +711,19 @@ async def test_stop_ends_the_jobs_archives_then_removes_the_slot_verified(mac):
     runtime._guest_access.close_tunnel.assert_awaited_once_with(str(lease.id))
 
 
+async def test_a_deleted_sessions_stop_removes_the_slot_without_an_archive(mac):
+    runtime, bootstrap, lease = mac
+    lease.discard = True
+
+    await runtime.stop(lease, bootstrap)
+
+    commands = [_program(call) for call in _calls(runtime)]
+    # Files the archive never held are still asked about before anything ends.
+    assert commands[1] == runtime._python(programs.SHARED_FILES, "/Users/Shared", "61000")
+    assert not any(programs.ARCHIVE in command for command in commands)
+    assert commands[-1] == runtime._python(programs.SLOT, "down")
+
+
 async def test_a_stop_that_left_files_root_may_not_read_out_of_the_archive_says_so(
     mac, monkeypatch
 ):

@@ -265,6 +265,10 @@ class PlatformHostRuntime(VmRuntime):
         child = self._child(lease)
         await child.stop(lease, platform_bootstrap(bootstrap, lease.machine.platform))  # type: ignore[union-attr]
 
+    async def delete_preserved(self, session_id: UUID) -> None:
+        for runtime in self._all():
+            await runtime.delete_preserved(session_id)
+
     async def recycle(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
         child = self._child(lease)
         await child.recycle(lease, platform_bootstrap(bootstrap, lease.machine.platform))  # type: ignore[union-attr]

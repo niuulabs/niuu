@@ -375,6 +375,10 @@ class ComputeSlot(BaseModel):
 
     There is no quarantine state: ``stop_requested`` on a live binding means failed or
     pending cleanup, and its machine is offered to no one.
+
+    ``discard`` on such a binding means the session is being deleted: its stop preserves
+    nothing. It is written only when set, so a release that does not know it reads every
+    other binding.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -394,6 +398,7 @@ class ComputeSlot(BaseModel):
     runtime_data_started: bool = False
     runtime_started: bool = False
     stop_requested: bool = False
+    discard: bool = Field(default=False, exclude_if=lambda discard: not discard)
     state: SlotState = SlotState.STARTING
     error: str | None = None
 
@@ -459,6 +464,11 @@ class SlotLease(BaseModel):
     @property
     def tenant_id(self) -> str:
         return self.binding.tenant_id
+
+    @property
+    def discard(self) -> bool:
+        """The session is being deleted: its stop preserves nothing."""
+        return self.binding.discard
 
 
 class ComputeCapacityError(RuntimeError):

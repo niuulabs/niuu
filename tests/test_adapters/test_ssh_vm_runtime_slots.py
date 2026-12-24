@@ -49,6 +49,7 @@ class SlotView:
         self.profile = "small"
         self.pool_id = "pool"
         self.owner_id = "owner"
+        self.discard = False
 
 
 def _runtime(tmp_path: Path, **kwargs) -> SshContainerVmRuntime:

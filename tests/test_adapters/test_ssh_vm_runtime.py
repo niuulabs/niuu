@@ -565,6 +565,41 @@ def test_numeric_container_uid_gets_nss_identity(setup, tmp_path, monkeypatch):
     assert group.stat().st_mode & 0o777 == 0o600
 
 
+def _discarded(lease):
+    return lease.model_copy(update={"binding": lease.binding.model_copy(update={"discard": True})})
+
+
+async def test_a_deleted_sessions_stop_archives_nothing(setup):
+    runtime, session, _, bootstrap, lease = setup
+    runtime._ssh(lease, bootstrap)
+    commands = []
+
+    async def execute(lease, supplied_bootstrap, command, **kwargs):
+        assert "stdout" not in kwargs
+        commands.append(command)
+        return GuestCommandResult(0)
+
+    runtime._guest_access.execute = execute
+    await runtime.stop(_discarded(lease), bootstrap)
+
+    assert commands
+    assert not (runtime._data / str(session.id)).exists()
+
+
+async def test_what_stops_preserved_of_a_session_is_deleted_and_no_other_sessions(setup):
+    runtime, session, *_ = setup
+    other = runtime._data / str(uuid4()) / "session.tar"
+    for archive in (runtime._data / str(session.id) / "session.tar", other):
+        archive.parent.mkdir(mode=0o700, parents=True)
+        archive.write_bytes(b"previous")
+
+    await runtime.delete_preserved(session.id)
+    await runtime.delete_preserved(session.id)
+
+    assert not (runtime._data / str(session.id)).exists()
+    assert other.read_bytes() == b"previous"
+
+
 async def test_archive_is_atomic_and_failure_keeps_previous_copy(setup):
     runtime, session, _, bootstrap, lease = setup
     runtime._ssh(lease, bootstrap)
