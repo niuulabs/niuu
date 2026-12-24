@@ -10,11 +10,14 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from niuu.adapters.inbound.rest_repos import ADMIN_ROLE
+from volundr.adapters.inbound.auth import extract_principal
 from volundr.adapters.inbound.rest_git import create_git_router
 from volundr.domain.models import (
     CIStatus,
     GitProviderType,
     MergeConfidence,
+    Principal,
     PullRequest,
     PullRequestStatus,
 )
@@ -184,6 +187,12 @@ class TestGetPR:
 
 class TestMergePR:
     """Tests for POST /api/v1/forge/repos/prs/{pr_number}/merge."""
+
+    @pytest.fixture(autouse=True)
+    def _as_admin(self, client: TestClient) -> None:
+        client.app.dependency_overrides[extract_principal] = lambda: Principal(
+            user_id="admin", email="admin@example.test", tenant_id="default", roles=[ADMIN_ROLE]
+        )
 
     def test_merge_pr_success(self, client: TestClient, mock_service: MagicMock):
         """Merges a PR successfully."""
