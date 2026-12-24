@@ -12,12 +12,15 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from niuu.adapters.forge_request_signature import ForgeRequestSigner, ForgeRequestVerifier
+from niuu.adapters.outbound.forge_peering_http import GuildPeerClient
 from niuu.adapters.routed_integrations import RoutedIntegrationRepository
 from niuu.adapters.workload_identity.key_file import (
     SigningKeyFileError,
     load_or_create_rsa_key_pem,
 )
 from niuu.config_models import WorkloadIdentityConfig
+from niuu.domain.forge_peering import FORGE_REQUEST_PATH
 from niuu.domain.guild_membership import GuildMembership
 from niuu.domain.services.forge_session_token import ForgeSessionTokenService
 from niuu.domain.services.mesh_certificate import MeshCertificateIssuer
@@ -27,6 +30,7 @@ from niuu.mesh.config import MeshAttestationConfig
 from niuu.mesh.platform_events import SigningBus
 from niuu.mesh.platform_identity import start_platform_signer
 from niuu.ports.credentials import CredentialRefreshLockPort
+from niuu.ports.forge_peering import ForgeRequestNonces
 from niuu.ports.http_auth import HttpAuthPort
 from niuu.ports.workload_identity import WorkloadTokenIssuer
 from niuu.utils import import_class, resolve_secret_kwargs
@@ -67,6 +71,7 @@ from volundr.domain.project_memory import (
 )
 from volundr.domain.project_ports import ProjectMemberRepository
 from volundr.domain.services.client_credentials import ClientCredentialsMinter
+from volundr.domain.services.forge_peer_key import ForgePeerKeyService
 from volundr.domain.services.integration_registry import IntegrationRegistry
 from volundr.domain.services.mesh_identity import ForgeMeshCertificateSource
 from volundr.domain.services.oauth_clients import (
@@ -616,6 +621,19 @@ def create_project_team_service(
         projects.team_changed = teams.changed
         projects.team_is_copy = teams.is_copy
     return teams
+
+
+def project_identity(settings: Settings, guild_membership: GuildMembership | None) -> str:
+    """The name this Forge is configured to use in project links.
+
+    ``projects.instance_id``, else its instance id in its Guild (the id its sessions are
+    already stamped with); empty when neither is configured.
+    """
+    if settings.projects.instance_id:
+        return settings.projects.instance_id
+    if guild_membership is None or guild_membership.instance is None:
+        return ""
+    return guild_membership.instance.id
 
 
 def _create_codex_credential_broker(
@@ -1288,3 +1306,51 @@ async def _sign_forge_platform_events(
     if signer is None:
         return bus
     return SigningBus(bus, signer)
+
+
+@dataclass(frozen=True)
+class ForgePeering:
+    """This Forge's signing identity, its way to the Guild and its check on incoming requests."""
+
+    signer: ForgeRequestSigner
+    client: GuildPeerClient
+    verifier: ForgeRequestVerifier
+
+
+async def build_forge_peering(
+    settings: Settings,
+    guild_membership: GuildMembership | None,
+    *,
+    store: CredentialStorePort,
+    lock: CredentialRefreshLockPort,
+    nonces: ForgeRequestNonces,
+) -> ForgePeering | None:
+    """Cross-Forge requests, when ``guild.peering.enabled``; ``None`` when it is off.
+
+    Enabled without the Forge's Guild identity, or with a credential store that cannot
+    keep the signing key, is fatal at startup.
+    """
+    config = settings.guild.peering
+    if not config.enabled:
+        return None
+    if guild_membership is None or guild_membership.instance is None:
+        raise ValueError(
+            "guild.peering.enabled needs guild.url, guild.instanceId, guild.instanceName and "
+            "guild.instanceSlug: this Forge signs requests as that Guild instance"
+        )
+    forge_id = guild_membership.instance.id
+    signer = ForgeRequestSigner(forge_id, await ForgePeerKeyService(store, lock).ensure(forge_id))
+    client = GuildPeerClient(
+        guild_membership.guild_url,
+        signer,
+        timeout_seconds=config.request_timeout_seconds,
+    )
+    verifier = ForgeRequestVerifier(
+        directory=client,
+        nonces=nonces,
+        path=FORGE_REQUEST_PATH,
+        audience=forge_id,
+        target=forge_id,
+        max_age_seconds=config.signature_max_age_seconds,
+    )
+    return ForgePeering(signer=signer, client=client, verifier=verifier)

@@ -313,3 +313,4 @@ data:
         {{- toYaml .Values.sharedIntegrations.auth | nindent 8 }}
       base_url: {{ .Values.sharedIntegrations.baseUrl | quote }}
       timeout_seconds: {{ .Values.sharedIntegrations.timeoutSeconds | default 30.0 }}
+      adapters: {{ .Values.sharedIntegrations.adapters | toJson }}

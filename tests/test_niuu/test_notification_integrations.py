@@ -21,6 +21,7 @@ from niuu.adapters.notifications.webhook import (
     WebhookNotificationAdapter,
     WebhookNotificationSink,
 )
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.models import IntegrationConnection, IntegrationType
 from niuu.ports.channel_resolver import NotificationChannelUnavailableError
 from niuu.ports.notifications import (
@@ -76,6 +77,7 @@ def resolver(*connections, credentials=None, **kwargs) -> IntegrationSinkResolve
         if credentials is not None
         else {"user:user-1:tg": {"bot_token": "tok", "chat_id": "42"}}
     )
+    kwargs.setdefault("adapters", ConnectionAdapters([f"{__name__}.CustomSink", "no.such.Module"]))
     return IntegrationSinkResolver(StubIntegrationRepo(list(connections)), store, **kwargs)
 
 

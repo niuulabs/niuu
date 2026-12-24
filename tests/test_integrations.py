@@ -18,6 +18,7 @@ from niuu.adapters.http_integrations import (
     HTTPIntegrationRepository,
     UnsupportedIntegrationQueryError,
 )
+from niuu.domain.connection_adapters import ConnectionAdapters
 from tracker.ports import IssueTrackerProvider
 from volundr.adapters.inbound.rest_integrations import (
     CredentialEnrollmentResponse,
@@ -244,9 +245,12 @@ class TestTrackerFactory:
 
     async def test_third_party_adapter_is_built_from_its_own_class(
         self,
-        tracker_factory: TrackerFactory,
+        mock_credential_store: AsyncMock,
         sample_connection: IntegrationConnection,
     ):
+        tracker_factory = TrackerFactory(
+            mock_credential_store, ConnectionAdapters(["acme.trackers.AcmeTracker"])
+        )
         conn = replace(sample_connection, adapter="acme.trackers.AcmeTracker")
         acme_class = MagicMock()
 

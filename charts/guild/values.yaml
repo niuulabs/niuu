@@ -161,6 +161,15 @@ guild:
   # GET /api/v1/forge/guild with the node this Guild targets by default; empty
   # answers 404 there.
   url: ""
+  # -- Relay requests the Forges sign for their sessions (docs/operator/forge-peering.md).
+  # Which Forge may sign, and for which tenants, is config.peer_tenants on its entry in
+  # registry.instances; a Forge without it signs for nobody.
+  peering:
+    enabled: false
+    # -- Refuse a signed request whose timestamp differs more than this from this host's clock.
+    signatureMaxAgeSeconds: 30
+    # -- How long one request to a Forge may take.
+    requestTimeoutSeconds: 60
 
 workloadIdentity:
   enabled: false

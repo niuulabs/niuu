@@ -3761,7 +3761,13 @@ class ProjectsConfig(BaseModel):
     """Storage adapters and bounded checkpoint limits; workflows live in agent skills."""
 
     enabled: bool = True
-    instance_id: str = ""
+    instance_id: str = Field(
+        default="",
+        description=(
+            "The name this Forge gives itself in project links; unique among the Forges "
+            "of a Guild. Empty: guild.instanceId, else server_public_host."
+        ),
+    )
     repository_adapter: str = (
         "volundr.adapters.outbound.postgres_projects.PostgresProjectRepository"
     )

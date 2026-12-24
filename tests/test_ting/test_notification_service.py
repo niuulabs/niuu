@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.models import IntegrationConnection, IntegrationType
 from niuu.ports.channel_resolver import NotificationChannelUnavailableError
 from niuu.ports.notifications import NotificationDeliveryError
@@ -429,7 +430,9 @@ class TestNotificationChannelFactory:
         )
         repo = StubIntegrationRepo(connections=[conn])
         cred_store = StubCredentialStore(values={"user:user-1:cred": {"key": "val"}})
-        factory = NotificationChannelFactory(repo, cred_store)
+        factory = NotificationChannelFactory(
+            repo, cred_store, adapters=ConnectionAdapters(["nonexistent.module.Adapter"])
+        )
         with pytest.raises(
             NotificationChannelUnavailableError, match="nonexistent.module.Adapter.*ModuleNotFound"
         ) as raised:

@@ -49,15 +49,15 @@ LEAVE_HOOKS_DIR = "/etc/niuu/leave.d"
 #: program's own. Killing Forge's ssh client does not end what it started: without a terminal
 #: the host gets no signal, and a scan would run on beside the next check's. So the host ends
 #: the check itself when Forge has stopped waiting for it: sshd starts each command in a
-#: process group of its own, and the whole group is ended.
+#: process group of its own, and the whole group is ended. A quick check stops its timer while
+#: the timer is still starting, so the trap takes the sleep from ``$!``, which is set the moment
+#: it exists, and ends it with KILL, which it cannot miss.
 BOUND_SH = r"""
 bound=$1; shift
 (
-  pause=
-  trap '[ -n "$pause" ] && kill "$pause"; exit 0' TERM
+  trap 'kill -KILL "$!"; exit 0' TERM
   sleep "$bound" &
-  pause=$!
-  wait "$pause" && kill -TERM 0
+  wait "$!" && kill -TERM 0
 ) </dev/null >/dev/null 2>&1 &
 watchdog=$!
 trap 'kill "$watchdog" 2>/dev/null' EXIT

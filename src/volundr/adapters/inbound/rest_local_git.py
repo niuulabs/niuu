@@ -12,10 +12,12 @@ import logging
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
+from volundr.adapters.inbound.session_access import authorize_session
 from volundr.domain.ports import GitWorkspacePort, SessionRepository
+from volundr.domain.services.session import SessionService
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +147,7 @@ def create_local_git_router(
     session_repository: SessionRepository,
     sessions_base: str = DEFAULT_SESSIONS_BASE,
     *,
+    session_service: SessionService,
     prefix: str = "/api/v1/forge",
 ) -> APIRouter:
     """Create FastAPI router for local git workspace endpoints."""
@@ -157,12 +160,13 @@ def create_local_git_router(
         tags=["Git Workspace"],
         summary="Get PR status for a session workspace",
     )
-    async def get_pr_status(session_id: UUID) -> PRStatusResponse | None:
+    async def get_pr_status(request: Request, session_id: UUID) -> PRStatusResponse | None:
         """Detect the current PR for a session's workspace branch.
 
         Runs ``gh pr view`` in the workspace directory. Returns null
         if no PR exists or ``gh`` is not installed.
         """
+        await authorize_session(request, session_service, session_id, "read")
         session = await session_repository.get(session_id)
         if session is None:
             raise HTTPException(
@@ -190,8 +194,9 @@ def create_local_git_router(
         tags=["Git Workspace"],
         summary="List changed files in the session workspace",
     )
-    async def get_diff_files(session_id: UUID) -> DiffFilesResponse:
+    async def get_diff_files(request: Request, session_id: UUID) -> DiffFilesResponse:
         """Return files changed relative to HEAD with addition/deletion counts."""
+        await authorize_session(request, session_service, session_id, "read")
         session = await session_repository.get(session_id)
         if session is None:
             raise HTTPException(
@@ -219,6 +224,7 @@ def create_local_git_router(
         summary="Get unified diff for a specific file",
     )
     async def get_file_diff(
+        request: Request,
         session_id: UUID,
         path: str = Query(..., description="File path relative to workspace root"),
         base_branch: str = Query(
@@ -229,6 +235,7 @@ def create_local_git_router(
         """Return the unified diff for a single file in the session workspace."""
         _validate_path(path)
         _validate_no_flag(base_branch, "base_branch")
+        await authorize_session(request, session_service, session_id, "read")
         session = await session_repository.get(session_id)
         if session is None:
             raise HTTPException(
@@ -247,6 +254,7 @@ def create_local_git_router(
         summary="Get recent commits for a session workspace",
     )
     async def get_commits(
+        request: Request,
         session_id: UUID,
         since: str | None = Query(
             default=None,
@@ -256,6 +264,7 @@ def create_local_git_router(
         """Return the recent commit log for the session workspace."""
         if since is not None:
             _validate_no_flag(since, "since")
+        await authorize_session(request, session_service, session_id, "read")
         session = await session_repository.get(session_id)
         if session is None:
             raise HTTPException(

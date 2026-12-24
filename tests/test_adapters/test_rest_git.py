@@ -25,6 +25,14 @@ from volundr.domain.services.git_workflow import (
     GitWorkflowService,
     SessionNotFoundError,
 )
+from volundr.domain.services.session import SessionService
+
+
+def _permitting_session_service() -> MagicMock:
+    """Access is covered by test_rest_session_access; these tests are about git."""
+    service = MagicMock(spec=SessionService)
+    service.require_access = AsyncMock()
+    return service
 
 
 def _make_pr(
@@ -64,7 +72,7 @@ def mock_service() -> MagicMock:
 def client(mock_service: MagicMock) -> TestClient:
     """Create a test client with git workflow routes."""
     app = FastAPI()
-    router = create_git_router(mock_service)
+    router = create_git_router(mock_service, session_service=_permitting_session_service())
     app.include_router(router)
     return TestClient(app)
 

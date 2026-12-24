@@ -5,7 +5,7 @@ import inspect
 import logging
 import os
 import urllib.parse
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from functools import partial
@@ -25,11 +25,13 @@ from niuu.adapters.inbound.rest_pats import create_pats_router
 from niuu.adapters.inbound.rest_realms import create_realms_router
 from niuu.adapters.outbound.git_registry import create_provenance_verifier
 from niuu.adapters.postgres_credential_refresh_lock import PostgresCredentialRefreshLock
+from niuu.adapters.postgres_forge_nonces import PostgresForgeRequestNonces
 from niuu.adapters.postgres_realms import PostgresRealmRepository
 from niuu.build_identity import build_identity
 from niuu.cap_telemetry import health_counts
 from niuu.config_models import SessionPreviewConfig
 from niuu.cors import apply_cors_middleware
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.guild_membership import GuildInstance
 from niuu.domain.services.realm import RealmService
 from niuu.service_integrations import (
@@ -52,6 +54,7 @@ from sleipnir.adapters.audit_postgres import PostgresAuditRepository
 from sleipnir.adapters.audit_subscriber import AuditSubscriber
 from volundr.adapters.inbound.auth import extract_principal
 from volundr.adapters.inbound.durable_transcripts import DurableTranscripts
+from volundr.adapters.inbound.forge_peer_forwarding import PeerForwarder
 from volundr.adapters.inbound.forge_session_auth import ForgeSessionAuthMiddleware
 from volundr.adapters.inbound.rest import create_router
 from volundr.adapters.inbound.rest_admin_settings import create_admin_settings_router
@@ -69,10 +72,12 @@ from volundr.adapters.inbound.rest_compute_metadata import create_compute_metada
 from volundr.adapters.inbound.rest_credentials import create_canonical_credentials_router
 from volundr.adapters.inbound.rest_events import create_events_router
 from volundr.adapters.inbound.rest_forge_mcp import create_forge_mcp_router
+from volundr.adapters.inbound.rest_forge_peer import create_forge_peer_router
 from volundr.adapters.inbound.rest_git import create_git_router
 from volundr.adapters.inbound.rest_guild import create_guild_router
 from volundr.adapters.inbound.rest_integrations import create_canonical_integrations_router
 from volundr.adapters.inbound.rest_issues import create_canonical_issues_router
+from volundr.adapters.inbound.rest_machines import create_machines_router
 from volundr.adapters.inbound.rest_memory_context import create_memory_context_router
 from volundr.adapters.inbound.rest_memory_gateway import create_memory_gateway_router
 from volundr.adapters.inbound.rest_memory_proposals import create_memory_proposals_router
@@ -204,6 +209,7 @@ from volundr.composition_builders import (  # noqa: F401
     _sign_forge_platform_events,
     _start_sleipnir_bus,
     _validate_remote_room_role_config,
+    build_forge_peering,
     create_integration_repository,
     create_oauth_client_registry,
     create_oauth_token_refresh_service,
@@ -212,6 +218,7 @@ from volundr.composition_builders import (  # noqa: F401
     create_project_team_service,
     create_session_voice_service,
     integration_database_pool,
+    project_identity,
     require_memory_credentials,
     require_presented_file_uploads,
     with_oauth_device_runner,
@@ -244,6 +251,7 @@ from volundr.domain.services.mesh_identity import MeshIdentityService
 from volundr.domain.services.mount_strategies import SecretMountStrategyRegistry
 from volundr.domain.services.notification_images import NotificationImageWorker
 from volundr.domain.services.notifications import NotificationService, engine_resolver_for
+from volundr.domain.services.peer_launch import PeerLaunches
 from volundr.domain.services.resident_runtime import (
     ResidentRuntimeNotFoundError,
     ResidentRuntimeService,
@@ -453,6 +461,7 @@ def _create_notification_delivery(
     credential_store: Any,
     device_repository: Any,
     team: Any = None,
+    connection_adapters: ConnectionAdapters | None = None,
 ) -> NotificationDelivery | None:
     """Compose the outbox dispatcher (``notifications.dispatcher.enabled``).
 
@@ -473,6 +482,7 @@ def _create_notification_delivery(
         device_repository=device_repository,
         push_channel=push_channel,
         team=team,
+        connection_adapters=connection_adapters,
     )
 
 
@@ -521,6 +531,15 @@ def _ensure_preview_cache_dir_writable(preview_cache_dir: Path) -> None:
             "writable volume there (chart: previewCache.mountPath) or point "
             "preview_cache_dir at a writable path."
         ) from exc
+
+
+def _member_lookup(users: PostgresUserRepository) -> Callable[[str, str], Awaitable[bool]]:
+    """Whether this Forge holds a user as a member of a tenant."""
+
+    async def is_member(user_id: str, tenant_id: str) -> bool:
+        return any(m.tenant_id == tenant_id for m in await users.get_memberships(user_id))
+
+    return is_member
 
 
 async def _broadcast_periodic_updates(broadcaster: InMemoryEventBroadcaster) -> None:
@@ -1387,6 +1406,7 @@ def create_app(
                         reserved_cpu=hosts_config.reserved_cpu,
                         reserved_memory_mib=hosts_config.reserved_memory_mib,
                     )
+                    pod_manager.configure_hosts(compute_host_service)
                     if join_endpoint.tls is not None and hosts_config.join_listener is not None:
                         from volundr.adapters.inbound.host_join_listener import (
                             HostJoinListener,
@@ -1475,6 +1495,10 @@ def create_app(
                 ],
             )
             integration_registry = IntegrationRegistry(integration_definitions)
+            connection_adapters = ConnectionAdapters.declared_by(
+                integration_registry.list_definitions(),
+                settings.integrations.seed_connections,
+            )
             integration_repo = create_integration_repository(settings, integration_pool, pool)
             # Misconfigured voice is fatal here, not on a session's first call. A provider's
             # key is the configured credential, else the owner's own connection for it.
@@ -1559,6 +1583,7 @@ def create_app(
                 integration_repository=integration_repo,
                 credential_store=credential_store,
                 device_repository=device_repository,
+                connection_adapters=connection_adapters,
                 team=TeamDelivery(
                     recipient_email=_recipient_email,
                     usage=PostgresIntegrationUsageLog(integration_pool),
@@ -1599,7 +1624,7 @@ def create_app(
             app.state.notification_dispatcher = (
                 notification_delivery.dispatcher if notification_delivery is not None else None
             )
-            tracker_factory = TrackerFactory(credential_store)
+            tracker_factory = TrackerFactory(credential_store, connection_adapters)
             oauth_clients = create_oauth_client_registry(
                 settings,
                 credential_store=credential_store,
@@ -1629,6 +1654,7 @@ def create_app(
                 integration_repo=integration_repo,
                 integration_registry=integration_registry,
                 credential_store=credential_store,
+                adapters=connection_adapters,
             )
             session_room_port = SkuldRoomAdapter(
                 repository,
@@ -1723,6 +1749,10 @@ def create_app(
                     for key, definition in settings.session_definitions.items()
                 },
                 default_definition=settings.default_definition,
+                integration_adapters={
+                    definition.slug: definition.adapter
+                    for definition in integration_registry.list_definitions()
+                },
                 integration_vendors={
                     definition.slug: definition.model_vendor
                     for definition in integration_registry.get_definitions_by_type(
@@ -2085,11 +2115,13 @@ def create_app(
                     raise TypeError("Project repository adapter must implement ProjectRepository")
                 if not isinstance(project_workspace, ProjectWorkspace):
                     raise TypeError("Project workspace adapter must implement ProjectWorkspace")
+                configured_identity = project_identity(settings, guild_membership)
                 project_service = ProjectService(
                     project_repository,
                     project_workspace,
                     session_service,
-                    instance_id=project_config.instance_id or settings.server_public_host,
+                    instance_id=configured_identity or settings.server_public_host,
+                    former_instance_id=settings.server_public_host if configured_identity else "",
                     members=project_member_repository,
                     users=user_repository,
                 )
@@ -2273,6 +2305,15 @@ def create_app(
             app.include_router(create_canonical_credentials_router(credential_service))
             app.include_router(create_canonical_secrets_router(mcp_provider, secret_manager))
             app.include_router(create_forge_mcp_servers_router(mcp_provider, guild_membership))
+            app.include_router(
+                create_machines_router(
+                    pod_manager=pod_manager,
+                    mcp_provider=mcp_provider,
+                    host_service=compute_host_service,
+                    pool_service=compute_pool,
+                    guild_membership=guild_membership,
+                )
+            )
 
             app.include_router(create_integrations_settings_router())
             app.include_router(
@@ -2345,6 +2386,7 @@ def create_app(
             )
             git_router = create_git_router(
                 git_workflow_service,
+                session_service=session_service,
                 prefix="/api/v1/forge",
             )
             app.include_router(git_router)
@@ -2382,6 +2424,7 @@ def create_app(
             local_git_router = create_local_git_router(
                 local_git_service,
                 session_repository=repository,
+                session_service=session_service,
                 prefix="/api/v1/forge",
             )
             app.include_router(local_git_router)
@@ -2513,6 +2556,33 @@ def create_app(
             )
             app.include_router(session_log_router)
             app.include_router(create_guild_router(guild_membership, prefix="/api/v1/forge"))
+            forge_peering = await build_forge_peering(
+                settings,
+                guild_membership,
+                store=credential_store,
+                lock=PostgresCredentialRefreshLock(pool),
+                nonces=PostgresForgeRequestNonces(pool),
+            )
+            if forge_peering is not None:
+                app.state.peer_forwarder = PeerForwarder(
+                    forge_peering.client,
+                    forge_name=guild_membership.instance.name,
+                    discovery_timeout_seconds=(settings.guild.peering.discovery_timeout_seconds),
+                    launches=PeerLaunches(
+                        get_session=session_service.get_session,
+                        projects=project_service,
+                        forge_id=forge_peering.signer.forge_id,
+                    ),
+                )
+                app.include_router(
+                    create_forge_peer_router(
+                        forge_id=forge_peering.signer.forge_id,
+                        public_key=forge_peering.signer.public_key,
+                        verifier=forge_peering.verifier,
+                        get_session=session_service.get_session,
+                        is_member=_member_lookup(user_repository),
+                    )
+                )
             if artifact_service is not None:
                 app.include_router(
                     create_artifacts_router(
@@ -2528,7 +2598,7 @@ def create_app(
                     InstanceIdentity(
                         host=resolve_host(settings),
                         tailnet_name=resolve_tailnet_name(settings),
-                        instance_id=settings.projects.instance_id,
+                        instance_id=project_identity(settings, guild_membership),
                     )
                 )
             )

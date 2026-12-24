@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -67,8 +68,12 @@ class ProjectRepository(ABC):
     async def get(self, project_id: UUID) -> ForgeProject | None: ...
 
     @abstractmethod
-    async def register(self, project: ForgeProject) -> ForgeProject:
+    async def register(
+        self, project: ForgeProject, members: Sequence[ProjectMember] = ()
+    ) -> ForgeProject:
         """Store the project and, in the same transaction, its creator as an ``owner`` member.
+
+        ``members`` are stored in that transaction too, when the project is new.
 
         A project with no ``owner_id`` (no identity, single-user mode) has no member to record.
         """

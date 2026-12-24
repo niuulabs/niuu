@@ -200,7 +200,8 @@ def create_forge_mcp_router(
                 http_client=_client,
                 headers=_caller_headers(request),
                 timeout_s=config.request_timeout_seconds,
-                single_node=True,
+                # With guild.peering on, this Forge forwards to the owner's other Forges.
+                single_node=getattr(request.app.state, "peer_forwarder", None) is None,
             )
             return ForgeMcpToolbox(
                 client=client,

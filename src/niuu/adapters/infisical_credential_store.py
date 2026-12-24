@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import httpx
 
+from niuu.domain.credential_names import require_credential_name
 from niuu.domain.models import SecretType, StoredCredential
 from niuu.ports.credentials import CredentialStorePort
 
@@ -95,6 +96,7 @@ class InfisicalCredentialStore(CredentialStorePort):
 
     def _credential_folder(self, owner_type: str, owner_id: str, name: str) -> str:
         """Build folder path for a credential's fields."""
+        require_credential_name(name)
         return f"/{owner_type}s/{owner_id}/{name}"
 
     def _owner_folder(self, owner_type: str, owner_id: str) -> str:
@@ -309,6 +311,8 @@ class InfisicalCredentialStore(CredentialStorePort):
         owner_id: str,
         name: str,
     ) -> StoredCredential | None:
+        if not name:
+            return None  # no credential: the connection names none
         folder_path = self._credential_folder(owner_type, owner_id, name)
         secrets = await self._list_secrets_in_folder(folder_path)
 
@@ -324,6 +328,8 @@ class InfisicalCredentialStore(CredentialStorePort):
         owner_id: str,
         name: str,
     ) -> dict[str, str] | None:
+        if not name:
+            return None  # no credential: the connection names none
         folder_path = self._credential_folder(owner_type, owner_id, name)
         secrets = await self._list_secrets_in_folder(folder_path)
 
@@ -345,6 +351,8 @@ class InfisicalCredentialStore(CredentialStorePort):
         owner_id: str,
         name: str,
     ) -> None:
+        if not name:
+            return
         folder_path = self._credential_folder(owner_type, owner_id, name)
         secrets = await self._list_secrets_in_folder(folder_path)
 

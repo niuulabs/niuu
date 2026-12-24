@@ -53,7 +53,7 @@ def platform() -> MagicMock:
 def forge(platform: MagicMock) -> tuple[TestClient, MagicMock]:
     workflow = MagicMock()
     workflow.merge_pr = AsyncMock(return_value=True)
-    return _client(create_git_router(workflow)), workflow
+    return _client(create_git_router(workflow, session_service=MagicMock())), workflow
 
 
 def _shared_client(platform: MagicMock, own: MagicMock | None) -> TestClient:

@@ -1353,8 +1353,12 @@ async def _instances_serving_tags(
     *,
     tags: list[str],
     match: str,
+    own_tags: bool = True,
 ) -> tuple[list[RegisteredInstance], dict[str, str]]:
     """Instances that can serve the selector, and the ones whose hosts could not be read.
+
+    With ``own_tags=False`` only a host's tags count, as for a launch's own
+    ``workload_config.host_selector``.
 
     An instance serves it when its own tags match, or when its own tags together with
     ONE of its host tag sets do (``niuu.domain.tags.satisfiable``). Only an instance
@@ -1362,7 +1366,7 @@ async def _instances_serving_tags(
     an unreadable instance's name to the reason: it is neither eligible nor dropped
     without a trace.
     """
-    to_read = [i for i in instances if not matches_tags(i.tags, tags, match)]
+    to_read = [i for i in instances if not (own_tags and matches_tags(i.tags, tags, match))]
     unreadable: dict[str, str] = {}
     serving = {i.id for i in instances} - {i.id for i in to_read}
 
@@ -1372,7 +1376,7 @@ async def _instances_serving_tags(
         except _HostTagSetsUnreadableError as exc:
             unreadable[instance.name] = str(exc)
             return
-        if satisfiable(instance.tags, tag_sets, tags, match):
+        if satisfiable(instance.tags if own_tags else [], tag_sets, tags, match):
             serving.add(instance.id)
 
     await asyncio.gather(*(read_one(i) for i in to_read))
@@ -1512,6 +1516,56 @@ async def _resolve_target_instance(
         )
     default_instance = next((instance for instance in instances if instance.is_default), None)
     return default_instance or instances[0]
+
+
+def _host_selector_tags(body: dict[str, Any]) -> tuple[list[str], str] | None:
+    """The tags a launch's own host selector asks of a machine, when it is well formed.
+
+    A malformed one is left for the Forge that takes the launch to refuse.
+    """
+    workload_config = body.get("workload_config")
+    selector = workload_config.get(HOST_SELECTOR_KEY) if isinstance(workload_config, dict) else None
+    if not isinstance(selector, dict):
+        return None
+    tags, match = selector.get("tags"), selector.get("match") or "all"
+    if not tags or not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        return None
+    return (tags, match) if match in ("all", "any") else None
+
+
+async def _instance_for_host_selector(
+    service: InstanceService,
+    principal: Principal,
+    tags: list[str],
+    match: str,
+    *,
+    request: Request,
+    embedded_app: ASGIApp | None,
+) -> RegisteredInstance:
+    """A Forge with a host carrying ``tags``, for a launch that names no Forge.
+
+    Sending such a launch to the default Forge would ignore the selector when its
+    machines lack those tags, or when it has no machines at all.
+    """
+    instances = await service.list_visible(principal, kind=InstanceKind.VOLUNDR, enabled_only=True)
+    if _is_session_principal(principal):
+        instances = _local_only(instances)
+    serving, unreadable = await _instances_serving_tags(
+        instances, request, embedded_app, tags=tags, match=match, own_tags=False
+    )
+    if serving:
+        return next((i for i in serving if i.is_default), serving[0])
+    detail = (
+        f"No enabled Volundr instance has a host for workload_config.{HOST_SELECTOR_KEY} "
+        f"tags {sorted(tags)} (match={match})"
+    )
+    if not unreadable:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+    named = "; ".join(f"{name} ({reason})" for name, reason in sorted(unreadable.items()))
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f"{detail}, and these instances' hosts could not be read: {named}",
+    )
 
 
 async def _session_route_guard(connection: HTTPConnection) -> None:
@@ -1994,8 +2048,14 @@ def create_volundr_router(
             return None
         return value if isinstance(value, str) and value else None
 
-    async def _normalize_parent(request: Request, principal: Principal, parent: Any) -> Any:
-        """Clients name hosts by Guild id or slug; project links use the host's project id."""
+    async def _normalize_parent(
+        request: Request, principal: Principal, parent: Any, target: RegisteredInstance
+    ) -> Any:
+        """Clients name hosts by Guild id or slug; project links use the host's project id.
+
+        *target* is the Forge that stores the link, and it reads a parent under its own name
+        as one of its own sessions. A parent on another Forge with that same name is refused.
+        """
         if not isinstance(parent, dict):
             return parent
         value = parent.get("instance_id")
@@ -2006,7 +2066,18 @@ def create_volundr_router(
         if match is None:
             return parent
         project_instance = await _host_project_instance_id(match, request)
-        return {**parent, "instance_id": project_instance} if project_instance else parent
+        if not project_instance:
+            return parent
+        if match.id != target.id:
+            if project_instance == await _host_project_instance_id(target, request):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    f"Forges '{match.name}' (the parent's) and '{target.name}' both call "
+                    f"themselves '{project_instance}' in projects, so a link between them "
+                    "would read as local. Give each its own name: set guild.instanceId "
+                    "(its id in this Guild) or projects.instance_id on each.",
+                )
+        return {**parent, "instance_id": project_instance}
 
     async def _locate_project(
         request: Request,
@@ -2685,6 +2756,15 @@ def create_volundr_router(
         tags = list(target_tags) if target_tags else None
         if tags:
             _refuse_caller_host_selector(body)
+        elif not requested_instance_id and (selector := _host_selector_tags(body)):
+            instance = await _instance_for_host_selector(
+                service,
+                principal,
+                *selector,
+                request=request,
+                embedded_app=embedded_forge_app,
+            )
+            return instance, body
         instance = await _resolve_target_instance(
             service,
             principal,
@@ -2722,7 +2802,7 @@ def create_volundr_router(
                     **(
                         {
                             "parent": await _normalize_parent(
-                                request, principal, coordination["parent"]
+                                request, principal, coordination["parent"], instance
                             )
                         }
                         if coordination.get("parent")
@@ -5049,7 +5129,7 @@ def create_volundr_router(
         if data.role is not None:
             forwarded["role"] = data.role
         if "parent" in data.model_fields_set:
-            forwarded["parent"] = await _normalize_parent(request, principal, data.parent)
+            forwarded["parent"] = await _normalize_parent(request, principal, data.parent, owner)
         response = await _request_remote(
             owner,
             request,
@@ -5429,6 +5509,22 @@ def create_volundr_router(
     projects_id_refreshing: set[str] = set()
     projects_id_failing: set[str] = set()
 
+    projects_ids_shared: set[tuple[str, str, str]] = set()
+
+    def _report_shared_projects_id(projects_id: str, first: str, second: str) -> None:
+        """Said once per pair: these Forges cannot be told apart by their parent links."""
+        if (projects_id, first, second) in projects_ids_shared:
+            return
+        projects_ids_shared.add((projects_id, first, second))
+        logger.error(
+            "Forge instances %s and %s both call themselves %r in projects, so parents under "
+            "that name carry no guild_instance_id. Set guild.instanceId or "
+            "projects.instance_id on each.",
+            first,
+            second,
+            projects_id,
+        )
+
     async def _refresh_projects_id(request: Request, instance: RegisteredInstance) -> None:
         embedded = _uses_embedded_transport(instance)
         try:
@@ -5474,6 +5570,7 @@ def create_volundr_router(
             return {}
         now = time.monotonic()
         mapping: dict[str, str] = {}
+        shared: set[str] = set()
         for instance in instances:
             projects_id, expires = projects_ids.get(instance.id, (None, 0.0))
             if expires <= now and instance.id not in projects_id_refreshing:
@@ -5482,9 +5579,12 @@ def create_volundr_router(
                     task := asyncio.create_task(_refresh_projects_id(request, instance))
                 )
                 task.add_done_callback(_refresh_done)
-            if projects_id is not None:
-                mapping[projects_id] = instance.id
-        return mapping
+            if projects_id is None:
+                continue
+            if mapping.setdefault(projects_id, instance.id) != instance.id:
+                shared.add(projects_id)
+                _report_shared_projects_id(projects_id, mapping[projects_id], instance.id)
+        return {name: guild_id for name, guild_id in mapping.items() if name not in shared}
 
     def _with_parent_guild_ids(
         request: Request, instances: list[RegisteredInstance], items: list[dict[str, Any]]

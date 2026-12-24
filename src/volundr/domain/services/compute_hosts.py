@@ -35,6 +35,7 @@ from volundr.domain.compute import (
     ComputeLeaseBusyError,
     ComputeLeaseRepository,
     ComputeSlot,
+    HostSelector,
     LeaseState,
 )
 from volundr.domain.compute_hosts import (
@@ -52,6 +53,7 @@ from volundr.domain.compute_hosts import (
 )
 from volundr.domain.services.compute_pool import ComputePoolService
 from volundr.domain.session_runtimes import SessionRuntimeKind
+from volundr.domain.session_size import SlotSize
 from volundr.domain.vm_runtime import SlotLimits
 
 logger = logging.getLogger(__name__)
@@ -469,6 +471,37 @@ class ComputeHostService:
             for binding in await self._compute.slots(host.allocation_id)
             if binding.state in LIVE_SLOT_STATES
         ]
+
+    def slot_size(self, host: RegisteredHost) -> SlotSize:
+        """What one session gets on ``host``."""
+        limits = _limits(self._executions.get(host.execution), host.platform)
+        return SlotSize(
+            machine=host.name,
+            tags=tuple(host.tags),
+            cpu=limits.cpu if limits else None,
+            memory_mib=limits.memory_mib if limits else None,
+            machine_cpus=host.facts.get("cpus"),
+            machine_memory_mib=host.facts.get("memory_mib"),
+        )
+
+    async def slot_sizes(
+        self, *, profile: str | None = None, selector: HostSelector | None = None
+    ) -> list[SlotSize]:
+        """:meth:`slot_size` of every machine a session may be placed on.
+
+        Those are the machines of ``profile`` carrying the selector's tags, with a slot
+        count, that take sessions now. When none of them does (all drained or unreachable),
+        all of them, so a size is not accepted only because its machine is away.
+        """
+        eligible = [
+            host
+            for host in await self.hosts()
+            if host.slots is not None
+            and (profile is None or host.profile == profile)
+            and (selector is None or selector.accepts(host.tags))
+        ]
+        accepting = [host for host in eligible if host.accepting]
+        return [self.slot_size(host) for host in accepting or eligible]
 
     def suggestion(self, host: RegisteredHost) -> tuple[int, tuple[str, ...]] | None:
         execution = self._executions.get(host.execution)

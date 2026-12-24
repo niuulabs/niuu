@@ -11,6 +11,7 @@ import pytest
 from tests.conftest import make_session_participant_service
 from tests.support.forge_session import OWNER, TENANT, ForgeApp, build_forge_app
 from volundr.adapters.inbound.rest import SessionCreate
+from volundr.domain.execution_catalog import HostPlacementError
 from volundr.domain.models import (
     HOSTED_LAUNCH_KEY,
     HOSTED_MEMBERS_KEY,
@@ -1030,3 +1031,15 @@ class TestMemberSource:
             await unit.app.session_service.restart_hosted_member(plain, PRINCIPAL)
         with pytest.raises(HostedUnitError, match="is not a member of a unit"):
             await unit.app.pod_manager.hosted_member_launch(plain)
+
+
+async def test_a_members_size_is_checked_against_its_units_slot(unit: Unit):
+    root = await unit.root()
+    unit.app.pod_manager.ensure_size = AsyncMock(side_effect=HostPlacementError("too big"))
+
+    with pytest.raises(HostPlacementError):
+        await unit.member(root, "coder-1", resource_config={"memory": "64Gi"})
+
+    (asked, resources), _ = unit.app.pod_manager.ensure_size.call_args
+    assert (asked.id, resources) == (root.id, {"memory": "64Gi"})
+    assert [s.name for s in await unit.app.sessions.list()] == [root.name]

@@ -393,6 +393,41 @@ class WorkloadIdentityConfig(BaseModel):
     mappings: list[WorkloadIdentityMappingConfig] = Field(default_factory=list)
 
 
+class GuildPeeringConfig(BaseModel):
+    """Requests between the Forges of one Guild on behalf of their sessions
+    (``guild.peering:``; ``docs/operator/forge-peering.md``).
+
+    Turning it on changes how Forges authenticate each other: a Forge signs requests for
+    the sessions it holds, and the others accept them for the tenants the Guild registry
+    lists in that Forge's ``config.peer_tenants``.
+    """
+
+    enabled: bool = Field(
+        default=False,
+        description="Serve (Guild, Forge) and send (Forge) signed cross-Forge requests.",
+    )
+    signature_max_age_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description="How far a signed request's timestamp may differ from the receiver's "
+        "clock. Older requests are refused (401), which bounds replay.",
+    )
+    request_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description="How long one request between Forges and their Guild may take; past "
+        "it the caller gets an error naming the host that did not answer.",
+    )
+    discovery_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        description="How long a Guild-wide listing or a search for a session waits for each "
+        "other Forge before naming it as unavailable. Keep it below "
+        "forge_mcp.http.request_timeout_seconds, or one silent Forge fails the whole tool "
+        "call.",
+    )
+
+
 class GuildMembershipConfig(BaseModel):
     """The Guild this host belongs to (``guild:`` in the host's config).
 
@@ -415,6 +450,7 @@ class GuildMembershipConfig(BaseModel):
     )
     instance_name: str = Field(default="", description="That instance's display name.")
     instance_slug: str = Field(default="", description="That instance's slug.")
+    peering: GuildPeeringConfig = Field(default_factory=GuildPeeringConfig)
 
     @model_validator(mode="after")
     def _validate_membership(self) -> GuildMembershipConfig:
@@ -433,6 +469,8 @@ class GuildMembershipConfig(BaseModel):
             )
         if any(instance) and not self.url:
             raise ValueError("guild.instance_* names an instance in a Guild, so set guild.url")
+        if self.peering.enabled and not self.url:
+            raise ValueError("guild.peering.enabled needs guild.url: peering goes through it")
         return self
 
     def membership(self) -> GuildMembership | None:
