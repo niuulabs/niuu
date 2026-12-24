@@ -102,6 +102,7 @@ from volundr.domain.services.forge_session_launch import (
     with_forge_mcp,
     without_forge_mcp,
 )
+from volundr.domain.services.launch_spec import require_system_spec
 from volundr.domain.services.session_mcp_servers import (
     MCPServerHostError,
     catalogue_entries,
@@ -431,20 +432,19 @@ class SessionService:
             source = GitSource()
 
         # Resolve launch-spec defaults when a launch spec is specified
-        if launch_spec and self._launch_spec_provider:
-            spec = self._launch_spec_provider.get(launch_spec)
-            if spec is not None:
-                logger.info("Applying launch spec: %s", _sanitize_log(launch_spec))
-                # Use first repo from the spec if caller didn't provide one
-                if isinstance(source, GitSource) and not source.repo and spec.repos:
-                    first_repo = spec.repos[0]
-                    source = GitSource(
-                        repo=first_repo.get("url", ""),
-                        branch=first_repo.get("branch", source.branch or "main"),
-                    )
-                # Use model from the spec directly
-                if not model and spec.model:
-                    model = spec.model
+        if launch_spec:
+            spec = require_system_spec(self._launch_spec_provider, launch_spec)
+            logger.info("Applying launch spec: %s", _sanitize_log(launch_spec))
+            # Use first repo from the spec if caller didn't provide one
+            if isinstance(source, GitSource) and not source.repo and spec.repos:
+                first_repo = spec.repos[0]
+                source = GitSource(
+                    repo=first_repo.get("url", ""),
+                    branch=first_repo.get("branch", source.branch or "main"),
+                )
+            # Use model from the spec directly
+            if not model and spec.model:
+                model = spec.model
 
         repo = source.repo if isinstance(source, GitSource) else ""
 
@@ -2508,13 +2508,16 @@ class SessionService:
 
     def _launch_spec_for(self, name: str | None):
         """The launch spec a start applies (as the launch-spec contributor resolves it)."""
+        if name:
+            return require_system_spec(self._launch_spec_provider, name)
         if self._launch_spec_provider is None:
             return None
-        if name:
-            spec = self._launch_spec_provider.get(name)
-            if spec is not None:
-                return spec
         return self._launch_spec_provider.get_default("session")
+
+    def require_launch_spec(self, name: str | None) -> None:
+        """Refuse a launch naming a spec this Forge does not define, before anything changes."""
+        if name:
+            require_system_spec(self._launch_spec_provider, name)
 
     @property
     def delivers_forge_session(self) -> bool:

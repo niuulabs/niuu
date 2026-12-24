@@ -25,6 +25,18 @@ class LaunchSpecDuplicateNameError(Exception):
     """Raised when a user launch spec name already exists."""
 
 
+def require_system_spec(provider: LaunchSpecProvider | None, name: str) -> LaunchSpec:
+    """The system launch spec a launch names.
+
+    Raises:
+        LaunchSpecNotFoundError: this Forge defines no launch spec of that name.
+    """
+    spec = provider.get(name) if provider is not None else None
+    if spec is None:
+        raise LaunchSpecNotFoundError(f"Launch spec {name!r} is not defined on this Forge")
+    return spec
+
+
 class LaunchSpecService:
     """Service for reading system launch specs and managing user launch specs."""
 

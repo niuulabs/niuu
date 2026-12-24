@@ -16,6 +16,7 @@ from volundr.domain.ports import (
     SessionContributor,
 )
 from volundr.domain.project_memory import MIMIR_SERVER_PREFIX
+from volundr.domain.services.launch_spec import require_system_spec
 from volundr.domain.services.memory_context import MemoryContextError, attached_mounts
 from volundr.domain.services.session_mcp_servers import (
     MCP_SERVERS_KEY,
@@ -463,13 +464,11 @@ class SessionMCPContributor(SessionContributor):
         return dict(source.workload_config or {})
 
     def _resolve_source(self, context: SessionContext) -> LaunchSpec | None:
+        if context.launch_spec:
+            return require_system_spec(self._launch_spec_provider, context.launch_spec)
+
         if self._launch_spec_provider is None:
             return None
-
-        if context.launch_spec:
-            spec = self._launch_spec_provider.get(context.launch_spec)
-            if spec is not None:
-                return spec
 
         if context.workload_type != "session":
             return self._launch_spec_provider.get_default(context.workload_type)

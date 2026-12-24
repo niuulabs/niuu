@@ -168,6 +168,7 @@ from volundr.domain.services import (
     ExternalSessionService,
     ExternalSessionWorkspaceError,
     ForgeService,
+    LaunchSpecNotFoundError,
     ProviderInfo,
     RepoService,
     RepoValidationError,
@@ -1197,7 +1198,7 @@ class SessionCreate(LaunchTarget):
                     "repo": "github.com/acme/backend",
                     "branch": "main",
                 },
-                "launch_spec": "default",
+                "launch_spec": "standard-claude",
             },
         },
     }
@@ -1307,7 +1308,7 @@ class SessionStart(BaseModel):
     model_config = {
         "json_schema_extra": {
             "example": {
-                "launch_spec": "default",
+                "launch_spec": "standard-claude",
             },
         },
     }
@@ -3552,7 +3553,7 @@ def create_router(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
         except HostedUnitNotFoundError as e:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-        except (RepoValidationError, PersonaNotPlayableError) as e:
+        except (RepoValidationError, PersonaNotPlayableError, LaunchSpecNotFoundError) as e:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(e),
@@ -4089,6 +4090,11 @@ def create_router(
         except SessionCapacityError as e:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
+                detail=str(e),
+            )
+        except LaunchSpecNotFoundError as e:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(e),
             )
         except WorkloadTypeRemovedError as e:

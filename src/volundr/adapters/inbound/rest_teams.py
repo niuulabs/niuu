@@ -34,6 +34,7 @@ from volundr.domain.models import (
     SessionSource,
 )
 from volundr.domain.services import (
+    LaunchSpecNotFoundError,
     RepoValidationError,
     SessionCapacityError,
     SessionStateError,
@@ -273,7 +274,7 @@ def create_teams_router(
             raise HTTPException(status.HTTP_403_FORBIDDEN, str(e)) from e
         except HostedUnitNotFoundError as e:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(e)) from e
-        except RepoValidationError as e:
+        except (RepoValidationError, LaunchSpecNotFoundError) as e:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
         except (TeamRuntimeError, SessionCapacityError, SessionStateError) as e:
             raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e

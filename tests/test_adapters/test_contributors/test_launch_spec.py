@@ -11,6 +11,7 @@ from volundr.adapters.outbound.contributors.launch_spec import LaunchSpecContrib
 from volundr.config import MCPServerEntry
 from volundr.domain.models import GitSource, LaunchSpec, Session
 from volundr.domain.ports import SessionContext
+from volundr.domain.services.launch_spec import LaunchSpecNotFoundError
 from volundr.domain.services.session_mcp_servers import (
     SESSION_ID_HEADER,
     SESSION_NAME_HEADER,
@@ -39,7 +40,7 @@ def _spec(name: str = "standard") -> LaunchSpec:
 async def test_no_provider_returns_empty_contribution(session: Session) -> None:
     contributor = LaunchSpecContributor()
 
-    result = await contributor.contribute(session, SessionContext(launch_spec="standard"))
+    result = await contributor.contribute(session, SessionContext())
 
     assert contributor.name == "launch_spec"
     assert result.values == {}
@@ -65,18 +66,23 @@ async def test_explicit_launch_spec_merges_runtime_values(session: Session) -> N
     provider.get_default.assert_not_called()
 
 
-async def test_missing_launch_spec_falls_back_to_default(session: Session) -> None:
-    default = _spec("default")
+async def test_a_missing_launch_spec_is_refused_not_replaced(session: Session) -> None:
     provider = MagicMock()
     provider.get.return_value = None
-    provider.get_default.return_value = default
+    provider.get_default.return_value = _spec("default")
     contributor = LaunchSpecContributor(launch_spec_provider=provider)
 
-    result = await contributor.contribute(session, SessionContext(launch_spec="missing"))
+    with pytest.raises(LaunchSpecNotFoundError, match="'missing' is not defined"):
+        await contributor.contribute(session, SessionContext(launch_spec="missing"))
 
-    assert result.values["resources"] == {"requests": {"cpu": "2"}}
-    provider.get.assert_called_once_with("missing")
-    provider.get_default.assert_called_once_with("session")
+    provider.get_default.assert_not_called()
+
+
+async def test_a_named_spec_with_no_provider_is_refused(session: Session) -> None:
+    contributor = LaunchSpecContributor()
+
+    with pytest.raises(LaunchSpecNotFoundError):
+        await contributor.contribute(session, SessionContext(launch_spec="standard"))
 
 
 async def test_default_absent_returns_empty_contribution(session: Session) -> None:
