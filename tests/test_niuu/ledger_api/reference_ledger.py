@@ -43,6 +43,7 @@ MUTATIONS = frozenset(
         "default_unchecked",
         "plain_edge_after_answer",
         "approval_takes_one_tap",
+        "approval_takes_one_tap_in_views",
         "plain_edge_onto_a_decision",
         "plain_edge_onto_an_approval",
         "plain_edge_onto_a_closed_decision",
@@ -1356,7 +1357,10 @@ class ReferenceLedger:
                     ((needed is None, needed or "", item["created_at"], item["item_id"]), item)
                 )
         rows.sort(key=lambda r: r[0])
-        page, nxt = self._page([self._render_item(i) for _, i in rows], b)
+        shown = [self._render_item(i) for _, i in rows]
+        if "approval_takes_one_tap_in_views" in self.mutations:
+            shown = [{**i, "needs_confirmation": False} for i in shown]
+        page, nxt = self._page(shown, b)
         out: dict[str, Any] = {"name": name, "principal": b["principal"], "items": page}
         if nxt:
             out["next"] = nxt

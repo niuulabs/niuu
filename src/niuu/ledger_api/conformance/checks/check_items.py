@@ -287,9 +287,14 @@ def test_owners_act_on_their_own_items(ledger: Harness) -> None:
 
 def test_an_approval_never_takes_one_tap(ledger: Harness) -> None:
     """needs_confirmation may be left out, which means two taps; on an approval it is never false,
-    before its ask and with it, wherever the item is shown."""
+    before its ask and with it, on the item and in the list its decider answers from."""
     approval = ledger.create_item(kind="approval")
     assert approval.get("needs_confirmation") is not False
     ledger.open_ask(approval["item_id"])
     shown = ledger.get_item(approval["item_id"])["item"]
     assert shown.get("needs_confirmation") is not False
+    listed = [
+        r for r in ledger.view_rows("awaiting_decider") if r["item_id"] == approval["item_id"]
+    ]
+    assert len(listed) == 1, "an approval with an open ask is in its decider's list"
+    assert listed[0].get("needs_confirmation") is not False
