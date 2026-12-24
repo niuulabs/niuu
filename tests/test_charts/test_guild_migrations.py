@@ -21,6 +21,7 @@ GUILD_TABLES = (
     "niuu_nodes",
     "niuu_pairing_codes",
     "guild_project_teams",
+    "forge_request_nonces",
 )
 
 
