@@ -617,34 +617,6 @@ export function buildPresetPayload(
   return buildPresetRuntimePayload(form, presetName);
 }
 
-export function buildPresetComparisonPayload(
-  preset: VolundrLaunchSpec,
-): Omit<VolundrLaunchSpec, 'id' | 'scope' | 'createdAt' | 'updatedAt'> {
-  return {
-    name: preset.name,
-    description: preset.description,
-    isDefault: preset.isDefault,
-    sessionDefinition: preset.sessionDefinition,
-    cliTool: preset.cliTool,
-    workloadType: preset.workloadType,
-    model: preset.model,
-    systemPrompt: preset.systemPrompt,
-    resourceConfig: preset.resourceConfig,
-    mcpServers: preset.mcpServers,
-    terminalSidecar: preset.terminalSidecar,
-    skills: preset.skills,
-    rules: preset.rules,
-    envVars: preset.envVars,
-    envSecretRefs: preset.envSecretRefs,
-    source: preset.source,
-    integrationIds: preset.integrationIds,
-    repos: preset.repos,
-    setupScripts: preset.setupScripts,
-    workspaceLayout: preset.workspaceLayout,
-    workloadConfig: preset.workloadConfig,
-  };
-}
-
 export function buildYamlRuntimeFields(form: WizardForm) {
   return {
     cliTool: deriveCliTool(form.definition) as 'claude' | 'codex' | 'gemini' | 'aider',
@@ -677,13 +649,4 @@ export function buildYamlRuntimeFields(form: WizardForm) {
     setupScripts: form.setupScripts.filter((script) => script.trim()),
     workloadConfig: buildWorkloadConfig(form),
   };
-}
-
-export function hasPresetBackedRuntime(form: WizardForm): boolean {
-  return (
-    form.mcpServers.length > 0 ||
-    Object.keys(buildWorkloadConfig(form)).length > 0 ||
-    form.envVars.some((entry) => entry.key.trim()) ||
-    form.setupScripts.some((script) => script.trim())
-  );
 }
