@@ -38,7 +38,9 @@ work around an open question. The contract: `docs/ledger-api/README.md`; tools: 
    (`optional`/`required`); optionally a `default` the decider may permit. Cite evidence they need as a copy or a
    durable pointer; if the Ledger cannot keep it, the ask is refused — fix the evidence, do not drop it.
 3. Work that must wait for the answer: `ledger_edge_add {from: <your work item>, to: <decision item>,
-   condition: {ask_id, options: [<the ids that permit it>]}}`. A plain dependency on an item with an ask is refused.
+   condition: {ask_id, options: [<the ids that permit it>]}}`. A plain dependency on a decision, an
+   approval or any item with an ask is refused (`conditional_edge_required`): with no ask on it yet, open one with options first
+   (on a new item when it is closed).
    Add these edges before the decider looks: each one is a consequence they must see, so it makes a new ask
    revision, and a card drawn earlier goes stale.
 4. Stop and wait. While the ask is open, do not close the decision item or the waiting work, remove the edge or record

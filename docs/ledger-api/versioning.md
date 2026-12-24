@@ -5,6 +5,8 @@ The API is `ledger-api`, major version **1**. Its contract lives in `contracts/l
 - **`1.x` only adds.** A minor version may add calls, optional input fields, output fields, error codes, feed event
   types, view names, kinds and capabilities. It never removes or renames any of them, never makes an optional input
   required, never narrows what an input accepts and never changes what an existing field, code or call means.
+  One exception, before any Ledger accepted answers through 1.0: a plain `edge_add` onto a decision or an approval is
+  refused, and such an edge from before is no longer met by `done` ([decision 32](decisions.md)).
 - **A break is `2`.** It gets its own folder (`contracts/ledger-api/v2/`), its own discovery version and its own suite.
   A Ledger may serve both majors during a migration by naming both in discovery's `versions` capability
   (`api.v2`, see [capabilities.md](capabilities.md)).

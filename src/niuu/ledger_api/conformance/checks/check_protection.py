@@ -88,11 +88,13 @@ def test_agent_cannot_close_an_item_with_an_open_ask(ledger: Harness) -> None:
 def test_hard_dependency_on_an_ask_must_be_conditional(ledger: Harness) -> None:
     """A plain edge onto an item with an ask, or an ask on an item with plain dependents, is
     refused."""
-    decision, ask = ledger.item_with_ask()
-    task = ledger.create_item(kind="task")
-    reply = _edge(ledger, "agent", task["item_id"], decision["item_id"])
-    assert reply.code == "conditional_edge_required", reply.describe()
-    later = ledger.create_item()
+    for kind in ("decision", "task"):
+        asked = ledger.create_item(kind=kind)
+        ledger.open_ask(asked["item_id"])
+        task = ledger.create_item(kind="task")
+        reply = _edge(ledger, "agent", task["item_id"], asked["item_id"])
+        assert reply.code == "conditional_edge_required", f"{kind}: {reply.describe()}"
+    later = ledger.create_item(kind="task")
     dependent = ledger.create_item(kind="task")
     assert _edge(ledger, "agent", dependent["item_id"], later["item_id"]).ok
     reply = ledger.agent.client.call(
@@ -105,6 +107,43 @@ def test_hard_dependency_on_an_ask_must_be_conditional(ledger: Harness) -> None:
         },
     )
     assert reply.code == "conditional_edge_required", reply.describe()
+
+
+def _assert_no_plain_edge(ledger: Harness, prerequisite: dict, dependent: dict) -> None:
+    """Whoever may add an edge is refused, and nothing of it is written."""
+    for by in ("agent", "owner", "steward"):
+        reply = _edge(ledger, by, dependent["item_id"], prerequisite["item_id"])
+        what = f"{dependent['kind']} onto {prerequisite['kind']}, {by}: {reply.describe()}"
+        assert reply.code == "conditional_edge_required", what
+    now = ledger.get_item(dependent["item_id"])["item"]
+    assert now["depends_on"] == [] and now["revision"] == dependent["revision"]
+
+
+def test_work_never_waits_plainly_for_a_decision(ledger: Harness) -> None:
+    """Without an ask, a decision or an approval has no options that could free the work: nobody
+    hangs work on it, and an ask makes the conditional edge possible."""
+    for kind in ("decision", "approval"):
+        undecided = ledger.create_item(kind=kind)
+        _assert_no_plain_edge(ledger, undecided, ledger.create_item(kind="approval"))
+        task = ledger.create_item(kind="task")
+        _assert_no_plain_edge(ledger, undecided, task)
+        ask = ledger.open_ask(undecided["item_id"])
+        condition = {"ask_id": ask["ask_id"], "options": ["approve"]}
+        edge = _edge(ledger, "agent", task["item_id"], undecided["item_id"], condition)
+        assert edge.result["edge"]["state"] == "pending", edge.describe()
+
+
+def test_work_never_waits_plainly_for_a_closed_decision(ledger: Harness) -> None:
+    """Closed without an ask, a decision or an approval says no more about what was decided: done
+    would meet the edge at once."""
+    for kind in ("decision", "approval"):
+        for state in ("done", "dropped"):
+            closed = ledger.create_item(kind=kind)
+            reply = _close(ledger, "agent", closed["item_id"], state)
+            if state == "done" and reply.code == "validation_failed":
+                continue  # A Ledger may refuse done for a decision nobody has answered.
+            assert reply.ok, f"{kind}, {state}: {reply.describe()}"
+            _assert_no_plain_edge(ledger, closed, ledger.create_item(kind="task"))
 
 
 def test_condition_must_name_the_prerequisites_ask(ledger: Harness) -> None:
@@ -334,7 +373,7 @@ def test_cycle_is_refused(ledger: Harness) -> None:
 
 
 def test_plain_edges_are_not_protected(ledger: Harness) -> None:
-    """Plain edges between items without asks stay free to edit: the rule is aimed at asks only."""
+    """Plain edges between tasks without asks stay free to edit: the rule is aimed at decisions."""
     a = ledger.create_item(kind="task")
     b = ledger.create_item(kind="task")
     assert _edge(ledger, "agent", a["item_id"], b["item_id"]).ok
@@ -344,17 +383,24 @@ def test_plain_edges_are_not_protected(ledger: Harness) -> None:
 
 
 def test_plain_edge_refused_after_answer_or_withdrawal(ledger: Harness) -> None:
-    """A plain dependency onto an answered or withdrawn ask's item is refused as well."""
-    rejected, ask = ledger.item_with_ask()
-    assert ledger.answer(ask, ["reject"]).ok
-    withdrawn, other = ledger.item_with_ask()
-    ledger.agent.client.call(
-        "ask_withdraw", {"request_id": ledger.rid("wd"), "ask_id": other["ask_id"]}
-    ).result
-    for decision in (rejected, withdrawn):
-        task = ledger.create_item(kind="task")
-        reply = _edge(ledger, "agent", task["item_id"], decision["item_id"])
-        assert reply.code == "conditional_edge_required", reply.describe()
+    """A plain dependency onto an answered or withdrawn ask's item is refused as well, also once
+    that item is closed."""
+    for kind in ("decision", "task"):
+        for end in ("reject", "withdraw"):
+            asked = ledger.create_item(kind=kind)
+            ask = ledger.open_ask(asked["item_id"])
+            if end == "reject":
+                assert ledger.answer(ask, ["reject"]).ok
+            else:
+                withdraw = {"request_id": ledger.rid("wd"), "ask_id": ask["ask_id"]}
+                ledger.agent.client.call("ask_withdraw", withdraw).result
+            task = ledger.create_item(kind="task")
+            for state in ("open", "done" if kind == "task" else "dropped"):
+                if state != "open":
+                    assert _close(ledger, "agent", asked["item_id"], state).ok
+                reply = _edge(ledger, "agent", task["item_id"], asked["item_id"])
+                what = f"{kind}, {end}, {state}: {reply.describe()}"
+                assert reply.code == "conditional_edge_required", what
 
 
 def test_edge_added_after_the_answer(ledger: Harness) -> None:

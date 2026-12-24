@@ -18,10 +18,10 @@ addition or, where it would break a reader, by `2`.
    cover today's single, multi-select and free-text items; options are signed sorted.
 6. **One ask per item, immutable decider.** Re-asking is a new revision of the same ask; a withdrawn ask is final (a new
    question is a new item).
-7. **Conditional edges.** A dependency on any item that carries an ask must be conditional; a met edge is never
-   recalled; an edge blocked by a withdrawal is cleared only by its decider or an authority removing it; one blocked by
-   a rejection also returns to pending when the decider or an authority revises the ask. Removing the edge is
-   protected whatever the ask's state; closing follows decision 31.
+7. **Conditional edges.** A dependency on any item that carries an ask must be conditional (32 adds decisions and
+   approvals without one); a met edge is never recalled; an edge blocked by a withdrawal is cleared only by its decider or an authority
+   removing it; one blocked by a rejection also returns to pending when the decider or an authority revises the ask.
+   Removing the edge is protected whatever the ask's state; closing follows decision 31.
 8. **Edges only by `edge_add`.** `item_create` takes no dependencies, so "conditional at capture too" is one rule in
    one call.
 9. **Defaults permitted per revision.** `default_permit` is an authority call recorded from an act of the decider; a revision
@@ -80,3 +80,8 @@ addition or, where it would break a reader, by `2`.
     reported as done. Released work keeps its title, also through a revision or a withdrawal, and an earlier yes never
     releases work added later: otherwise a yes could be spent on other work. This replaced "closing either end is protected whatever the ask's state", which sent every approved
     piece of work back to the decider.
+32. **A decision never frees work by being closed.** Without an ask, a plain edge onto a `decision` or an `approval` was
+    met by `done`, whatever had been decided: a no could start the work. Now only an answer that chose one of the
+    options the edge names does, so the ask comes first. This refuses a call that 1.0 took before, and an edge from
+    before is no longer met by `done`: the one exception to "`1.x` only adds" ([versioning.md](versioning.md)): it was
+    settled before any Ledger accepted answers through 1.0, and the forms of calls and answers are the same.

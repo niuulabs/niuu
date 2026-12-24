@@ -21,7 +21,7 @@ from niuu.ledger_api.client import LedgerCallError, LedgerClient, Reply
 from niuu.ledger_api.conformance.harness import CredentialsError, Harness, load_credentials
 from niuu.ledger_api.conformance.runner import run_conformance
 from tests.test_niuu.ledger_api.conftest import Served
-from tests.test_niuu.ledger_api.reference_ledger import Credential, ReferenceLedger
+from tests.test_niuu.ledger_api.reference_ledger import Credential, Edge, ReferenceLedger
 
 #: Each broken promise, the checks that must catch it, and a -k filter to keep the run short.
 MUTANTS = {
@@ -47,6 +47,29 @@ MUTANTS = {
         {"test_request_id_replays_and_reuse_is_refused", "test_outcome_unknown_retry_replays"},
     ),
     "plain_edge_after_answer": (
+        "check_protection",
+        {"test_plain_edge_refused_after_answer_or_withdrawal"},
+    ),
+    "plain_edge_onto_a_decision": (
+        "check_protection",
+        {"test_work_never_waits_plainly_for_a_decision"},
+    ),
+    "plain_edge_onto_an_approval": (
+        "check_protection",
+        {"test_work_never_waits_plainly_for_a_decision"},
+    ),
+    "plain_edge_onto_a_closed_decision": (
+        "check_protection",
+        {"test_work_never_waits_plainly_for_a_closed_decision"},
+    ),
+    "plain_edge_onto_asked_work": (
+        "check_protection",
+        {
+            "test_hard_dependency_on_an_ask_must_be_conditional",
+            "test_plain_edge_refused_after_answer_or_withdrawal",
+        },
+    ),
+    "plain_edge_onto_closed_asked_work": (
         "check_protection",
         {"test_plain_edge_refused_after_answer_or_withdrawal"},
     ),
@@ -602,6 +625,36 @@ def test_reference_revises_for_what_the_decider_is_shown(
             ).result
             now = client.call("ask_get", {"ask_id": ask["ask_id"]}).result["ask"]
             assert now["revision"] == revision, change
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("kind", ["decision", "approval"])
+def test_an_edge_from_before_the_rule_is_never_met(
+    serve_ledger: Callable[..., Served], kind: str
+) -> None:
+    """Closing a decision meets no plain edge a Ledger still holds, whichever came first."""
+    served = serve_ledger()
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    try:
+        for already_done in (False, True):
+            ids = []
+            for of_kind in (kind, "task"):
+                new = {"kind": of_kind, "title": "T", "reason": "n/a", "owner": "person:alex"}
+                key = f"old-{kind}-{already_done}-{of_kind}"
+                made = _write(client, "item_create", producer_key=key, **new)
+                ids.append(made.result["item"]["item_id"])
+            decision, task = ids
+            edges = served.ledger.s.edges
+            if not already_done:
+                edges[(task, decision)] = Edge(task, decision, None)
+            assert _write(client, "item_close", item_id=decision, state="done").ok
+            edges.setdefault((task, decision), Edge(task, decision, None))
+            now = client.call("item_get", {"item_id": task}).result["item"]
+            assert now["ready"] is False
+            assert [e["state"] for e in now["depends_on"]] == ["pending"]
+            again = _write(client, "edge_add", **{"from": task, "to": decision})
+            assert again.code == "conditional_edge_required", again.describe()
     finally:
         client.close()
 

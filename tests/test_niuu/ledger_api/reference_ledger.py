@@ -42,6 +42,11 @@ MUTATIONS = frozenset(
         "no_replay",
         "default_unchecked",
         "plain_edge_after_answer",
+        "plain_edge_onto_a_decision",
+        "plain_edge_onto_an_approval",
+        "plain_edge_onto_a_closed_decision",
+        "plain_edge_onto_asked_work",
+        "plain_edge_onto_closed_asked_work",
         "permit_any_revision",
         "unbound_consequences",
         "replay_stale_claim",
@@ -379,8 +384,11 @@ class ReferenceLedger:
 
     # ── readiness and rendering ────────────────────────────────────────────
     def _edge_state(self, e: Edge) -> str:
-        if e.condition is None or "close_releases" in self.mutations:
-            if self.s.items[e.dst]["state"] == "done":
+        prerequisite = self.s.items[e.dst]
+        # A plain edge onto a decision can only be one from before the rule: closing meets it never.
+        plain = e.condition is None and prerequisite["kind"] not in ("decision", "approval")
+        if plain or "close_releases" in self.mutations:
+            if prerequisite["state"] == "done":
                 return "met"
         if e.condition is None:
             return "pending"
@@ -753,13 +761,26 @@ class ReferenceLedger:
         answered = [self.s.asks[ask_id]] if ask_id is not None else []
         answered = [a for a in answered if a["state"] == "answered" and condition is not None]
         self._own_items_only(cred, src["owner"], answered)
-        lax = (
-            "plain_edge_after_answer" in self.mutations
-            and ask_id is not None
-            and self.s.asks[ask_id]["state"] != "open"
+        lax = ask_id is not None and (
+            ("plain_edge_after_answer" in self.mutations and self.s.asks[ask_id]["state"] != "open")
+            or ("plain_edge_onto_asked_work" in self.mutations and dst["kind"] == "task")
+            or ("plain_edge_onto_closed_asked_work" in self.mutations and dst["state"] != "open")
         )
         if ask_id is not None and condition is None and not lax:
             raise Refusal("conditional_edge_required", "the prerequisite carries an ask")
+        left_out = {
+            "decision": "plain_edge_onto_a_decision",
+            "approval": "plain_edge_onto_an_approval",
+        }
+        if ask_id is None and condition is None and dst["kind"] in left_out:
+            lax = left_out[dst["kind"]] in self.mutations or (
+                "plain_edge_onto_a_closed_decision" in self.mutations and dst["state"] != "open"
+            )
+            if not lax:
+                raise Refusal(
+                    "conditional_edge_required",
+                    f"the prerequisite is a {dst['kind']} without an ask: it needs one first",
+                )
         if condition is not None:
             if condition["ask_id"] != ask_id:
                 raise Refusal("validation_failed", "condition.ask_id is not the prerequisite's ask")

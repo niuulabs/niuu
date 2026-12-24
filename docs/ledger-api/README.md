@@ -25,8 +25,8 @@ Related pages: [versioning](versioning.md) · [discovery](discovery.md) · [capa
    revision, digest, the complete answer (options and any free text), its basis (explicit or default) and request id.
    Accepted only while the ask is open, current and **Ready**; **one acceptance per ask revision**, transactionally; the
    acceptance and its delivery obligation are written together.
-4. **Dependencies on the accepted option**: a hard dependency on an item that carries an ask is a **conditional edge**;
-   it is released only by an accepted answer that chose a permitting option.
+4. **Dependencies on the accepted option**: a hard dependency on a decision, an approval or any item that carries an
+   ask is a **conditional edge**; it is released only by an accepted answer that chose a permitting option.
 5. **Delivery** obligations with receipts, an exclusive **recipient claim**, an explicit outcome and reconciliation.
 6. **Neutral views of one principal**: `ready` and `waiting` for the work it owns, `awaiting_decider` and
    `needs_followup` for the asks it decides.
@@ -98,9 +98,9 @@ The safeguards are invariants of the Ledger, not of these calls. An implementati
 its feature switches say: no other path may record an answer to an ask, move an ask to another decider, accept an
 explicit answer from anything but an answer authority, close a protected item, reopen `done` work that waited for an
 answer, remove a conditional edge, add one onto an answered ask, change the title of a dependent of an answered ask,
-of released work or of an answered approval, add a plain dependency onto an item with an ask, or release a dependent
-otherwise. The suite tests `ledger-api/1` only; an implementation proves its other paths with its own adversarial
-tests.
+of released work or of an answered approval, add a plain dependency onto a decision, an approval or an item with an
+ask, turn an item with plain dependents into a decision or an approval, or release a dependent otherwise. The suite
+tests `ledger-api/1` only; an implementation proves its other paths with its own adversarial tests.
 
 ## Writes, request ids and unknown outcomes
 
@@ -173,6 +173,12 @@ may close the item.
 
 `edge_add {from, to}`: `from` depends on `to`. A plain edge is met when `to` is `done`.
 
+No plain edge leads to a `decision` or an `approval` (below). A Ledger may still hold some from before this rule: such
+an edge is `pending`, also when its item is `done` already (work that was Ready through it waits again), and adding it
+again is refused like a new one. The way out leaves no moment in which the work could start: hang the work on the ask of
+a new decision first, then remove the old edge. The suite can't make such an edge, so an implementation proves this with
+its own tests.
+
 A **conditional edge** carries `condition {ask_id, options}`, where `ask_id` is the ask on `to` and `options` are
 option ids of that ask (`validation_failed` otherwise). Adding an edge that exists with the same condition returns it;
 with another condition it is `validation_failed`. Its state:
@@ -196,6 +202,10 @@ Rules that keep agents from answering for the decider by other means:
 
 - a dependency on an item that carries an ask (open, answered or withdrawn) **must** be conditional: a plain
   `edge_add` onto it is `conditional_edge_required`, whatever the ask's state;
+- so **must** a dependency on a `decision` or an `approval`, open or closed, whoever may add it: the work names the
+  options that free it. Without an ask there are none to name, so `edge_add` onto it is `conditional_edge_required`: put
+  an ask with options on it first, or on a new item when it is closed. Otherwise closing the item would start the work,
+  whatever was decided. The same goes for a kind an implementation adds whose items are decided by a person;
 - `ask_open` on an item that already has plain dependents (from open items) is `conditional_edge_required`;
 - removing a conditional edge is protected, whatever the ask's state;
 - closing the asked item, or the work that waits on it, is protected while the ask is open; closing the waiting work as
@@ -210,8 +220,8 @@ Rules that keep agents from answering for the decider by other means:
   while the ask is revised and after a withdrawal: what was approved or refused must not turn into something else. Its
   body stays free after the answer, although the decider could read it. On purpose, the title of an asked item of any
   other kind stays free after the answer ("Decide how to get there" becomes "Book the car"): the answered revision
-  keeps the title the decider saw. An implementation may protect kinds it adds; unless it says so, they count as
-  `decision`.
+  keeps the title the decider saw. An implementation may protect the titles of kinds it adds; unless it says so,
+  those are as free as a `decision`'s.
   **Whoever acts on an answer acts on the answered revision: its title, question, terms and chosen option. The item's
   current body, or a later edit of anything else, never widens what was approved.** If the body names something the
   approval depends on, the asker puts it in the question before asking.

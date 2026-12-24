@@ -679,7 +679,7 @@
     "/edge_add": {
       "post": {
         "operationId": "edge_add",
-        "summary": "from depends on to. A dependency on an item that carries an ask must be conditional on that ask's options. Adding a conditional edge onto an answered ask is protected (its decider or an answer authority). An answer to an earlier revision never meets an edge added later.",
+        "summary": "from depends on to. A dependency on a decision, an approval or any item that carries an ask must be conditional on that ask's options; a decision or an approval without an ask needs one with options first, or a new item in its place when it is closed. Adding a conditional edge onto an answered ask is protected (its decider or an answer authority). An answer to an earlier revision never meets an edge added later.",
         "x-ledger-roles": [
           "owner",
           "steward",

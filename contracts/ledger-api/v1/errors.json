@@ -18,7 +18,7 @@
     "ask_answered": {"status": 409, "meaning": "This ask revision already has an acceptance; the first stands and the body carries it."},
     "ask_closed": {"status": 409, "meaning": "The ask is withdrawn, or the call needs an open ask."},
     "ask_not_ready": {"status": 409, "meaning": "The item is not Ready (closed, or a dependency is not met): no answer is accepted."},
-    "conditional_edge_required": {"status": 409, "meaning": "A hard dependency on an item that carries an ask must be a conditional edge on that ask (edge_add without condition, or ask_open on an item that already has plain dependents that are open)."},
+    "conditional_edge_required": {"status": 409, "meaning": "A hard dependency on a decision, an approval or any item that carries an ask names the options that free the work: a conditional edge on that ask (refused: edge_add without condition, or ask_open on an item that already has plain dependents that are open). A decision or an approval without an ask has no options to name: put an ask with options on it first, or on a new item when it is closed or has open plain dependents from before this rule (hang the work on the new ask, then remove the old edge)."},
     "default_not_permitted": {"status": 409, "meaning": "A default answer on an ask whose default the decider has not permitted, or that has no default."},
     "default_not_due": {"status": 409, "meaning": "A default answer before the current revision's default falls due."},
     "default_mismatch": {"status": 409, "meaning": "A default answer whose options are not exactly the current revision's default option, or that carries text."},
