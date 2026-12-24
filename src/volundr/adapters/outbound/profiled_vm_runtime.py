@@ -51,6 +51,10 @@ class ProfiledVmRuntime(VmRuntime):
     def _for_profile(self, profile: str) -> VmRuntime:
         return self._profiles.get(profile, self._default)
 
+    def runtime_for(self, session: Session) -> VmRuntime:
+        """The runtime that runs ``session``."""
+        return self._for_session(session)
+
     def _for_session(self, session: Session) -> VmRuntime:
         profile = str(session.workload_config.get("compute_profile") or "").strip()
         if not profile and self._default_profile is not None:

@@ -52,6 +52,7 @@ from volundr.domain.services.peer_launch import PeerLaunches
 from volundr.domain.services.projects import ProjectNotFoundError
 from volundr.domain.session_connections import ResolvedConnectionsRecordError
 from volundr.domain.session_runtimes import HOST_SELECTOR_KEY
+from volundr.domain.session_size import SessionSize
 
 logger = logging.getLogger(__name__)
 
@@ -554,7 +555,14 @@ def _need(body: dict[str, Any]) -> Need | Response:
             return JSONResponse({"detail": f"{name} must be a list of names"}, status_code=422)
     if match not in ("all", "any"):
         return JSONResponse({"detail": "match must be all or any"}, status_code=422)
-    return Need(tags=tuple(tags or ()), match=match, mcp_servers=tuple(servers or ()))
+    resources = body.get("resource_config") or {}
+    if not isinstance(resources, dict):
+        return _invalid("resource_config must be an object")
+    try:
+        size = SessionSize.requested(resources)
+    except ValueError as exc:
+        return _invalid(str(exc))
+    return Need(tags=tuple(tags or ()), match=match, mcp_servers=tuple(servers or ()), size=size)
 
 
 def _placed(body: dict[str, Any], need: Need, placement: Placement) -> dict[str, Any]:

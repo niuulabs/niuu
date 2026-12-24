@@ -1402,6 +1402,7 @@ def create_app(
                         reserved_cpu=hosts_config.reserved_cpu,
                         reserved_memory_mib=hosts_config.reserved_memory_mib,
                     )
+                    pod_manager.configure_hosts(compute_host_service)
                     if join_endpoint.tls is not None and hosts_config.join_listener is not None:
                         from volundr.adapters.inbound.host_join_listener import (
                             HostJoinListener,

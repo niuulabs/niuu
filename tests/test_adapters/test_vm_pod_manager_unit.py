@@ -11,6 +11,8 @@ from volundr.adapters.outbound.vm_hosted_unit import (
     UNIT_MESH_REGISTRY,
     HostedUnitError,
 )
+from volundr.domain.compute import HostSelector
+from volundr.domain.execution_catalog import HostPlacementError
 from volundr.domain.models import (
     HOSTED_MEMBERS_KEY as UNIT_MEMBERS_KEY,
 )
@@ -21,6 +23,8 @@ from volundr.domain.models import (
     SessionStatus,
 )
 from volundr.domain.services.forge_session_launch import with_forge_mcp
+from volundr.domain.session_size import SlotSize
+from volundr.domain.vm_runtime import SlotLimits
 
 
 def launched(member, launch: str):
@@ -323,3 +327,55 @@ async def test_stopping_one_member_by_the_default_hook_stops_its_skuld(unit):
     await manager.stop_hosted_member(members[0].session)
 
     runtime.stop_member.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("limits", "refused"),
+    [
+        (SlotLimits(uid_base=61000, cpu=2, memory_mib=8192, pids=None), True),
+        (SlotLimits(uid_base=61000, cpu=None, memory_mib=None, pids=None), False),
+        (None, False),
+    ],
+    ids=["limited slot", "slot without limits", "a VM to itself"],
+)
+async def test_a_pool_refuses_more_than_its_slot_gives(setup, limits, refused):  # noqa: F811
+    manager, *_rest, runtime, _store, session = setup
+    runtime.slot_limits = limits
+
+    if not refused:
+        await manager.ensure_size(session, {"memory": "16Gi"})
+        return
+    with pytest.raises(HostPlacementError, match="a machine of this pool gives"):
+        await manager.ensure_size(session, {"memory": "16Gi"})
+    await manager.ensure_size(session, {"memory": "8Gi", "cpu": "2"})
+
+
+async def test_registered_machines_are_asked_about_the_launchs_profile_and_tags(
+    setup,  # noqa: F811
+):
+    manager, *_rest, session = setup
+    hosts = AsyncMock()
+    hosts.slot_sizes.return_value = [SlotSize("small", ("linux",), memory_mib=8192)]
+    manager.configure_hosts(hosts)
+    tagged = session.model_copy(update={"workload_config": {"host_selector": {"tags": ["linux"]}}})
+
+    with pytest.raises(HostPlacementError, match="small gives a session at most 8 GiB"):
+        await manager.ensure_size(tagged, {"memory": "32Gi"})
+
+    hosts.slot_sizes.assert_awaited_once_with(
+        profile="small", selector=HostSelector(tags=("linux",))
+    )
+
+
+async def test_a_catalog_pool_judges_the_execution_the_launch_picks(setup):  # noqa: F811
+    manager, *_rest, runtime, _store, session = setup
+    runtime.slot_limits = SlotLimits(uid_base=61000, cpu=2, memory_mib=8192, pids=None)
+    unlimited = AsyncMock()
+    unlimited.slot_limits = None
+    manager._execution_resolver = object()
+    manager._execution_runtimes = {"big": unlimited}
+    manager.resolve_execution = AsyncMock(return_value=MagicMock(plan_digest="big"))
+
+    await manager.ensure_size(session, {"memory": "64Gi"})
+
+    manager.resolve_execution.assert_awaited_once_with(session)

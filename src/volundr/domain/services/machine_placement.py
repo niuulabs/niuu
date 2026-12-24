@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from niuu.domain.tags import MATCH_ALL, MATCH_ANY, matches_tags, residual_selector, validate_match
+from volundr.domain.session_size import SessionSize, SlotSize
 
 
 class NoMachineError(ValueError):
@@ -28,6 +29,28 @@ class Machine:
     #: ``None`` when the Forge cannot say (a pool that creates machines on demand).
     slots: int | None = None
     slots_free: int | None = None
+    #: What one session gets; ``None``: as much as it asks for, or the Forge cannot say.
+    session: SlotSize | None = None
+    #: Whether it takes sessions now (a drained or unreachable machine does not).
+    accepting: bool = True
+
+    def takes(self, size: SessionSize) -> bool:
+        return self.session is None or self.session.takes(size)
+
+
+def _session_size(item: Mapping[str, Any]) -> SlotSize | None:
+    """One machine's ``session_limits`` and totals; a Forge before this release sends none."""
+    limits = item.get("session_limits")
+    if limits is None:
+        return None
+    cpu, memory = limits["cpu"], limits["memory_mib"]
+    return SlotSize(
+        machine=str(item["name"]),
+        cpu=None if cpu == "no limit" else cpu,
+        memory_mib=None if memory == "no limit" else memory,
+        machine_cpus=item.get("cpus"),
+        machine_memory_mib=item.get("memory_mib"),
+    )
 
 
 @dataclass(frozen=True)
@@ -59,6 +82,8 @@ class ForgeMachines:
                         tags=tuple(item["tags"]),
                         slots=item["slots"],
                         slots_free=item["slots_free"],
+                        session=_session_size(item),
+                        accepting=item.get("accepting", True),
                     )
                     for item in payload["machines"]
                 ),
@@ -76,6 +101,8 @@ class Need:
     tags: tuple[str, ...] = ()
     match: str = MATCH_ALL
     mcp_servers: tuple[str, ...] = ()
+    #: Narrows the machines a launch with tags or tools may take; alone it moves nothing.
+    size: SessionSize = SessionSize()
 
     def __bool__(self) -> bool:
         return bool(self.tags or self.mcp_servers)
@@ -87,6 +114,8 @@ class Need:
             parts.append(f"tags {joined}")
         if self.mcp_servers:
             parts.append(f"MCP servers {', '.join(sorted(self.mcp_servers))}")
+        if self.size:
+            parts.append(str(self.size))
         return " with ".join(parts) or "nothing in particular"
 
 
@@ -125,6 +154,11 @@ def _fit(forge: ForgeMachines, need: Need) -> _Fit | None:
         and (residual is None or matches_tags(machine.tags, residual[0], residual[1]))
     )
     if not fitting:
+        return None
+    # The chosen Forge places the session on any of these, and refuses a size one of them
+    # cannot give; the same rule here, so a Forge that would refuse is not chosen.
+    takers = [m for m in fitting if m.accepting and m.slots != 0] or fitting
+    if not all(machine.takes(need.size) for machine in takers):
         return None
     if any(machine.slots_free is None for machine in fitting):
         free = None
@@ -210,7 +244,19 @@ def _why_not(
                 if holders
                 else f"Tag {tag}: nothing carries it."
             )
-        lines.append("No single machine has all of it.")
+        too_small = [
+            f"{m.name} on {f.name} gives a session at most {m.session.describe()}."
+            for f in forges
+            for m in f.machines
+            if m.session is not None and wanted & set(m.tags) and not m.takes(need.size)
+        ]
+        lines.extend(too_small)
+        lines.append(
+            "A Forge is used only when every machine the session could land on can give "
+            "its size; name a tag that only such machines carry."
+            if too_small
+            else "No single machine has all of it."
+        )
     if unavailable:
         lines.append(f"Not considered, could not be asked: {'; '.join(unavailable)}.")
     return " ".join(lines)

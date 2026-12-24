@@ -47,6 +47,8 @@ def create_machines_router(
                     "state": host.display_state().value,
                     "slots": host.slots,
                     "slots_free": free,
+                    "session_limits": service.slot_size(host).limits(),
+                    "accepting": host.accepting,
                     **{key: host.facts[key] for key in _MACHINE_FACTS if key in host.facts},
                 }
             )
@@ -54,6 +56,7 @@ def create_machines_router(
 
     async def pooled(service: ComputePoolService) -> list[dict[str, Any]]:
         """A pool that creates its machines: the tag sets it offers; room is unknown."""
+        slots = await pod_manager.slot_sizes()
         return [
             {
                 "name": "pool",
@@ -61,6 +64,7 @@ def create_machines_router(
                 "state": "on_demand",
                 "slots": None,
                 "slots_free": None,
+                "session_limits": slots[0].limits() if slots else None,
             }
             for tags in await service.provider.tag_sets()
         ]
