@@ -119,6 +119,8 @@ ROUTE_POLICIES: tuple[RoutePolicy, ...] = (
     # Lifecycle needs the `lifecycle` grant: create, start/resume and stop. No
     # delete or archive, and a session cannot start or stop itself.
     RoutePolicy("POST", f"{FORGE_PREFIX}/sessions", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.NONE),
+    # The machines, tags and MCP servers a launch can ask for (``list_machines``).
+    RoutePolicy("GET", f"{FORGE_PREFIX}/machines", _READ, Binding.NONE),
     # Creating a session in a project first reads that project on the node (the Guild
     # facade checks it is known there). Volundr still enforces the owner's access; listing,
     # creating and changing projects stay denied.
@@ -227,6 +229,14 @@ PEER_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("GET", f"{_S}/conversation"),
         ("GET", f"{_S}/conversation/turns/{{turn_id}}"),
         ("POST", f"{_S}/messages"),
+        ("GET", f"{FORGE_PREFIX}/machines"),
+        ("POST", f"{FORGE_PREFIX}/sessions"),
+        ("POST", f"{_S}/start"),
+        ("POST", f"{_S}/resume"),
+        ("POST", f"{_S}/stop"),
+        ("PATCH", f"{_S}/resources"),
+        ("GET", f"{_S}/notifications"),
+        ("GET", f"{_S}/transcript/download"),
     }
 )
 

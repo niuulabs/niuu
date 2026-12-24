@@ -163,10 +163,12 @@ class MemoryProjects(ProjectRepository):
         ids = {m.project_id for m in await self.members.list_for_user(user_id, tenant_id)}
         return [p for p in self.projects.values() if p.id in ids]
 
-    async def register(self, project):
+    async def register(self, project, members=()):
         stored = self.projects.setdefault(project.id, project)
         if stored is project and project.owner_id and self.members is not None:
             self.members.seed_owner(project)
+        if stored is project and members:
+            await self.members.replace(project.id, list(members))
         return stored
 
     async def update(self, project, expected_revision):

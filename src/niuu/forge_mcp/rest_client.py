@@ -20,7 +20,7 @@ import httpx
 
 from niuu.domain.notifications import NotificationDraft, draft_payload
 from niuu.forge_mcp.models import ForgeApiError
-from niuu.forge_mcp.ports import ForgeClient, SessionListing
+from niuu.forge_mcp.ports import ForgeClient, MachineListing, SessionListing
 
 FORGE_API_PREFIX = "/api/v1/forge"
 _ERROR_DETAIL_CHARS = 500
@@ -140,6 +140,15 @@ class RestForgeClient(ForgeClient):
         if not isinstance(body, list):
             raise ForgeApiError("unexpected response shape from /sessions")
         return SessionListing(sessions=body, unavailable=_unavailable(response))
+
+    async def list_machines(self) -> MachineListing:
+        response = await self._response("GET", "/machines", params={"scope": "guild"})
+        body = self._body("/machines", response)
+        if not isinstance(body, dict):
+            raise ForgeApiError("unexpected response shape from /machines")
+        # A Forge without peering answers for itself alone, whatever the scope asked.
+        forges = body["forges"] if "forges" in body else [body]
+        return MachineListing(forges=forges, unavailable=_unavailable(response))
 
     async def get_session(self, session_id: str, *, instance_id: str | None) -> dict[str, Any]:
         return await self._object(

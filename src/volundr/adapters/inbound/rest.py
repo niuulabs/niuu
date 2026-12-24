@@ -100,6 +100,7 @@ from volundr.domain.execution_catalog import (
     ExecutionCatalogNotFoundError,
     ExecutionPlanMismatchError,
     ExecutionSelectionError,
+    HostPlacementError,
 )
 from volundr.domain.history_import import (
     HistoryImportConflictError,
@@ -303,6 +304,8 @@ def _execution_catalog_http_error(
     exc: ExecutionCatalogError | ExecutionSelectionError,
 ) -> HTTPException:
     """Map only explicit execution-catalog failures to stable public responses."""
+    if isinstance(exc, HostPlacementError):
+        return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
     if isinstance(exc, (ExecutionSelectionError, ExecutionCatalogNotFoundError)):
         return HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -3528,6 +3531,15 @@ def create_router(
         """
         principal = await _optional_principal(request)
         require_own_target(guild_membership, data)
+        vouched = vouched_session(request)
+        snapshot = vouched.launch.project if vouched and vouched.launch else None
+        if (
+            snapshot is not None
+            and project_service is not None
+            and data.coordination is not None
+            and str(data.coordination.project_id) == snapshot.id
+        ):
+            await project_result(project_service.hold_copy(snapshot, principal))
         if project_team_service is not None and data.coordination is not None:
             # On a copy of the project, the launch sees the team as its home has it. Only a
             # person's own login can ask the Guild for that.

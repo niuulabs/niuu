@@ -22,6 +22,7 @@ from niuu.domain.forge_peering import (
     PEER_HEADER,
     ForgePeerUnavailableError,
     GuildForge,
+    LaunchContext,
     PeerOperation,
     SessionClaim,
     TrustedForge,
@@ -178,11 +179,20 @@ class GuildPeerClient(ForgeKeyDirectory):
         ]
 
     async def send(
-        self, target: str, session: SessionClaim, operation: PeerOperation
+        self,
+        target: str,
+        session: SessionClaim,
+        operation: PeerOperation,
+        *,
+        launch: LaunchContext | None = None,
     ) -> PeerAnswer:
         """Make ``operation`` on Forge ``target`` as ``session``."""
         headers, body = self._signer.sign(
-            path=FORGE_REQUEST_PATH, target=target, session=session, request=operation
+            path=FORGE_REQUEST_PATH,
+            target=target,
+            session=session,
+            request=operation,
+            launch=launch,
         )
         response = await self._call("POST", GUILD_RELAY_PATH, headers=headers, content=body)
         return PeerAnswer(

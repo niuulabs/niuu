@@ -39,6 +39,7 @@ from niuu.domain.forge_peering import (
     VouchedSession,
 )
 from niuu.domain.services.forge_session_policy import (
+    FORGE_PREFIX,
     Binding,
     SessionPolicyRefusedError,
     admitted_peer_route,
@@ -46,6 +47,8 @@ from niuu.domain.services.forge_session_policy import (
 from volundr.domain.models import Session
 
 SessionLookup = Callable[[UUID], Awaitable[Session | None]]
+#: Whether this Forge holds ``user_id`` as a member of ``tenant_id``.
+MemberLookup = Callable[[str, str], Awaitable[bool]]
 _IN_PROCESS_URL = "http://forge.peer"
 
 
@@ -58,7 +61,12 @@ class PeerRefusedError(Exception):
         self.detail = detail
 
 
-async def admit(operation: PeerOperation, claim: SessionClaim, get_session: SessionLookup) -> None:
+async def admit(
+    operation: PeerOperation,
+    claim: SessionClaim,
+    get_session: SessionLookup,
+    is_member: MemberLookup,
+) -> None:
     """Route, scope and ownership checks for one verified request; raises when refused."""
     try:
         caller = UUID(claim.session_id)
@@ -74,6 +82,16 @@ async def admit(operation: PeerOperation, claim: SessionClaim, get_session: Sess
     except SessionPolicyRefusedError as refusal:
         raise PeerRefusedError(status.HTTP_403_FORBIDDEN, str(refusal)) from refusal
     if policy.binding is Binding.NONE:
+        # Every other route names a session that already carries its owner and tenant.
+        # A launch makes something new under the claimed identity, so who that is must
+        # not rest on the signer's word: it is trusted for a tenant, not for any user.
+        launches = (policy.method, policy.template) == ("POST", f"{FORGE_PREFIX}/sessions")
+        if launches and not await is_member(claim.owner_id, claim.tenant_id):
+            raise PeerRefusedError(
+                status.HTTP_403_FORBIDDEN,
+                "This Forge does not know the session's owner as a member of tenant "
+                f"{claim.tenant_id!r}: the owner must start a session on it themselves once",
+            )
         return
     target_id = UUID(params["session_id"])
     target = await get_session(target_id)
@@ -110,6 +128,7 @@ def create_forge_peer_router(
     public_key: str,
     verifier: ForgeRequestVerifier,
     get_session: SessionLookup,
+    is_member: MemberLookup,
 ) -> APIRouter:
     router = APIRouter(tags=["Forge peering"])
     headers = {PEER_HEADER: forge_id}
@@ -136,7 +155,7 @@ def create_forge_peer_router(
                 status.HTTP_400_BAD_REQUEST, "A signed request names a session and an operation"
             )
         try:
-            await admit(operation, claim, get_session)
+            await admit(operation, claim, get_session, is_member)
         except PeerRefusedError as refused:
             return answer(refused.status_code, refused.detail)
         response = await _serve(
@@ -146,6 +165,7 @@ def create_forge_peer_router(
                 claim=claim,
                 forge_id=verified.signer.forge_id,
                 forge_name=verified.signer.name,
+                launch=verified.envelope.launch,
             ),
         )
         return Response(

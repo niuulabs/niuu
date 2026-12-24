@@ -27,6 +27,7 @@ from tests.compute_host_fakes import (
 from volundr.domain.compute import (
     ComputeLease,
     ComputeSlot,
+    HostSelector,
     LeaseState,
     Machine,
     MachineState,
@@ -815,7 +816,39 @@ def _mac_service(
 SHARED = frozenset(HostPlatform)
 
 
+class TestSlotSizes:
+    async def test_only_machines_the_session_may_be_placed_on(self):
+        service, *_ = _service(
+            make_host(name="fits", tags=("gpu",)),
+            make_host(name="other-profile", profile="vm", tags=("gpu",)),
+            make_host(name="no-slot-count", slots=None, tags=("gpu",)),
+            make_host(name="untagged"),
+            make_host(name="drained", service=HostService.DRAINING, tags=("gpu",)),
+        )
+
+        sizes = await service.slot_sizes(profile="bm", selector=HostSelector(tags=("gpu",)))
+
+        assert [size.machine for size in sizes] == ["fits"]
+
+    async def test_a_machine_that_is_away_still_limits_when_it_is_the_only_one(self):
+        service, *_ = _service(make_host(name="drained", service=HostService.DRAINING))
+
+        sizes = await service.slot_sizes(profile="bm")
+
+        assert [(size.machine, size.memory_mib) for size in sizes] == [("drained", 16384)]
+
+
 class TestMacHosts:
+    async def test_one_session_gets_what_the_slot_allows_on_each_platform(self):
+        service, *_ = _mac_service(slot_platforms=SHARED)
+        _, mac = await self._join(service, slots=1)
+
+        size = service.slot_size(mac)
+
+        assert (size.machine, size.cpu, size.memory_mib) == ("mini", None, None)
+        assert size.machine_memory_mib == MAC.get("memory_mib")
+        assert await service.slot_sizes() == [size]
+
     async def _join(self, service, *, slots, facts=MAC):
         minted = await service.mint(
             ADMIN, execution="host@1", connector="direct-ssh", tags=[], slots=slots

@@ -5,7 +5,7 @@ import inspect
 import logging
 import os
 import urllib.parse
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from functools import partial
@@ -76,6 +76,7 @@ from volundr.adapters.inbound.rest_git import create_git_router
 from volundr.adapters.inbound.rest_guild import create_guild_router
 from volundr.adapters.inbound.rest_integrations import create_canonical_integrations_router
 from volundr.adapters.inbound.rest_issues import create_canonical_issues_router
+from volundr.adapters.inbound.rest_machines import create_machines_router
 from volundr.adapters.inbound.rest_memory_context import create_memory_context_router
 from volundr.adapters.inbound.rest_memory_gateway import create_memory_gateway_router
 from volundr.adapters.inbound.rest_memory_proposals import create_memory_proposals_router
@@ -248,6 +249,7 @@ from volundr.domain.services.mesh_identity import MeshIdentityService
 from volundr.domain.services.mount_strategies import SecretMountStrategyRegistry
 from volundr.domain.services.notification_images import NotificationImageWorker
 from volundr.domain.services.notifications import NotificationService, engine_resolver_for
+from volundr.domain.services.peer_launch import PeerLaunches
 from volundr.domain.services.resident_runtime import (
     ResidentRuntimeNotFoundError,
     ResidentRuntimeService,
@@ -525,6 +527,15 @@ def _ensure_preview_cache_dir_writable(preview_cache_dir: Path) -> None:
             "writable volume there (chart: previewCache.mountPath) or point "
             "preview_cache_dir at a writable path."
         ) from exc
+
+
+def _member_lookup(users: PostgresUserRepository) -> Callable[[str, str], Awaitable[bool]]:
+    """Whether this Forge holds a user as a member of a tenant."""
+
+    async def is_member(user_id: str, tenant_id: str) -> bool:
+        return any(m.tenant_id == tenant_id for m in await users.get_memberships(user_id))
+
+    return is_member
 
 
 async def _broadcast_periodic_updates(broadcaster: InMemoryEventBroadcaster) -> None:
@@ -1391,6 +1402,7 @@ def create_app(
                         reserved_cpu=hosts_config.reserved_cpu,
                         reserved_memory_mib=hosts_config.reserved_memory_mib,
                     )
+                    pod_manager.configure_hosts(compute_host_service)
                     if join_endpoint.tls is not None and hosts_config.join_listener is not None:
                         from volundr.adapters.inbound.host_join_listener import (
                             HostJoinListener,
@@ -1727,6 +1739,10 @@ def create_app(
                     for key, definition in settings.session_definitions.items()
                 },
                 default_definition=settings.default_definition,
+                integration_adapters={
+                    definition.slug: definition.adapter
+                    for definition in integration_registry.list_definitions()
+                },
                 integration_vendors={
                     definition.slug: definition.model_vendor
                     for definition in integration_registry.get_definitions_by_type(
@@ -2277,6 +2293,15 @@ def create_app(
             app.include_router(create_canonical_credentials_router(credential_service))
             app.include_router(create_canonical_secrets_router(mcp_provider, secret_manager))
             app.include_router(create_forge_mcp_servers_router(mcp_provider, guild_membership))
+            app.include_router(
+                create_machines_router(
+                    pod_manager=pod_manager,
+                    mcp_provider=mcp_provider,
+                    host_service=compute_host_service,
+                    pool_service=compute_pool,
+                    guild_membership=guild_membership,
+                )
+            )
 
             app.include_router(create_integrations_settings_router())
             app.include_router(
@@ -2529,6 +2554,11 @@ def create_app(
                     forge_peering.client,
                     forge_name=guild_membership.instance.name,
                     discovery_timeout_seconds=(settings.guild.peering.discovery_timeout_seconds),
+                    launches=PeerLaunches(
+                        get_session=session_service.get_session,
+                        projects=project_service,
+                        forge_id=forge_peering.signer.forge_id,
+                    ),
                 )
                 app.include_router(
                     create_forge_peer_router(
@@ -2536,6 +2566,7 @@ def create_app(
                         public_key=forge_peering.signer.public_key,
                         verifier=forge_peering.verifier,
                         get_session=session_service.get_session,
+                        is_member=_member_lookup(user_repository),
                     )
                 )
             if artifact_service is not None:

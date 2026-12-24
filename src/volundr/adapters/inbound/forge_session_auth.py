@@ -56,7 +56,7 @@ from niuu.domain.services.forge_session_policy import (
 from niuu.domain.services.forge_session_token import ForgeSessionClaims, ForgeSessionTokenError
 from niuu.domain.services.token_scope import OPENSHELL_SESSION_TOKEN_USE
 from niuu.forge_mcp.credentials import is_forge_session_token
-from volundr.adapters.inbound.forge_peer_forwarding import RemoteRequest
+from volundr.adapters.inbound.forge_peer_forwarding import RemoteKind, RemoteRequest
 from volundr.domain.models import Session, SessionStatus
 from volundr.domain.services.forge_session_launch import launch_id_of
 
@@ -156,9 +156,15 @@ async def authorize(
     across = peers and (policy.method, policy.template) in PEER_ROUTES
     wanted = dict(parse_qsl(query)) if peers else {}
     if policy.binding is Binding.NONE:
-        listing = (policy.method, policy.template) == ("GET", f"{FORGE_PREFIX}/sessions")
-        if across and listing and wanted.get("scope") == "guild":
-            return RemoteRequest()
+        route = (policy.method, policy.template)
+        if across and route == ("POST", f"{FORGE_PREFIX}/sessions"):
+            return RemoteRequest(RemoteKind.CREATE)
+        if not across or wanted.get("scope") != "guild":
+            return None
+        if route == ("GET", f"{FORGE_PREFIX}/sessions"):
+            return RemoteRequest(RemoteKind.SESSIONS)
+        if route == ("GET", f"{FORGE_PREFIX}/machines"):
+            return RemoteRequest(RemoteKind.MACHINES)
         return None
     target_id = _session_uuid(params.get("session_id", ""))
     own = str(target_id) == claims.session_id
@@ -181,11 +187,11 @@ async def authorize(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
                 "This operation is not available for a session on another Forge",
             )
-        return RemoteRequest(session_id=target_id, forge_id=named)
+        return RemoteRequest(RemoteKind.SESSION, session_id=target_id, forge_id=named)
     target = bound if own else await get_session(target_id)
     if target is None:
         if across and not named:
-            return RemoteRequest(session_id=target_id)
+            return RemoteRequest(RemoteKind.SESSION, session_id=target_id)
         detail = f"Session not found: {target_id}"
         if peers and not across:
             detail += " (this operation is only available on the session's own Forge)"

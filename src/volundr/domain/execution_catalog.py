@@ -43,6 +43,10 @@ class ExecutionSelectionError(ValueError):
     """A caller supplied an invalid or conflicting execution selection."""
 
 
+class HostPlacementError(ExecutionSelectionError):
+    """A launch asks for a machine this Forge cannot choose; the message says why."""
+
+
 class CatalogRef(_FrozenModel):
     """An exact immutable catalog entry reference."""
 

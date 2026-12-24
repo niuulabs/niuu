@@ -434,6 +434,16 @@ Limits of this exception, enforced together:
   home, as that session's owner, on sessions of that same owner. Grants, ownership and
   project checks of the route still run. A signer can never speak for a session the
   receiver holds itself.
+- **A launch carries what the receiver cannot read** (`niuu.domain.forge_peering.LaunchContext`):
+  the calling session's recorded connections (ids and settings, never a credential) and
+  its project's public fields, owners and the owner's role. The receiver trusts the
+  signer for these and for the connections' settings. It attaches only the owner's own
+  connections or those of the project the new session joins, only with an adapter its own
+  catalogue names for that slug and a plain credential name, and it never changes a
+  project it already holds.
+- **A launch needs a user the receiver knows.** Every other route names a session that
+  carries its owner and tenant. A create does not, so the receiver requires its own
+  membership record of that user in that tenant (written only by the user's sign-ins).
 - **Every authentication failure is the same 401**; the reason is logged, never a key or
   signature.
 - **Enforcement points**, to change together: the routes

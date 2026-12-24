@@ -17,6 +17,7 @@ from volundr.adapters.outbound.mesh_settings import (
     parse_mesh_settings,
     require_unit_mesh,
 )
+from volundr.adapters.outbound.profiled_vm_runtime import ProfiledVmRuntime
 from volundr.adapters.outbound.vm_hosted_unit import (
     HOSTED_MEMBERS_KEY,
     UNIT_MESH_REGISTRY,
@@ -45,6 +46,7 @@ from volundr.domain.execution_catalog import (
     ExecutionCatalogError,
     ExecutionPlanMismatchError,
     ExecutionSelectionError,
+    HostPlacementError,
     ResolvedExecutionPlan,
 )
 from volundr.domain.host_preparation import HostPreparation
@@ -66,6 +68,7 @@ from volundr.domain.session_runtimes import (
     requested_grants,
     requested_host_selector,
 )
+from volundr.domain.session_size import SlotSize
 from volundr.domain.session_startup import SessionStartup, StartupStage, StartupStageState
 from volundr.domain.vm_runtime import (
     ArchiveSpaceError,
@@ -82,6 +85,8 @@ logger = logging.getLogger(__name__)
 
 
 class VmPodManager(PodManager):
+    places_on_hosts = True
+
     @property
     def runtime_backend(self) -> str:
         return "vm"
@@ -152,6 +157,7 @@ class VmPodManager(PodManager):
         self._default_plan: ResolvedExecutionPlan | None = None
         self._defaults = MachineBootstrap()
         self._pool_service = None
+        self._hosts = None
         self._owns_runtime = True
         self._locks: dict[UUID, asyncio.Lock] = {}
         self._recoveries: dict[tuple[UUID, UUID], asyncio.Task] = {}
@@ -204,6 +210,37 @@ class VmPodManager(PodManager):
 
     def configure_pool(self, service) -> None:
         self._pool_service = service
+
+    def configure_hosts(self, hosts) -> None:
+        """The registered machines, on a Forge whose sessions run on them."""
+        self._hosts = hosts
+
+    async def slot_sizes(self, session: Session | None = None) -> list[SlotSize]:
+        _, _, runtime = self._configured()
+        plan = None
+        if self._execution_resolver is not None:
+            # The plan a start would use: the launch's choice, the session's pin, or the
+            # successor of a revision a release retired.
+            plan = (
+                await self.resolve_execution(session) if session is not None else self._default_plan
+            )
+        if self._hosts is not None:
+            if session is None:
+                return await self._hosts.slot_sizes()
+            try:
+                selector = requested_host_selector(session.workload_config)
+            except ValueError as exc:
+                raise HostPlacementError(str(exc)) from exc
+            profile = plan.provider_profile if plan else await self._requested_profile(session)
+            return await self._hosts.slot_sizes(profile=profile, selector=selector)
+        if plan is not None:
+            runtime = self._execution_runtimes[plan.plan_digest]
+        if session is not None and isinstance(runtime, ProfiledVmRuntime):
+            runtime = runtime.runtime_for(session)
+        limits = runtime.slot_limits
+        if limits is None:
+            return []
+        return [SlotSize("a machine of this pool", cpu=limits.cpu, memory_mib=limits.memory_mib)]
 
     def configure_execution(
         self,

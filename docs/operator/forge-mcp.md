@@ -127,14 +127,16 @@ key exists.
 
 | Grant | Adds scope | Tools |
 |---|---|---|
-| none | `forge:notify`, `forge:session:read`, `forge:session:secret` | `environment`, `notify`, `describe_session`, `find_people`, `ask_person`, `list_notifications`, `list_sessions`, `get_session`, `session_transcript` |
+| none | `forge:notify`, `forge:session:read`, `forge:session:secret` | `environment`, `notify`, `describe_session`, `find_people`, `ask_person`, `list_notifications`, `list_sessions`, `list_machines`, `get_session`, `session_transcript` |
 | `message` | `forge:session:message` | `send_message`, `ask`, `message_status`, `room_post`, and `reply` when the answer goes to a session or a room (see [agent messaging](agent-messaging.md)) |
 | `lifecycle` | `forge:session:lifecycle` | `create_session`, `start_session`, `stop_session`, `resize_session` (raise or lower a running session's memory and CPU without restarting it; see [resizing a session](session-resize.md)), `reconnect_mcp` (reconnect a running session's MCP servers in place; see [reconnecting MCP servers](mcp-reconnect.md)). Never delete or archive. |
 
 ### Creating a session with the full body
 
 `create_session` takes a few named fields (`name`, `model`, `definition`, `launch_spec`,
-`initial_prompt`, `system_prompt`, `mcp_servers`, `repo` + `branch` or `local_path`, and the
+`initial_prompt`, `system_prompt`, `mcp_servers`, `target_tags`, `instance_id` (where it
+runs; see [requests between Forges](forge-peering.md#where-a-new-session-runs)),
+`repo` + `branch` or `local_path`, and the
 project fields `project_id`, `role`, `parent_session_id`, `objective`, `standalone`). For
 anything else it takes an optional **`spec`** object: the same body `POST /api/v1/forge/sessions`
 takes, such as `mcp_servers`, `forge_mcp: {grants}`, `workload_config` (`reasoningEffort`,
