@@ -12,6 +12,7 @@ from niuu.adapters.pat_revocation_middleware import PATRevocationMiddleware
 from niuu.adapters.postgres_integrations import PostgresIntegrationRepository
 from niuu.adapters.postgres_pats import PostgresPATRepository
 from niuu.cors import apply_cors_middleware
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.service_database import database_pool
 from niuu.service_databases import apply_service_database_settings
 from niuu.service_integrations import (
@@ -34,6 +35,7 @@ from volundr.adapters.outbound.linear import LinearAdapter
 from volundr.adapters.outbound.postgres_mappings import PostgresMappingRepository
 from volundr.adapters.outbound.postgres_users import PostgresUserRepository
 from volundr.config import Settings
+from volundr.integration_definitions import load_integration_definition_configs
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +67,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pat_repository = PostgresPATRepository(pool)
             pat_validator = create_pat_validator(settings, pat_repository)
             credential_store = create_credential_store(settings)
-            tracker_factory = TrackerFactory(credential_store)
+            tracker_factory = TrackerFactory(
+                credential_store,
+                ConnectionAdapters.declared_by(
+                    load_integration_definition_configs(settings.integrations),
+                    settings.integrations.seed_connections,
+                ),
+            )
             integration_repo = PostgresIntegrationRepository(pool)
             mapping_repository = PostgresMappingRepository(pool)
             default_tracker = None

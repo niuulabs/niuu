@@ -318,13 +318,13 @@ def test_integrations_service_app_seeds_connections_and_linear(monkeypatch) -> N
         "IntegrationRegistry",
         lambda definitions: (
             captured.setdefault("integration_registry", definitions),
-            SimpleNamespace(definitions=definitions),
+            SimpleNamespace(definitions=definitions, list_definitions=lambda: []),
         )[-1],
     )
     monkeypatch.setattr(
         integrations_app,
         "TrackerFactory",
-        lambda credential_store: (
+        lambda credential_store, _adapters: (
             captured.setdefault("tracker_factory_store", credential_store),
             SimpleNamespace(),
         )[-1],
@@ -453,7 +453,7 @@ def test_tracker_service_app_uses_linear_default_tracker(monkeypatch) -> None:
     monkeypatch.setattr(
         tracker_app,
         "TrackerFactory",
-        lambda credential_store: (
+        lambda credential_store, _adapters: (
             captured.setdefault("tracker_factory_store", credential_store),
             SimpleNamespace(),
         )[-1],

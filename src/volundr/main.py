@@ -31,6 +31,7 @@ from niuu.build_identity import build_identity
 from niuu.cap_telemetry import health_counts
 from niuu.config_models import SessionPreviewConfig
 from niuu.cors import apply_cors_middleware
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.guild_membership import GuildInstance
 from niuu.domain.services.realm import RealmService
 from niuu.service_integrations import (
@@ -217,6 +218,7 @@ from volundr.composition_builders import (  # noqa: F401
     create_project_team_service,
     create_session_voice_service,
     integration_database_pool,
+    project_identity,
     require_memory_credentials,
     require_presented_file_uploads,
     with_oauth_device_runner,
@@ -459,6 +461,7 @@ def _create_notification_delivery(
     credential_store: Any,
     device_repository: Any,
     team: Any = None,
+    connection_adapters: ConnectionAdapters | None = None,
 ) -> NotificationDelivery | None:
     """Compose the outbox dispatcher (``notifications.dispatcher.enabled``).
 
@@ -479,6 +482,7 @@ def _create_notification_delivery(
         device_repository=device_repository,
         push_channel=push_channel,
         team=team,
+        connection_adapters=connection_adapters,
     )
 
 
@@ -1491,6 +1495,10 @@ def create_app(
                 ],
             )
             integration_registry = IntegrationRegistry(integration_definitions)
+            connection_adapters = ConnectionAdapters.declared_by(
+                integration_registry.list_definitions(),
+                settings.integrations.seed_connections,
+            )
             integration_repo = create_integration_repository(settings, integration_pool, pool)
             # Misconfigured voice is fatal here, not on a session's first call. A provider's
             # key is the configured credential, else the owner's own connection for it.
@@ -1575,6 +1583,7 @@ def create_app(
                 integration_repository=integration_repo,
                 credential_store=credential_store,
                 device_repository=device_repository,
+                connection_adapters=connection_adapters,
                 team=TeamDelivery(
                     recipient_email=_recipient_email,
                     usage=PostgresIntegrationUsageLog(integration_pool),
@@ -1615,7 +1624,7 @@ def create_app(
             app.state.notification_dispatcher = (
                 notification_delivery.dispatcher if notification_delivery is not None else None
             )
-            tracker_factory = TrackerFactory(credential_store)
+            tracker_factory = TrackerFactory(credential_store, connection_adapters)
             oauth_clients = create_oauth_client_registry(
                 settings,
                 credential_store=credential_store,
@@ -1645,6 +1654,7 @@ def create_app(
                 integration_repo=integration_repo,
                 integration_registry=integration_registry,
                 credential_store=credential_store,
+                adapters=connection_adapters,
             )
             session_room_port = SkuldRoomAdapter(
                 repository,
@@ -2105,11 +2115,13 @@ def create_app(
                     raise TypeError("Project repository adapter must implement ProjectRepository")
                 if not isinstance(project_workspace, ProjectWorkspace):
                     raise TypeError("Project workspace adapter must implement ProjectWorkspace")
+                configured_identity = project_identity(settings, guild_membership)
                 project_service = ProjectService(
                     project_repository,
                     project_workspace,
                     session_service,
-                    instance_id=project_config.instance_id or settings.server_public_host,
+                    instance_id=configured_identity or settings.server_public_host,
+                    former_instance_id=settings.server_public_host if configured_identity else "",
                     members=project_member_repository,
                     users=user_repository,
                 )
@@ -2374,6 +2386,7 @@ def create_app(
             )
             git_router = create_git_router(
                 git_workflow_service,
+                session_service=session_service,
                 prefix="/api/v1/forge",
             )
             app.include_router(git_router)
@@ -2411,6 +2424,7 @@ def create_app(
             local_git_router = create_local_git_router(
                 local_git_service,
                 session_repository=repository,
+                session_service=session_service,
                 prefix="/api/v1/forge",
             )
             app.include_router(local_git_router)
@@ -2584,7 +2598,7 @@ def create_app(
                     InstanceIdentity(
                         host=resolve_host(settings),
                         tailnet_name=resolve_tailnet_name(settings),
-                        instance_id=settings.projects.instance_id,
+                        instance_id=project_identity(settings, guild_membership),
                     )
                 )
             )

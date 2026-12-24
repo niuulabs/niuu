@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from niuu.adapters.notifications.integrations import IntegrationSinkResolver
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.guild_membership import GuildInstance
 from niuu.ports.credentials import CredentialStorePort
 from niuu.ports.integrations import IntegrationRepository
@@ -118,6 +119,7 @@ def create_notification_delivery(
     device_repository: DeviceTokenRepository | None,
     push_channel: NotificationChannel | None,
     team: TeamDelivery | None = None,
+    connection_adapters: ConnectionAdapters | None = None,
 ) -> NotificationDelivery | None:
     """Build the outbox dispatcher, or ``None`` when delivery is switched off.
 
@@ -144,6 +146,7 @@ def create_notification_delivery(
             integration_repository,
             credential_store,
             sink_adapters=config.integration_sinks,
+            adapters=connection_adapters,
         )
     sinks = ConfiguredNotificationSinks(
         build_configured_sinks(config.sinks, dependencies),

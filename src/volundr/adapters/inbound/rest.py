@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from niuu.adapters.inbound.auth import vouched_session
 from niuu.cap_telemetry import record_degraded
 from niuu.domain.conversation_timeline import resolve_timeline_turn
+from niuu.domain.credential_names import CredentialName
 from niuu.domain.forge_peering import VouchedSession
 from niuu.domain.guild_membership import GuildMembership
 from niuu.domain.history_paging import InvalidHistoryCursorError
@@ -84,9 +85,7 @@ from volundr.adapters.inbound.durable_transcripts import DurableTranscripts
 from volundr.adapters.inbound.forge_session_auth import require_bound_session
 from volundr.adapters.inbound.launch_target import LaunchTarget, require_own_target
 from volundr.adapters.inbound.rest_guild import own_instance
-from volundr.adapters.inbound.rest_project_integrations import (
-    create_project_integrations_router,
-)
+from volundr.adapters.inbound.rest_project_integrations import create_project_integrations_router
 from volundr.adapters.inbound.rest_project_memory import create_project_memory_router
 from volundr.adapters.inbound.rest_project_results import project_result
 from volundr.adapters.inbound.rest_project_team import bearer_of, create_project_team_router
@@ -94,6 +93,7 @@ from volundr.adapters.inbound.rest_projects import (
     create_projects_router,
     create_session_projects_router,
 )
+from volundr.adapters.inbound.session_access import authorize_session
 from volundr.config import PermissionAutoApprovalConfig
 from volundr.domain.execution_catalog import (
     ExecutionCatalogError,
@@ -191,9 +191,7 @@ from volundr.domain.services.forge_session_launch import (
     ForgeMcpGrantChangeRefusedError,
     ForgeMcpGrantEscalationError,
 )
-from volundr.domain.services.permission_auto_approval import (
-    evaluate_permission_auto_approval,
-)
+from volundr.domain.services.permission_auto_approval import evaluate_permission_auto_approval
 from volundr.domain.services.session_mcp_reconnect import (
     BrokerCall,
     McpBrokerError,
@@ -995,7 +993,7 @@ class SessionCreate(LaunchTarget):
         default=False,
         description="Whether to restrict terminal access",
     )
-    credential_names: list[str] = Field(
+    credential_names: list[CredentialName] = Field(
         default_factory=list,
         description="Credential names to inject into the pod",
     )
@@ -4725,6 +4723,7 @@ def create_router(
         Fetches logs from the Skuld broker's in-memory log buffer via its
         ``GET /api/logs`` endpoint.
         """
+        await authorize_session(request, session_service, session_id, "read")
         try:
             live_session, base_url = await forge.get_session_proxy_target(session_id)
             proxy_url, routing_headers = await _broker_request(
@@ -4803,6 +4802,7 @@ def create_router(
         ),
     ) -> dict:
         """Return aggregated logs from a live session or stopped-session workspace."""
+        await authorize_session(request, session_service, session_id, "read")
         session = await forge.get_session(session_id)
         if session is None:
             raise HTTPException(
@@ -4940,6 +4940,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """List files in a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "read")
         response = await _proxy_session_api(request, session_id, "files")
         payload = response.json()
         return payload if isinstance(payload, dict) else {"entries": []}
@@ -4950,6 +4951,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> Response:
         """Download a file from a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "read")
         response = await _proxy_session_api(request, session_id, "files", "download")
         headers = {}
         disposition = response.headers.get("content-disposition")
@@ -5015,6 +5017,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Upload one or more files to a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "update")
         response = await _proxy_session_api(request, session_id, "files", "upload")
         payload = response.json()
         return payload if isinstance(payload, dict) else {"entries": []}
@@ -5025,6 +5028,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Write a file body to a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "update")
         response = await _proxy_session_api(request, session_id, "files", "upload")
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
@@ -5035,6 +5039,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Create a directory in a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "update")
         response = await _proxy_session_api(request, session_id, "files", "mkdir")
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
@@ -5045,6 +5050,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Delete a file in a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "update")
         response = await _proxy_session_api(request, session_id, "files")
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
@@ -6722,9 +6728,11 @@ def create_router(
         },
     )
     async def get_session_transcript(
+        request: Request,
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Return the persisted session transcript directly from workspace storage."""
+        await _authorize_transcript_read(request, session_id)
         try:
             return await durable_transcripts.full(forge, session_id)
         except LookupError:
@@ -6754,10 +6762,12 @@ def create_router(
         },
     )
     async def download_session_transcript(
+        request: Request,
         session_id: UUID = Path(description="Unique session identifier"),
         format: str = Query(default="md", pattern="^(md|json)$"),
     ) -> FileResponse:
         """Download the persisted transcript as Markdown or JSON."""
+        await _authorize_transcript_read(request, session_id)
         try:
             path = await forge.get_transcript_download_path(session_id, format)
         except LookupError:
@@ -6812,9 +6822,11 @@ def create_router(
         },
     )
     async def get_session_archive_manifest(
+        request: Request,
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Return the workspace-backed archive manifest for a session."""
+        await authorize_session(request, session_service, session_id, "read")
         try:
             return await forge.get_archive_manifest(session_id)
         except LookupError:

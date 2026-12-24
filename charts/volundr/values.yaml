@@ -1639,6 +1639,8 @@ config:
   # Project checkout roots are paths mounted in the Forge API container.
   projects:
     enabled: true
+    # -- The name this Forge gives itself in project links; unique among the Forges of a
+    # Guild. Empty: guild.instanceId, else config.serverPublicHost.
     instance_id: ""
     workspace_adapter: volundr.adapters.outbound.project_workspace.GitProjectWorkspace
     workspace_kwargs: {}

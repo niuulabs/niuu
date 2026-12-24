@@ -827,6 +827,22 @@ class TestGrants:
         }
         explicit = await created({"parent_session_id": PEER, "parent_instance_id": "node-b"})
         assert explicit["coordination"]["parent"] == {"instance_id": "node-b", "session_id": PEER}
+
+        # A named parent is never dropped, also where the Forge names no instance.
+        async def unnamed(session_id, *, instance_id):
+            return {
+                key: value for key, value in _session(session_id).items() if key != "instance_id"
+            }
+
+        client.get_session = unnamed
+        launches = len(client.calls)
+        for arguments in (
+            {"parent_session_id": PEER, "project_id": "proj-2"},
+            {"parent_session_id": PEER, "standalone": True},
+        ):
+            refused = await toolbox.call("create_session", {"name": "w", **arguments})
+            assert refused.is_error and "parent_session_id cannot be recorded" in refused.text
+        assert "create_session" not in [name for name, _ in client.calls[launches:]]
         invalid = await toolbox.call("create_session", {"name": "w", "role": "Lead"})
         assert invalid.is_error
 

@@ -150,6 +150,13 @@ class SharedIntegrationsConfig(BaseModel):
     database_name: str = Field(default="")
     auth: HttpAuthAdapterConfig = Field(default_factory=HttpAuthAdapterConfig)
     timeout_seconds: float = Field(default=30.0)
+    adapters: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Class paths of external tracker and channel adapters this process may load "
+            "for a connection (integrations.adapters), besides the ones the platform ships."
+        ),
+    )
 
 
 class GuildRegistryConfig(BaseModel):

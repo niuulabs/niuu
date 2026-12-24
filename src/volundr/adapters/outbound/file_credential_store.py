@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from niuu.domain.credential_names import require_credential_name
 from volundr.domain.models import SecretType, StoredCredential
 from volundr.domain.ports import CredentialStorePort
 
@@ -189,6 +190,7 @@ class FileCredentialStore(CredentialStorePort):
         data: dict[str, str],
         metadata: dict | None = None,
     ) -> StoredCredential:
+        require_credential_name(name)
         path = self._owner_path(owner_type, owner_id)
         async with self._lock_for(path):
             file_data = self._read_file(path)
@@ -228,6 +230,9 @@ class FileCredentialStore(CredentialStorePort):
         owner_id: str,
         name: str,
     ) -> StoredCredential | None:
+        if not name:
+            return None  # no credential: the connection names none
+        require_credential_name(name)
         path = self._owner_path(owner_type, owner_id)
         file_data = self._read_file(path)
         entry = file_data["metadata"].get(name)
@@ -241,6 +246,9 @@ class FileCredentialStore(CredentialStorePort):
         owner_id: str,
         name: str,
     ) -> dict[str, str] | None:
+        if not name:
+            return None  # no credential: the connection names none
+        require_credential_name(name)
         path = self._owner_path(owner_type, owner_id)
         file_data = self._read_file(path)
         return file_data["values"].get(name)
@@ -251,6 +259,9 @@ class FileCredentialStore(CredentialStorePort):
         owner_id: str,
         name: str,
     ) -> None:
+        if not name:
+            return
+        require_credential_name(name)
         path = self._owner_path(owner_type, owner_id)
         async with self._lock_for(path):
             file_data = self._read_file(path)

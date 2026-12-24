@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import httpx
 
+from niuu.domain.credential_names import require_credential_name
 from niuu.domain.models import SecretType, StoredCredential
 from niuu.ports.credentials import CredentialStorePort
 
@@ -158,15 +159,19 @@ class OpenBaoCredentialStore(CredentialStorePort):
             self._client = None
 
     def _data_path(self, owner_type: str, owner_id: str, name: str) -> str:
+        require_credential_name(name)
         return str(PurePosixPath(self._mount_path, "data", f"{owner_type}s", owner_id, name))
 
     def _metadata_path(self, owner_type: str, owner_id: str, name: str) -> str:
+        require_credential_name(name)
         return str(PurePosixPath(self._mount_path, "metadata", f"{owner_type}s", owner_id, name))
 
     def _list_path(self, owner_type: str, owner_id: str) -> str:
         return str(PurePosixPath(self._mount_path, "metadata", f"{owner_type}s", owner_id))
 
     async def _read_raw(self, owner_type: str, owner_id: str, name: str) -> dict[str, str] | None:
+        if not name:
+            return None  # no credential: the connection names none
         response = await self._request(
             "get",
             f"/v1/{self._data_path(owner_type, owner_id, name)}",
@@ -267,6 +272,8 @@ class OpenBaoCredentialStore(CredentialStorePort):
         return {k: v for k, v in raw.items() if k != _META_KEY}
 
     async def delete(self, owner_type: str, owner_id: str, name: str) -> None:
+        if not name:
+            return
         response = await self._request(
             "delete",
             f"/v1/{self._data_path(owner_type, owner_id, name)}",

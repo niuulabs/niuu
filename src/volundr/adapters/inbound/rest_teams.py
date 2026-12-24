@@ -13,6 +13,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from niuu.domain.credential_names import CredentialName
 from niuu.domain.guild_membership import GuildMembership
 from niuu.domain.services.token_scope import FORGE_SESSION_LIFECYCLE_SCOPE, require_scope
 from niuu.ports.identity import UserProvisioningError
@@ -133,7 +134,7 @@ class TeamCreate(LaunchTarget):
         description="User ids invited to the team's room with the viewer role (read and speak)",
     )
     launch_spec: str | None = Field(default=None, max_length=255)
-    credential_names: list[str] = Field(default_factory=list)
+    credential_names: list[CredentialName] = Field(default_factory=list)
     integration_ids: list[str] = Field(default_factory=list)
     resource_config: dict = Field(default_factory=dict)
     terminal_restricted: bool = False

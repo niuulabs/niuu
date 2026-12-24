@@ -10,6 +10,7 @@ import logging
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from niuu.domain.credential_names import require_credential_name
 from niuu.domain.models import SecretType, StoredCredential
 from niuu.ports.credentials import CredentialStorePort
 
@@ -39,6 +40,7 @@ class MemoryCredentialStore(CredentialStorePort):
         data: dict[str, str],
         metadata: dict | None = None,
     ) -> StoredCredential:
+        require_credential_name(name)
         key = self._key(owner_type, owner_id, name)
         now = datetime.now(UTC)
 
@@ -68,6 +70,9 @@ class MemoryCredentialStore(CredentialStorePort):
         owner_id: str,
         name: str,
     ) -> StoredCredential | None:
+        if not name:
+            return None  # no credential: the connection names none
+        require_credential_name(name)
         return self._metadata.get(self._key(owner_type, owner_id, name))
 
     async def get_value(
@@ -76,6 +81,9 @@ class MemoryCredentialStore(CredentialStorePort):
         owner_id: str,
         name: str,
     ) -> dict[str, str] | None:
+        if not name:
+            return None  # no credential: the connection names none
+        require_credential_name(name)
         return self._values.get(self._key(owner_type, owner_id, name))
 
     async def delete(
@@ -84,6 +92,9 @@ class MemoryCredentialStore(CredentialStorePort):
         owner_id: str,
         name: str,
     ) -> None:
+        if not name:
+            return
+        require_credential_name(name)
         key = self._key(owner_type, owner_id, name)
         self._metadata.pop(key, None)
         self._values.pop(key, None)

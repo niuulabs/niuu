@@ -77,6 +77,7 @@ class ProjectService:
         sessions: SessionService,
         *,
         instance_id: str,
+        former_instance_id: str = "",
         members: ProjectMemberRepository,
         users: UserRepository,
     ):
@@ -84,6 +85,9 @@ class ProjectService:
         self.workspace = workspace
         self.sessions = sessions
         self.instance_id = instance_id
+        # Names a stored parent link may carry for a session of this Forge. A Forge that
+        # joined a Guild wrote its links under ``former_instance_id`` before that.
+        self._own_names = frozenset(filter(None, (instance_id, former_instance_id)))
         self.members = members
         self.users = users
         self.member_service = ProjectMemberService(self)
@@ -361,12 +365,11 @@ class ProjectService:
         await self.sessions._check_access(session, principal, access)
         return session
 
-    def _is_local(self, reference: SessionReference | None, session_id: UUID) -> bool:
-        return (
-            reference is not None
-            and reference.instance_id == self.instance_id
-            and reference.session_id == session_id
-        )
+    def _names_this_forge(self, reference: SessionReference | None) -> bool:
+        return reference is not None and reference.instance_id in self._own_names
+
+    def _links_to(self, reference: SessionReference | None, session_id: UUID) -> bool:
+        return self._names_this_forge(reference) and reference.session_id == session_id
 
     async def _local_members(self, principal) -> list:
         sessions = await self.sessions.list_sessions(include_archived=True, principal=principal)
@@ -378,7 +381,7 @@ class ProjectService:
         while frontier:
             current = frontier.pop(0)
             for member in members:
-                if member.id not in seen and self._is_local(member.coordination.parent, current):
+                if member.id not in seen and self._links_to(member.coordination.parent, current):
                     seen.add(member.id)
                     found.append(member)
                     frontier.append(member.id)
@@ -387,19 +390,19 @@ class ProjectService:
     async def _check_parent(self, session, parent, project_id, principal) -> None:
         if parent is None:
             return
-        if self._is_local(parent, session.id):
+        if self._links_to(parent, session.id):
             raise ValueError("A session cannot be its own parent")
         await self.validate_reference(parent, project_id, principal)
-        if parent.instance_id != self.instance_id:
+        if not self._names_this_forge(parent):
             return
         # Refuse a local cycle: the new parent may not sit below this session.
         members = {member.id: member for member in await self._local_members(principal)}
         current, hops = members.get(parent.session_id), 0
         while current is not None and hops < 10_000:
             reference = current.coordination.parent
-            if self._is_local(reference, session.id):
+            if self._links_to(reference, session.id):
                 raise ValueError("That parent is one of this session's own workers")
-            if reference is None or reference.instance_id != self.instance_id:
+            if not self._names_this_forge(reference):
                 return
             current, hops = members.get(reference.session_id), hops + 1
 
@@ -473,7 +476,7 @@ class ProjectService:
             return session
         members = await self._local_members(principal)
         children = [
-            member for member in members if self._is_local(member.coordination.parent, session.id)
+            member for member in members if self._links_to(member.coordination.parent, session.id)
         ]
         updated = await self.sessions.update_coordination(session, None, principal)
         for child in children:
@@ -553,7 +556,7 @@ class ProjectService:
         fingerprint = hashlib.sha256(payload.encode()).hexdigest()
         await self.get(data.coordination.project_id, principal, ProjectRole.CONTRIBUTOR)
         parent = data.coordination.parent
-        if parent and parent.instance_id == self.instance_id and parent.session_id == session_id:
+        if self._links_to(parent, session_id):
             raise ValueError("A session cannot be its own parent")
         async with self.repository.dispatch_lock(key):
             completed = await self.repository.claim_dispatch(key, fingerprint, session_id)

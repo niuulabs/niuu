@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.ports.credentials import CredentialStorePort
 from niuu.utils import import_class as _import_class
 from tracker.models import IntegrationConnection
@@ -26,8 +27,13 @@ class TrackerFactory:
     class, and instantiates it with the merged credential + config kwargs.
     """
 
-    def __init__(self, credential_store: CredentialStorePort) -> None:
+    def __init__(
+        self,
+        credential_store: CredentialStorePort,
+        adapters: ConnectionAdapters | None = None,
+    ) -> None:
         self._credential_store = credential_store
+        self._adapters = adapters or ConnectionAdapters()
 
     async def create(self, connection: IntegrationConnection) -> IssueTrackerProvider:
         """Create an IssueTrackerProvider from a connection definition.
@@ -42,6 +48,7 @@ class TrackerFactory:
         Raises:
             ValueError: If the credential is not found.
         """
+        self._adapters.require(connection.adapter)
         cred = await self._credential_store.get_value(
             "user",
             connection.owner_id,

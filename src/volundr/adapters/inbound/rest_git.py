@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Path, Query, status
+from fastapi import APIRouter, HTTPException, Path, Query, Request, status
 from pydantic import BaseModel, Field
 
 from niuu.adapters.inbound.rest_repos import (
@@ -13,10 +13,12 @@ from niuu.adapters.inbound.rest_repos import (
     MergeResultResponse,
     PullRequestResponse,
 )
+from volundr.adapters.inbound.session_access import authorize_session
 from volundr.domain.services.git_workflow import (
     GitWorkflowService,
     SessionNotFoundError,
 )
+from volundr.domain.services.session import SessionService
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +109,7 @@ class ErrorResponse(BaseModel):
 def create_git_router(
     git_workflow_service: GitWorkflowService,
     *,
+    session_service: SessionService,
     prefix: str = "/api/v1/forge",
 ) -> APIRouter:
     """Create FastAPI router for git workflow endpoints."""
@@ -122,8 +125,9 @@ def create_git_router(
         },
         tags=["Repositories"],
     )
-    async def create_pr(request: PRCreateRequest) -> PullRequestResponse:
+    async def create_pr(http_request: Request, request: PRCreateRequest) -> PullRequestResponse:
         """Create a pull request from a session."""
+        await authorize_session(http_request, session_service, request.session_id, "update")
         try:
             pr = await git_workflow_service.create_pr_from_session(
                 session_id=request.session_id,
