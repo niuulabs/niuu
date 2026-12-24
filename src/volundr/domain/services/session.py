@@ -127,6 +127,7 @@ from volundr.domain.session_read_state import SessionReadState, SessionReadState
 from volundr.domain.session_resize import (
     RESOURCE_CONFIG_KEY,
     SESSION_CONTAINER,
+    ResizeRefusedError,
     ResizeRequest,
     ResizeResult,
     ResizeState,
@@ -1382,6 +1383,30 @@ class SessionService:
             return
         raise SessionCapacityError(capacity)
 
+    async def ensure_member_size(self, unit_id: UUID, resource_config: dict) -> None:
+        """:meth:`PodManager.ensure_size` for a member, which runs in its unit's slot."""
+        unit = await self._repository.get(unit_id)
+        if unit is None:
+            raise SessionNotFoundError(unit_id)
+        await self._pod_manager.ensure_size(unit, resource_config)
+
+    async def ensure_launch_size(
+        self,
+        *,
+        model: str,
+        workload_config: dict,
+        mcp_servers: list[str],
+        resource_config: dict,
+    ) -> None:
+        """:meth:`PodManager.ensure_size` for a launch that has no session record yet."""
+        if mcp_servers:
+            workload_config = self.with_mcp_server_hosts(mcp_servers, workload_config)
+        await self._pod_manager.ensure_size(
+            # Only the workload config places a session; the name is a placeholder.
+            Session(name="launch", model=model, workload_config=workload_config),
+            resource_config,
+        )
+
     def _runs_on_compute(self, session: Session) -> bool:
         """Whether ``session`` runs on durable compute, whose stop and delete must be
         confirmed. On a Forge that also runs local sessions, only its pool sessions do."""
@@ -1556,6 +1581,11 @@ class SessionService:
         # Refuse here, before the session flips to STARTING, so the caller
         # gets the answer instead of a session that fails a moment later.
         await self.ensure_capacity(session)
+        if resource_config:
+            # A machine slot has its own limits: a launch asking for more is refused.
+            await self._pod_manager.ensure_size(
+                session.model_copy(update={"workload_config": workload_config}), resource_config
+            )
 
         chat_endpoint = self._pod_manager.initial_chat_endpoint(session)
         if not chat_endpoint:
@@ -2824,6 +2854,14 @@ class SessionService:
             SessionStatus.STOPPED,
             SessionStatus.FAILED,
         ):
+            kept_size = dict(session.workload_config.get(RESOURCE_CONFIG_KEY) or {})
+            for key, value in (("memory", request.memory), ("cpu", request.cpu)):
+                if value is not None:
+                    kept_size[key] = value
+            try:
+                await self._pod_manager.ensure_size(session, kept_size)
+            except (ExecutionCatalogError, ExecutionSelectionError) as exc:
+                raise ResizeRefusedError(str(exc)) from exc
             result = ResizeResult(
                 state=ResizeState.STORED,
                 container=SESSION_CONTAINER,

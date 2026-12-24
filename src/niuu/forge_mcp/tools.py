@@ -1192,8 +1192,10 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         description=(
             "What a new session can run on, across every Guild host: each Forge's tags, its "
             "machines (tags, OS, CPU, memory, GPUs, free slots), the MCP servers it offers "
-            "(host_tags: the machine must carry them) and its free session slots. Use it to "
-            "choose target_tags and mcp_servers for create_session."
+            "(host_tags: the machine must carry them) and its free session slots. A machine's "
+            "cpus and memory_mib are its totals; session_limits is what ONE session gets "
+            "there, and a launch asking for more is refused. Use it to choose target_tags "
+            "and mcp_servers for create_session."
         ),
         input_schema=_object({}),
         args_model=_NoArgs,

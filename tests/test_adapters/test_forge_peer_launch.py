@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,6 +21,7 @@ from tests.test_adapters.test_forge_peer_sessions import (
     over,
 )
 from volundr.adapters.inbound.rest_machines import create_machines_router
+from volundr.domain.execution_catalog import ExecutionPlanMismatchError, HostPlacementError
 from volundr.domain.models import Principal, SessionStatus
 from volundr.domain.projects import ForgeProject, ProjectRole, SessionCoordination
 from volundr.domain.services.machine_placement import (
@@ -33,6 +35,8 @@ from volundr.domain.session_connections import (
     resolved_connections_of,
     with_resolved_connections,
 )
+from volundr.domain.session_runtimes import requested_host_selector
+from volundr.domain.session_size import SessionSize, SlotSize, require_size
 
 
 class Catalogue:
@@ -51,6 +55,22 @@ class Hosts:
 
     def __init__(self, *machines: tuple[str, list[str], int, int]) -> None:
         self.machines = machines
+        #: Per machine, the slot's limits; a machine not named here has none.
+        self.limits: dict[str, tuple[float, int]] = {}
+
+    def slot_size(self, host) -> SlotSize:
+        cpu, memory_mib = self.limits.get(host.name, (None, None))
+        return SlotSize(
+            host.name,
+            tuple(host.tags),
+            cpu=cpu,
+            memory_mib=memory_mib,
+            machine_cpus=8,
+            machine_memory_mib=32768,
+        )
+
+    async def slot_sizes(self) -> list[SlotSize]:
+        return [self.slot_size(host) for host in await self.hosts()]
 
     async def hosts(self):
         return [
@@ -86,10 +106,23 @@ class Placer:
         return None
 
 
+def sized_as_the_machine_runtime_does(forge, hosts: Hosts) -> None:
+    """The fake pod manager answers slot sizes as ``VmPodManager`` does."""
+
+    async def slot_sizes(session=None):
+        if session is None:
+            return await hosts.slot_sizes()
+        selector = requested_host_selector(session.workload_config)
+        return [slot for slot in await hosts.slot_sizes() if selector.accepts(slot.tags)]
+
+    forge.pod_manager.slot_sizes = slot_sizes
+
+
 def machines_on(world: Fleet, forge, forge_id: str, hosts: Hosts | None, *servers) -> None:
     forge.pod_manager.places_on_hosts = hosts is not None
     if hosts is not None:
         forge.session_service._execution_resolver = Placer()
+        sized_as_the_machine_runtime_does(forge, hosts)
     catalogue = Catalogue(*servers)
     forge.session_service._mcp_server_provider = catalogue
     forge.app.include_router(
@@ -557,6 +590,173 @@ def test_a_forge_at_its_own_session_cap_is_full_whatever_its_machines_have() -> 
     assert choose(forges, Need(("gpu",)), own_forge_id="capped").forge.forge_id == "open"
     with pytest.raises(NoMachineError, match="Full: capped has no free session slot"):
         choose(forges[:1], Need(("gpu",)), own_forge_id="capped")
+
+
+async def test_machines_say_what_one_session_gets() -> None:
+    world = world_with_machines()
+    world.away_hosts.limits["rig"] = (2, 8192)
+    _me, auth = await caller(world.home)
+
+    async with over(world.home.app) as client:
+        listing = await client.get(f"{PREFIX}/machines?scope=guild", headers=auth)
+
+    away = next(f for f in listing.json()["forges"] if f["instance_name"] == "away")
+    limits = {m["name"]: m["session_limits"] for m in away["machines"]}
+    assert limits == {
+        "rig": {"cpu": 2, "memory_mib": 8192},
+        "mac": {"cpu": "no limit", "memory_mib": "no limit"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("resources", "words"),
+    [
+        ({"memory": "16Gi"}, "16 GiB of memory"),
+        ({"cpu": "3"}, "3 CPU"),
+        ({"memory": "16"}, "16 GiB of memory"),
+    ],
+)
+async def test_more_than_the_slot_gives_is_refused_by_the_forge_that_has_it(
+    resources, words
+) -> None:
+    world = world_with_machines()
+    world.away_hosts.limits["rig"] = (2, 8192)
+    _me, auth = await caller(world.home, "coordinator", "lifecycle")
+
+    async with over(world.home.app) as client:
+        refused = await client.post(
+            f"{PREFIX}/sessions",
+            json={"name": "x", "target_tags": ["blender"], "resource_config": resources},
+            headers=auth,
+        )
+
+    assert refused.status_code == 409, refused.text
+    assert words in refused.json()["detail"]
+    assert "rig on away gives a session at most 2 CPU and 8 GiB" in refused.json()["detail"]
+    assert await world.away.sessions.list() == []
+
+
+async def test_a_size_the_slot_gives_is_taken_to_the_other_forge() -> None:
+    world = world_with_machines()
+    world.away_hosts.limits["rig"] = (2, 8192)
+    _me, auth = await caller(world.home, "coordinator", "lifecycle")
+
+    async with over(world.home.app) as client:
+        created = await client.post(
+            f"{PREFIX}/sessions",
+            json={
+                "name": "x",
+                "target_tags": ["blender"],
+                "resource_config": {"cpu": "2", "memory": "8Gi"},
+            },
+            headers=auth,
+        )
+
+    assert created.status_code == 201, created.text
+    worker = await provisioned(world.away, created.json()["id"])
+    assert worker.workload_config["resource_config"] == {"cpu": "2", "memory": "8Gi"}
+
+
+async def test_a_refused_size_leaves_no_session_behind_and_a_stored_one_cannot_grow() -> None:
+    world = world_with_machines(projects=False)
+    hosts = Hosts(("rig", ["blender"], 3, 0))
+    hosts.limits["rig"] = (2, 8192)
+    sized_as_the_machine_runtime_does(world.home, hosts)
+    session = await world.home.session("worker")
+    before = len(await world.home.sessions.list())
+
+    async with over(world.home.app) as client:
+        refused = await client.post(
+            f"{PREFIX}/sessions",
+            json={"name": "big", "resource_config": {"memory": "16Gi"}},
+        )
+        resized = await client.patch(
+            f"{PREFIX}/sessions/{session.id}/resources", json={"memory": "16Gi"}
+        )
+
+    assert refused.status_code == 422, refused.text
+    assert "rig gives a session at most 2 CPU and 8 GiB" in refused.json()["detail"]
+    assert len(await world.home.sessions.list()) == before
+    assert resized.status_code >= 400, resized.text
+    assert "16 GiB" in resized.text
+    kept = await world.home.sessions.get(session.id)
+    assert "resource_config" not in kept.workload_config
+
+
+async def test_a_resize_the_catalog_cannot_judge_is_refused_not_a_server_error() -> None:
+    world = world_with_machines(projects=False)
+    session = await world.home.session("worker")
+    await world.home.sessions.update(
+        (await world.home.sessions.get(session.id)).model_copy(
+            update={"status": SessionStatus.STOPPED}
+        )
+    )
+    world.home.pod_manager.ensure_size = AsyncMock(
+        side_effect=ExecutionPlanMismatchError("the pinned execution changed")
+    )
+
+    async with over(world.home.app) as client:
+        refused = await client.patch(
+            f"{PREFIX}/sessions/{session.id}/resources", json={"memory": "4Gi"}
+        )
+
+    assert refused.status_code < 500, refused.text
+    assert "the pinned execution changed" in refused.text
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_a_forge_that_would_refuse_the_size_is_not_chosen(own) -> None:
+    mixed = forge(
+        "mixed",
+        Machine("small", ("gpu",), 4, 4, session=SlotSize("small", memory_mib=8192)),
+        Machine("large", ("gpu",), 4, 4, session=SlotSize("large", memory_mib=65536)),
+    )
+    big = forge("big", Machine("bigger", ("gpu",), 1, 1, session=SlotSize("bigger")))
+    need = Need(("gpu",), size=SessionSize.requested({"memory": "32Gi"}))
+
+    chosen = choose([mixed, big], need, own_forge_id="mixed" if own else "big")
+
+    assert chosen.forge.forge_id == "big"
+    with pytest.raises(NoMachineError, match="small on mixed gives a session at most 8 GiB"):
+        choose([mixed], need, own_forge_id="mixed")
+
+
+def test_a_drained_machine_does_not_decide_the_size() -> None:
+    forges = [
+        forge(
+            "one",
+            Machine(
+                "small",
+                ("gpu",),
+                4,
+                0,
+                session=SlotSize("small", memory_mib=8192),
+                accepting=False,
+            ),
+            Machine("large", ("gpu",), 4, 4, session=SlotSize("large")),
+        )
+    ]
+    need = Need(("gpu",), size=SessionSize.requested({"memory": "32Gi"}))
+
+    assert choose(forges, need, own_forge_id="one").forge.forge_id == "one"
+
+
+def test_an_unreadable_size_is_refused_and_a_bare_number_is_gib() -> None:
+    assert SessionSize.requested({"memory": "2"}).memory_bytes == 2 * 1024**3
+    assert not SessionSize.requested({"gpu": "1"})
+    with pytest.raises(HostPlacementError):
+        SessionSize.requested({"memory": "lots"})
+
+
+def test_the_refusal_names_a_machine_that_could_give_it() -> None:
+    linux = SlotSize("linux-box", memory_mib=8192, machine_memory_mib=32768)
+    mac = SlotSize("mac-mini", machine_memory_mib=65536)
+
+    with pytest.raises(HostPlacementError, match="mac-mini can: name a tag"):
+        require_size(SessionSize.requested({"memory": "16Gi"}), [linux, mac])
+    require_size(SessionSize.requested({"memory": "8Gi"}), [linux, mac])
+    with pytest.raises(HostPlacementError, match="at most 64 GiB"):
+        require_size(SessionSize.requested({"memory": "128Gi"}), [mac])
 
 
 def forge(forge_id, *machines, tags=(), mcp=None, free=None) -> ForgeMachines:

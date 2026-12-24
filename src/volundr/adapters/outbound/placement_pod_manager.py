@@ -23,6 +23,7 @@ from volundr.domain.session_runtimes import (
     RUNTIME_GRANTS_KEY,
     SessionRuntimeOffer,
 )
+from volundr.domain.session_size import SlotSize
 from volundr.domain.session_startup import StartupStage
 
 #: The workload_config key the session service pins a pool execution under.
@@ -196,6 +197,14 @@ class PlacementPodManager(PodManager):
 
     async def destroy(self, session: Session) -> bool:
         return await self._for(session).destroy(session)
+
+    def configure_hosts(self, hosts) -> None:
+        self._pool.configure_hosts(hosts)
+
+    async def slot_sizes(self, session: Session | None = None) -> list[SlotSize]:
+        if session is None:
+            return await self._pool.slot_sizes()
+        return await self._for(session).slot_sizes(session)
 
     async def resize(self, session: Session, request: ResizeRequest) -> ResizeResult:
         return await self._for(session).resize(session, request)

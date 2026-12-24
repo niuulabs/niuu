@@ -502,6 +502,22 @@ next check (`check_interval_seconds`, or **Check now**).
 
 ## Slots and reuse
 
+### What one session gets
+
+A session on a host gets its slot's limits (`computeHosts.slot` for Linux; a Mac's slot
+has none), whatever the machine's totals are. `GET /api/v1/forge/machines` and the
+`list_machines` tool report them per machine as `session_limits`. A launch's
+`resource_config` within them is accepted. One asking for more CPU or memory than a
+machine it may land on can give is refused, naming the machine and its limit: a slot's
+limit is never raised for one session, because Forge does not track how the sessions of
+a machine share its memory. The same applies to resizing a stopped session. A session
+stored with a larger size before this check must be resized down before it starts again.
+To give sessions more, raise `computeHosts.slot` and lower the hosts' slot counts to
+match. A runtime that gives each session a whole VM (no `slot_isolation`) has no slot
+limit to check, and `resource_config` changes nothing there.
+
+### Reuse
+
 A stopped session's slot is torn down at stop: its processes, units, namespace, rules,
 slice, user and directories go, and the stop fails, naming what is left, unless nothing
 of the slot remains. With `reuse_policy: reuse` (the built-in pool's), the slot then
