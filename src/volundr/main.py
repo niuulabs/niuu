@@ -53,6 +53,7 @@ from sleipnir.adapters.audit_postgres import PostgresAuditRepository
 from sleipnir.adapters.audit_subscriber import AuditSubscriber
 from volundr.adapters.inbound.auth import extract_principal
 from volundr.adapters.inbound.durable_transcripts import DurableTranscripts
+from volundr.adapters.inbound.forge_peer_forwarding import PeerForwarder
 from volundr.adapters.inbound.forge_session_auth import ForgeSessionAuthMiddleware
 from volundr.adapters.inbound.rest import create_router
 from volundr.adapters.inbound.rest_admin_settings import create_admin_settings_router
@@ -2524,6 +2525,11 @@ def create_app(
                 nonces=PostgresForgeRequestNonces(pool),
             )
             if forge_peering is not None:
+                app.state.peer_forwarder = PeerForwarder(
+                    forge_peering.client,
+                    forge_name=guild_membership.instance.name,
+                    discovery_timeout_seconds=(settings.guild.peering.discovery_timeout_seconds),
+                )
                 app.include_router(
                     create_forge_peer_router(
                         forge_id=forge_peering.signer.forge_id,

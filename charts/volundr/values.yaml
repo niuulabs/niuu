@@ -1188,6 +1188,9 @@ guild:
     signatureMaxAgeSeconds: 30
     # -- How long one request to another Forge, through the Guild, may take.
     requestTimeoutSeconds: 60
+    # -- How long a Guild-wide listing or session search waits for each other Forge before
+    # naming it unavailable. Keep it below the Forge MCP's request timeout (20 s).
+    discoveryTimeoutSeconds: 10
 
 # Memory a project owns (see docs/operator/project-memory.md). Its mounts are resolved
 # against a Mimir registry when they are added and at every launch.

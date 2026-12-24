@@ -418,6 +418,14 @@ class GuildPeeringConfig(BaseModel):
         description="How long one request between Forges and their Guild may take; past "
         "it the caller gets an error naming the host that did not answer.",
     )
+    discovery_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        description="How long a Guild-wide listing or a search for a session waits for each "
+        "other Forge before naming it as unavailable. Keep it below "
+        "forge_mcp.http.request_timeout_seconds, or one silent Forge fails the whole tool "
+        "call.",
+    )
 
 
 class GuildMembershipConfig(BaseModel):

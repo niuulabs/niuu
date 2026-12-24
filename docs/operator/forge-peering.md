@@ -8,6 +8,21 @@ The exact security rules are in `.claude/rules/architecture.md`.
 of the tenants it is trusted for on the other Forges (limited to the routes sessions may
 call across Forges). Turn it on only for Forges you would trust that far.
 
+## What a session can do
+
+With a session's own credential (its Forge MCP tools):
+
+- **Find**: `list_sessions` (scope `guild`) lists the owner's sessions on every Forge. A
+  Forge that cannot be asked is named in `unavailable_instances` (REST: the
+  `X-Forge-Unavailable-Instances` and `-Instance-Detail` headers).
+- **Read**: a session, its status, conversation, log, transcript and delivery status, by id
+  alone or with `instance_id`.
+- **Message**: `send_message` by id or name, with the `message` grant; replies come back
+  the same way. The recipient sees the sender's name and Forge.
+
+Anything else on another Forge's session is refused and says so. Listing and finding ask
+every Forge of the owner on each call; nothing is cached.
+
 ## Turn it on
 
 Upgrade the Guild and every Forge first. A host that has not been upgraded or has peering
@@ -36,6 +51,7 @@ reach `guild.url`.
 | `enabled` | Serve and send signed requests. Default off. |
 | `signature_max_age_seconds` | Clock difference and age a signed request may have. |
 | `request_timeout_seconds` | How long one request between hosts may take. |
+| `discovery_timeout_seconds` | Forge only: how long a listing or search waits for each other Forge. |
 
 ## Revoke
 

@@ -1101,6 +1101,10 @@ class ForgeService:
         """The broker target Forge dials for ``session``; None means its chat endpoint."""
         return await self._session_service.broker_target(session)
 
+    async def get_server_broker_target(self, session: Session) -> SessionProxyTarget | None:
+        """The in-cluster broker target for work with no user credential to present."""
+        return await self._session_service.server_broker_target(session)
+
     async def get_transcript(self, session_id: UUID, *, tail_turns: int = 0) -> dict:
         """The persisted transcript; ``tail_turns > 0`` lets the durable rebuild read only
         the newest turns (LEX-1345)."""

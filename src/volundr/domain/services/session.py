@@ -495,6 +495,10 @@ class SessionService:
         """Where Forge reaches the session's broker, when not at its chat endpoint."""
         return await self._pod_manager.broker_target(session)
 
+    async def server_broker_target(self, session: Session) -> SessionProxyTarget | None:
+        """Where Forge reaches the broker with no user credential; see the pod manager."""
+        return await self._pod_manager.server_broker_target(session)
+
     async def get_many_sessions(self, session_ids: list[UUID]) -> dict[UUID, Session]:
         """Batch-fetch sessions by ID. Returns only the ones that exist."""
         return await self._repository.get_many(session_ids)

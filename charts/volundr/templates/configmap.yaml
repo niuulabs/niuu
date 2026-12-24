@@ -643,6 +643,7 @@ data:
         enabled: {{ .peering.enabled }}
         signature_max_age_seconds: {{ .peering.signatureMaxAgeSeconds }}
         request_timeout_seconds: {{ .peering.requestTimeoutSeconds }}
+        discovery_timeout_seconds: {{ .peering.discoveryTimeoutSeconds }}
       {{- end }}
     {{- else if .peering.enabled }}
     {{- fail "guild.peering.enabled needs guild.url and this Forge's guild.instanceId, instanceName and instanceSlug" }}

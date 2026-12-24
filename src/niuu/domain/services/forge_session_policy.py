@@ -224,6 +224,9 @@ PEER_ROUTES: frozenset[tuple[str, str]] = frozenset(
         ("GET", f"{_S}/log/head"),
         ("GET", f"{_S}/transcript"),
         ("GET", f"{_S}/message-deliveries/{{request_id}}"),
+        ("GET", f"{_S}/conversation"),
+        ("GET", f"{_S}/conversation/turns/{{turn_id}}"),
+        ("POST", f"{_S}/messages"),
     }
 )
 
