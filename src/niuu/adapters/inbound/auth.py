@@ -64,14 +64,20 @@ def _session_principal(request: Request) -> Principal | None:
     )
 
 
+def vouched_session(request: Request) -> VouchedSession | None:
+    """The session on another Forge this request is served for, if it is one."""
+    vouched = getattr(request.state, VOUCHED_STATE_KEY, None)
+    return vouched if isinstance(vouched, VouchedSession) else None
+
+
 def vouched_principal(request: Request) -> Principal | None:
     """The principal of a session on another Forge, for the call made for its signed request.
 
     ``None`` for every other request. The receiving Forge has verified the signature and
     admitted the route and scope before it sets this.
     """
-    vouched = getattr(request.state, VOUCHED_STATE_KEY, None)
-    if not isinstance(vouched, VouchedSession):
+    vouched = vouched_session(request)
+    if vouched is None:
         return None
     claim = vouched.claim
     return Principal(

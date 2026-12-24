@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any
 
 from niuu.domain.artifact_reports import ArtifactReport
@@ -10,6 +11,17 @@ from niuu.domain.notifications import NotificationDraft
 from niuu.domain.peer_message import PeerMessage
 from niuu.domain.workflow_step import WorkflowStepCloseArgs
 from niuu.forge_mcp.models import ForgeApiError
+
+
+@dataclass(frozen=True)
+class SessionListing:
+    """A session listing and the Forges it could not include.
+
+    ``unavailable`` names each missing Forge with the reason; empty means complete.
+    """
+
+    sessions: list[dict[str, Any]]
+    unavailable: tuple[str, ...] = ()
 
 
 class ForgeClient(ABC):
@@ -28,6 +40,14 @@ class ForgeClient(ABC):
     @abstractmethod
     async def list_sessions(self, params: dict[str, str]) -> list[dict[str, Any]]:
         """``GET /sessions``."""
+
+    async def list_sessions_listing(self, params: dict[str, str]) -> SessionListing:
+        """:meth:`list_sessions` with the Forges missing from it.
+
+        A client that can receive a partial listing overrides this; one that cannot has
+        nothing to name.
+        """
+        return SessionListing(await self.list_sessions(params))
 
     @abstractmethod
     async def get_session(self, session_id: str, *, instance_id: str | None) -> dict[str, Any]:

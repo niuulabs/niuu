@@ -438,7 +438,10 @@ Limits of this exception, enforced together:
   signature.
 - **Enforcement points**, to change together: the routes
   (`niuu.adapters.inbound.rest_guild_peering`, `volundr.adapters.inbound.rest_forge_peer`),
-  the principal (`niuu.adapters.inbound.auth.vouched_principal`), the middleware exemption
+  the principal (`niuu.adapters.inbound.auth.vouched_principal`), the sending side
+  (`volundr.adapters.inbound.forge_session_auth` and `.forge_peer_forwarding`, which check
+  the session's credential exactly as for a local request and never forward it), the
+  middleware exemption
   (`niuu.adapters.pat_revocation_middleware`) and both charts' Envoy bypasses (anchored
   `safe_regex` with the method, never a `prefix`; rendered only when peering is on).
 

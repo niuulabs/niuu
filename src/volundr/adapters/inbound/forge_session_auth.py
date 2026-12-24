@@ -22,6 +22,11 @@ The verified claims are stored on the request (``request.state.forge_session``);
 ``extract_principal`` turns them into the principal, so the owner-scoped listing
 and access checks apply to the token as a non-admin user.
 
+A target this Forge does not hold may be on another Forge of the owner's Guild. With
+``guild.peering`` on, a request for a route that works across Forges (``PEER_ROUTES``) is
+then handed to :class:`volundr.adapters.inbound.forge_peer_forwarding.PeerForwarder`
+after the same checks; the Forge holding the target applies the ownership check.
+
 The middleware wraps the whole Volundr app, so it also guards requests the Guild
 facade forwards to an embedded Forge.
 """
@@ -37,7 +42,10 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
+from niuu.domain.forge_peering import SessionClaim
 from niuu.domain.services.forge_session_policy import (
+    FORGE_PREFIX,
+    PEER_ROUTES,
     ROUTE_POLICIES,
     Binding,
     RoutePolicy,
@@ -48,6 +56,7 @@ from niuu.domain.services.forge_session_policy import (
 from niuu.domain.services.forge_session_token import ForgeSessionClaims, ForgeSessionTokenError
 from niuu.domain.services.token_scope import OPENSHELL_SESSION_TOKEN_USE
 from niuu.forge_mcp.credentials import is_forge_session_token
+from volundr.adapters.inbound.forge_peer_forwarding import RemoteRequest
 from volundr.domain.models import Session, SessionStatus
 from volundr.domain.services.forge_session_launch import launch_id_of
 
@@ -127,8 +136,15 @@ async def authorize(
     method: str,
     path: str,
     get_session: SessionLookup,
-) -> None:
-    """Revocation, allow-list, scope and binding checks for one verified token."""
+    query: str = "",
+    own_forge_id: str | None = None,
+) -> RemoteRequest | None:
+    """Revocation, allow-list, scope and binding checks for one verified token.
+
+    ``own_forge_id`` is set on a Forge with peering on. It returns a
+    :class:`RemoteRequest` when the request is for another Forge to answer, and ``None``
+    when this Forge serves it.
+    """
     bound = await get_session(UUID(claims.session_id))
     _check_not_revoked(claims, bound)
 
@@ -136,8 +152,14 @@ async def authorize(
         policy, params = admitted_route(method, path, claims.scopes)
     except SessionPolicyRefusedError as refusal:
         raise ForgeSessionDeniedError(status.HTTP_403_FORBIDDEN, str(refusal)) from refusal
+    peers = own_forge_id is not None
+    across = peers and (policy.method, policy.template) in PEER_ROUTES
+    wanted = dict(parse_qsl(query)) if peers else {}
     if policy.binding is Binding.NONE:
-        return
+        listing = (policy.method, policy.template) == ("GET", f"{FORGE_PREFIX}/sessions")
+        if across and listing and wanted.get("scope") == "guild":
+            return RemoteRequest()
+        return None
     target_id = _session_uuid(params.get("session_id", ""))
     own = str(target_id) == claims.session_id
     if policy.binding is Binding.OWN:
@@ -146,20 +168,34 @@ async def authorize(
                 status.HTTP_403_FORBIDDEN,
                 "This Forge session token is bound to another session",
             )
-        return
+        return None
     if policy.binding is Binding.PEER and own:
         raise ForgeSessionDeniedError(
             status.HTTP_403_FORBIDDEN,
             "A session cannot use this route on itself",
         )
+    named = wanted.get("instance_id")
+    if named and named != own_forge_id:
+        if not across:
+            raise ForgeSessionDeniedError(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "This operation is not available for a session on another Forge",
+            )
+        return RemoteRequest(session_id=target_id, forge_id=named)
     target = bound if own else await get_session(target_id)
     if target is None:
-        raise ForgeSessionDeniedError(status.HTTP_404_NOT_FOUND, f"Session not found: {target_id}")
+        if across and not named:
+            return RemoteRequest(session_id=target_id)
+        detail = f"Session not found: {target_id}"
+        if peers and not across:
+            detail += " (this operation is only available on the session's own Forge)"
+        raise ForgeSessionDeniedError(status.HTTP_404_NOT_FOUND, detail)
     if target.owner_id != claims.owner_id:
         raise ForgeSessionDeniedError(
             status.HTTP_403_FORBIDDEN,
             "A Forge session token may only act on sessions of the same owner",
         )
+    return None
 
 
 def _check_not_revoked(claims: ForgeSessionClaims, bound: Session | None) -> None:
@@ -204,14 +240,33 @@ class ForgeSessionAuthMiddleware:
             await self._app(scope, receive, send)
             return
         try:
-            claims = await self._authorize(scope, token)
+            claims, remote, bound_name = await self._authorize(scope, token)
         except ForgeSessionDeniedError as denied:
             await _refuse(scope, receive, send, denied)
             return
         scope.setdefault("state", {})[STATE_KEY] = claims
-        await self._app(scope, receive, send)
+        if remote is None:
+            await self._app(scope, receive, send)
+            return
+        await scope["app"].state.peer_forwarder.handle(
+            SessionClaim(
+                session_id=claims.session_id,
+                session_name=bound_name,
+                owner_id=claims.owner_id,
+                tenant_id=claims.tenant_id,
+                email=claims.email,
+                scopes=claims.scopes,
+            ),
+            remote,
+            app=self._app,
+            scope=scope,
+            receive=receive,
+            send=send,
+        )
 
-    async def _authorize(self, scope: Scope, token: str) -> ForgeSessionClaims:
+    async def _authorize(
+        self, scope: Scope, token: str
+    ) -> tuple[ForgeSessionClaims, RemoteRequest | None, str]:
         state = getattr(scope.get("app"), "state", None)
         tokens = getattr(state, "forge_session_tokens", None)
         if tokens is None:
@@ -229,13 +284,20 @@ class ForgeSessionAuthMiddleware:
                 status.HTTP_503_SERVICE_UNAVAILABLE, "Forge is not ready to verify session tokens"
             )
         method = "GET" if scope["type"] == "websocket" else str(scope.get("method", ""))
-        await authorize(
+        # Only an HTTP request can be handed to another Forge.
+        forwarder = getattr(state, "peer_forwarder", None) if scope["type"] == "http" else None
+        remote = await authorize(
             claims,
             method=method,
             path=str(scope.get("path", "")),
             get_session=sessions.get_session,
+            query=(scope.get("query_string") or b"").decode("latin-1"),
+            own_forge_id=forwarder.forge_id if forwarder is not None else None,
         )
-        return claims
+        if remote is None:
+            return claims, None, ""
+        bound = await sessions.get_session(UUID(claims.session_id))
+        return claims, remote, bound.name if bound is not None else ""
 
 
 async def _refuse(

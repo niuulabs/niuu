@@ -2276,15 +2276,19 @@ class ForgeMcpToolbox:
             params["parent_session_id"] = args.parent_session_id
         if args.include_archived:
             params["include_archived"] = "true"
-        sessions = await self._client.list_sessions(params)
-        summaries = [_session_summary(s) for s in sessions if isinstance(s, dict)]
-        return self._ok(
-            {
-                "total": len(summaries),
-                "returned": min(len(summaries), limit),
-                "sessions": summaries[:limit],
-            }
-        )
+        listing = await self._client.list_sessions_listing(params)
+        summaries = [_session_summary(s) for s in listing.sessions if isinstance(s, dict)]
+        payload: dict[str, Any] = {
+            "total": len(summaries),
+            "returned": min(len(summaries), limit),
+            "sessions": summaries[:limit],
+        }
+        if listing.unavailable:
+            payload["unavailable_instances"] = list(listing.unavailable)
+            payload["note"] = (
+                "This list is incomplete: the sessions on unavailable_instances are missing."
+            )
+        return self._ok(payload)
 
     async def _get_session(self, args: _SessionRef) -> ToolResult:
         session = await self._client.get_session(args.session_id, instance_id=args.instance_id)
@@ -2388,19 +2392,24 @@ class ForgeMcpToolbox:
         """
         if args.session_id is not None:
             return args.session_id, args.instance_id
-        sessions = await self._client.list_sessions({"scope": "guild"})
+        listing = await self._client.list_sessions_listing({"scope": "guild"})
         matches = [
             session
-            for session in sessions
+            for session in listing.sessions
             if isinstance(session, dict)
             and session.get("name") == args.to
             and (args.instance_id is None or session.get("instance_id") == args.instance_id)
         ]
         if not matches:
+            missing = (
+                f" These nodes could not be asked: {'; '.join(listing.unavailable)}."
+                if listing.unavailable
+                else ""
+            )
             return ToolResult.error(
                 f"send_message: no session named {args.to!r} among your owner's sessions on "
-                "any node of your Guild. list_sessions shows the names; an archived session "
-                "is not listed."
+                "the nodes of your Guild. list_sessions shows the names; an archived session "
+                f"is not listed.{missing}"
             )
         if len(matches) > 1:
             candidates = "; ".join(
