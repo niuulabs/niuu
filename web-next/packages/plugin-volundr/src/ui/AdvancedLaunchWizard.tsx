@@ -126,6 +126,9 @@ export function AdvancedLaunchWizard(props: LaunchWizardProps) {
               }
               targets={targets}
               runsAs={runsAs.offer}
+              selectedSpec={
+                presets.find((preset) => launchSpecRef(preset) === form.presetId) ?? null
+              }
               sessionTools={sessionTools}
             />
           )}

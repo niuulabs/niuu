@@ -17,12 +17,7 @@ import { LaunchWizard, launchSpecRef } from './LaunchWizard';
 import { useLaunchSpecs } from './useLaunchSpecs';
 import type { IVolundrService } from '../ports/IVolundrService';
 import type { PresetRuntimeFields } from '../utils/presetYaml';
-import type {
-  CliTool,
-  McpServerConfig,
-  SessionSource,
-  VolundrLaunchSpec,
-} from '../models/volundr.model';
+import type { CliTool, SessionSource, VolundrLaunchSpec } from '../models/volundr.model';
 
 type CatalogTab = 'overview' | 'workspace' | 'runtime' | 'mcp' | 'rules';
 type EditorMode = 'create' | 'edit' | 'clone';
@@ -36,15 +31,12 @@ const DEFAULT_RUNTIME_FIELDS: PresetRuntimeFields = {
   model: 'sonnet-primary',
   systemPrompt: '',
   resourceConfig: { cpu: '2', memory: '6Gi' },
-  mcpServers: [],
   terminalSidecar: { enabled: false, allowedCommands: [] },
   skills: [],
   rules: [],
-  envVars: {},
   envSecretRefs: [],
   source: null,
   integrationIds: [],
-  setupScripts: [],
   workloadConfig: {},
 };
 
@@ -55,15 +47,12 @@ function specRuntimeFields(spec: VolundrLaunchSpec): PresetRuntimeFields {
     model: spec.model ?? '',
     systemPrompt: spec.systemPrompt ?? '',
     resourceConfig: spec.resourceConfig,
-    mcpServers: spec.mcpServers,
     terminalSidecar: spec.terminalSidecar,
     skills: spec.skills,
     rules: spec.rules,
-    envVars: spec.envVars,
     envSecretRefs: spec.envSecretRefs,
     source: spec.source,
     integrationIds: spec.integrationIds,
-    setupScripts: spec.setupScripts,
     workloadConfig: spec.workloadConfig,
   };
 }
@@ -100,6 +89,11 @@ function groupedSpecs(specs: VolundrLaunchSpec[]) {
   };
 }
 
+/** The Forge applies a catalog spec's MCP servers; it reads none from a saved spec. */
+function appliedMcpServers(spec: VolundrLaunchSpec) {
+  return spec.scope === 'system' ? spec.mcpServers : [];
+}
+
 function specMatches(spec: VolundrLaunchSpec, search: string): boolean {
   const haystack = [
     spec.name,
@@ -108,7 +102,7 @@ function specMatches(spec: VolundrLaunchSpec, search: string): boolean {
     spec.model,
     spec.workloadType,
     spec.sessionDefinition,
-    ...spec.mcpServers.map((server) => server.name),
+    ...appliedMcpServers(spec).map((server) => server.name),
   ]
     .filter(Boolean)
     .join(' ')
@@ -184,8 +178,6 @@ interface SpecEditorState {
   sessionDefinition: string;
   runtime: PresetRuntimeFields;
   sourceMode: EditorSourceMode;
-  mcpNames: string;
-  setupScripts: string;
   error: string | null;
   saving: boolean;
 }
@@ -198,18 +190,6 @@ function compactResourceConfig(fields: PresetRuntimeFields['resourceConfig']) {
   return Object.fromEntries(
     Object.entries(fields).filter(([, value]) => value && value.trim() !== ''),
   );
-}
-
-function parseList(value: string): string[] {
-  return value
-    .split(/[,\n]/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
-function mcpServersFromNames(value: string, existing: McpServerConfig[]): McpServerConfig[] {
-  const existingByName = new Map(existing.map((server) => [server.name, server]));
-  return parseList(value).map((name) => existingByName.get(name) ?? { name, type: 'stdio' });
 }
 
 function buildEditorState(mode: EditorMode, base: VolundrLaunchSpec | null): SpecEditorState {
@@ -229,8 +209,6 @@ function buildEditorState(mode: EditorMode, base: VolundrLaunchSpec | null): Spe
     sessionDefinition: base?.sessionDefinition ?? 'skuldClaudeInteractive',
     runtime,
     sourceMode: sourceMode(runtime.source),
-    mcpNames: runtime.mcpServers.map((server) => server.name).join(', '),
-    setupScripts: runtime.setupScripts.join('\n'),
     error: null,
     saving: false,
   };
@@ -287,11 +265,6 @@ export function AdvancedLaunchCatalogPage() {
       const runtime = {
         ...editor.runtime,
         resourceConfig: compactResourceConfig(editor.runtime.resourceConfig),
-        mcpServers: mcpServersFromNames(editor.mcpNames, editor.runtime.mcpServers),
-        setupScripts: editor.setupScripts
-          .split('\n')
-          .map((script) => script.trim())
-          .filter(Boolean),
       };
       const saved = await volundr.saveLaunchSpec({
         id: updateBase?.id ?? undefined,
@@ -303,17 +276,18 @@ export function AdvancedLaunchCatalogPage() {
         model: runtime.model,
         systemPrompt: runtime.systemPrompt,
         resourceConfig: runtime.resourceConfig,
-        mcpServers: runtime.mcpServers,
+        // Not editable here because no session takes them; an update keeps what is stored.
+        mcpServers: updateBase?.mcpServers ?? [],
         terminalSidecar: runtime.terminalSidecar,
         cliTool: runtime.cliTool,
         skills: runtime.skills,
         rules: runtime.rules,
-        envVars: runtime.envVars,
+        envVars: updateBase?.envVars ?? {},
         envSecretRefs: runtime.envSecretRefs,
         workloadConfig: runtime.workloadConfig,
         repos: sourceBase?.repos ?? [],
         source: runtime.source,
-        setupScripts: runtime.setupScripts,
+        setupScripts: updateBase?.setupScripts ?? [],
         workspaceLayout: sourceBase?.workspaceLayout ?? {},
         integrationIds: runtime.integrationIds,
       });
@@ -614,7 +588,9 @@ export function AdvancedLaunchCatalogPage() {
                         rows={[
                           [
                             'MCP',
-                            selected.mcpServers.map((server) => server.name).join(' · ') || '—',
+                            appliedMcpServers(selected)
+                              .map((server) => server.name)
+                              .join(' · ') || '—',
                           ],
                           ['Skills', selected.skills.length || '—'],
                           ['Rules', selected.rules.length || '—'],
@@ -628,12 +604,6 @@ export function AdvancedLaunchCatalogPage() {
                     <KeyValues
                       rows={[
                         ['Source', formatSource(selected)],
-                        [
-                          'Setup',
-                          selected.setupScripts.length
-                            ? `${selected.setupScripts.length} scripts`
-                            : '—',
-                        ],
                         [
                           'Layout',
                           Object.keys(selected.workspaceLayout).length ? 'configured' : '—',
@@ -657,8 +627,8 @@ export function AdvancedLaunchCatalogPage() {
                 {activeTab === 'mcp' ? (
                   <DetailPanel title="MCP">
                     <div className="niuu:flex niuu:flex-wrap niuu:gap-2">
-                      {selected.mcpServers.length > 0
-                        ? selected.mcpServers.map((server) => (
+                      {appliedMcpServers(selected).length > 0
+                        ? appliedMcpServers(selected).map((server) => (
                             <span
                               key={server.name}
                               className="niuu:rounded niuu:bg-bg-primary niuu:px-2 niuu:py-1 niuu:font-mono niuu:text-xs niuu:text-text-secondary"
@@ -800,13 +770,6 @@ export function AdvancedLaunchCatalogPage() {
                     onChange={(event) => updateEditorResource('gpu', event.target.value)}
                   />
                 </Field>
-                <Field label="MCP servers">
-                  <Input
-                    value={editor.mcpNames}
-                    onChange={(event) => setEditor({ ...editor, mcpNames: event.target.value })}
-                    placeholder="filesystem, git"
-                  />
-                </Field>
               </div>
               <Field label="Description">
                 <Textarea
@@ -820,14 +783,6 @@ export function AdvancedLaunchCatalogPage() {
                   rows={3}
                   value={editor.runtime.systemPrompt}
                   onChange={(event) => updateEditorRuntime({ systemPrompt: event.target.value })}
-                />
-              </Field>
-              <Field label="Setup scripts">
-                <Textarea
-                  rows={4}
-                  value={editor.setupScripts}
-                  onChange={(event) => setEditor({ ...editor, setupScripts: event.target.value })}
-                  placeholder="one command per line"
                 />
               </Field>
               <div className="niuu:flex niuu:justify-end niuu:gap-2">

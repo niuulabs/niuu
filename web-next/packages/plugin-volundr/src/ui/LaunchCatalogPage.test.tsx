@@ -111,6 +111,7 @@ describe('LaunchCatalogPage', () => {
     renderWithSpecs([
       makeSpec({
         name: 'alpha-spec',
+        scope: 'system',
         mcpServers: [{ name: 'mimir', type: 'stdio' }],
       }),
       makeSpec({ name: 'beta-spec' }),
@@ -315,6 +316,7 @@ describe('LaunchCatalogPage', () => {
     renderWithSpecs([
       makeSpec({
         name: 'with-mcp',
+        scope: 'system',
         mcpServers: [
           { name: 'mimir', type: 'stdio' },
           { name: 'bifrost', type: 'stdio' },
@@ -332,6 +334,16 @@ describe('LaunchCatalogPage', () => {
     expect(screen.getByText('No MCP servers configured.')).toBeInTheDocument();
   });
 
+  it('does not list a saved spec’s MCP servers, which no session gets', async () => {
+    renderWithSpecs([makeSpec({ name: 'mine', mcpServers: [{ name: 'mimir', type: 'stdio' }] })]);
+
+    await waitForPage();
+    fireEvent.click(screen.getByRole('tab', { name: /mcp/i }));
+
+    expect(screen.queryByText('mimir')).not.toBeInTheDocument();
+    expect(screen.getByText('No MCP servers configured.')).toBeInTheDocument();
+  });
+
   it('shows populated workspace, runtime and rules tab details', async () => {
     renderWithSpecs([
       makeSpec({
@@ -341,7 +353,6 @@ describe('LaunchCatalogPage', () => {
         model: null,
         systemPrompt: 'Do the thing.',
         resourceConfig: { cpu: '2', memory: '4Gi', gpu: '1' },
-        setupScripts: ['pnpm install'],
         workspaceLayout: { root: '/workspace' },
         skills: [{ name: 'review' }],
         rules: [{ inline: 'Keep it short.' }],
@@ -350,7 +361,6 @@ describe('LaunchCatalogPage', () => {
 
     await waitForPage();
     fireEvent.click(screen.getByRole('tab', { name: /workspace/i }));
-    expect(screen.getByText('1 scripts')).toBeInTheDocument();
     expect(screen.getByText('configured')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: /runtime/i }));
@@ -388,7 +398,8 @@ describe('LaunchCatalogPage', () => {
     expect(screen.getByText('Create catalog spec')).toBeInTheDocument();
     expect(screen.getByDisplayValue('new-template')).toBeInTheDocument();
     expect(screen.getByDisplayValue('skuldClaudeInteractive')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('one command per line')).toBeInTheDocument();
+    expect(screen.queryByText('Setup scripts')).not.toBeInTheDocument();
+    expect(screen.queryByText('MCP servers')).not.toBeInTheDocument();
   });
 
   it('lets built-in specs open the edit form as a user copy', async () => {
@@ -432,12 +443,6 @@ describe('LaunchCatalogPage', () => {
       target: { value: 'custom-built-in' },
     });
     fireEvent.change(screen.getByDisplayValue('2'), { target: { value: '' } });
-    fireEvent.change(screen.getByDisplayValue('filesystem'), {
-      target: { value: 'filesystem, git' },
-    });
-    fireEvent.change(screen.getByDisplayValue('pnpm install'), {
-      target: { value: 'pnpm install\npnpm build' },
-    });
     fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
 
     await waitFor(() => expect(saveLaunchSpec).toHaveBeenCalledTimes(1));
@@ -447,11 +452,9 @@ describe('LaunchCatalogPage', () => {
         name: 'custom-built-in',
         sessionDefinition: 'skuldClaude',
         resourceConfig: { memory: '6Gi', gpu: '0' },
-        mcpServers: [
-          { name: 'filesystem', type: 'stdio' },
-          { name: 'git', type: 'stdio' },
-        ],
-        setupScripts: ['pnpm install', 'pnpm build'],
+        mcpServers: [],
+        envVars: {},
+        setupScripts: [],
       }),
     );
   });
@@ -470,6 +473,7 @@ describe('LaunchCatalogPage', () => {
             id: 'user-template',
             sessionDefinition: 'skuldCodex',
             model: 'gpt-5',
+            envVars: { LOG_LEVEL: 'debug' },
           }),
         ],
         saveLaunchSpec,
@@ -487,6 +491,7 @@ describe('LaunchCatalogPage', () => {
         id: 'user-template',
         name: 'user-template',
         model: 'gpt-5.1',
+        envVars: { LOG_LEVEL: 'debug' },
       }),
     );
   });

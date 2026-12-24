@@ -131,7 +131,7 @@ Use these values:
 | Forge | **Specific Forge → Local Forge** | Run on this machine. |
 | CPU / Memory / GPU | Leave the defaults | Mini mode runs local processes; these fields are not a local sandbox or resource-isolation guarantee. |
 | Credentials / Integrations | Leave empty | The local Claude subscription login is already available. |
-| Advanced | Leave unchanged | No MCP server, setup script, or environment override is needed. |
+| Advanced | Leave unchanged | No system prompt override is needed. |
 
 ![Runtime step in the local launch wizard](../images/quickstart-runtime.png)
 

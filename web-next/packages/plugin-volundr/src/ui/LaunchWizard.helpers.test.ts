@@ -32,7 +32,6 @@ import {
   isModelCompatibleWithDefinition,
   getMatchingTargets,
   normalizeDefinitionKey,
-  normalizeEnvVars,
   normalizeRepoUrl,
   parseResourceValue,
   pickDefaultModel,
@@ -62,9 +61,6 @@ function makeForm(overrides: Partial<WizardForm> = {}): WizardForm {
     selectedCredentials: [],
     selectedIntegrations: [],
     tools: [],
-    mcpServers: [],
-    envVars: [],
-    setupScripts: [],
     definition: 'skuld-claude',
     model: 'sonnet-primary',
     cpu: '2',
@@ -410,13 +406,7 @@ describe('LaunchWizard helpers', () => {
     });
   });
 
-  it('normalizes environment variables and builds preset payloads', () => {
-    expect(
-      normalizeEnvVars([
-        { key: ' LOG_LEVEL ', value: 'debug' },
-        { key: '', value: 'ignored' },
-      ]),
-    ).toEqual({ LOG_LEVEL: 'debug' });
+  it('builds preset payloads with the chosen persona', () => {
     expect(
       buildWorkloadConfig(
         makeForm({ workloadConfig: { persona: 'old', a2aCardUrl: 'https://agent.test' } }),
@@ -437,8 +427,6 @@ describe('LaunchWizard helpers', () => {
       makeForm({
         selectedCredentials: ['GITHUB_TOKEN'],
         selectedIntegrations: ['int-1'],
-        envVars: [{ key: 'LOG_LEVEL', value: 'debug' }],
-        setupScripts: ['echo hi', '   '],
       }),
       'launch-preset',
     );
@@ -449,8 +437,7 @@ describe('LaunchWizard helpers', () => {
       repo: 'github.com/niuulabs/volundr',
       branch: 'feature/my-work',
     });
-    expect(gitPayload.envVars).toEqual({ LOG_LEVEL: 'debug' });
-    expect(gitPayload.setupScripts).toEqual(['echo hi']);
+    expect(gitPayload).toMatchObject({ envVars: {}, setupScripts: [], mcpServers: [] });
     expect(buildPresetRuntimePayload(makeForm({ presetId: 'preset-existing' })).name).toBe(
       'preset-existing',
     );
@@ -484,7 +471,6 @@ describe('LaunchWizard helpers', () => {
       local_path: '',
       paths: [],
     });
-    expect(buildPresetPayload(makeForm(), 'saved-name').name).toBe('saved-name');
     expect(
       buildPresetPayload(makeForm({ personaName: 'reviewer' }), 'persona-spec').workloadConfig,
     ).toEqual({ persona: 'reviewer' });
