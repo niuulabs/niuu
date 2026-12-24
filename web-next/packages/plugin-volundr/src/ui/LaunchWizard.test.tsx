@@ -403,6 +403,47 @@ describe('LaunchWizard', () => {
     );
   });
 
+  it('launches what was typed in the yaml view without switching back first', async () => {
+    const service = createMockVolundrService();
+    const saveLaunchSpec = vi.spyOn(service, 'saveLaunchSpec');
+    const startSession = vi.spyOn(service, 'startSession');
+    wrap(true, vi.fn(), service);
+
+    await advanceToRuntime();
+    fireEvent.click(screen.getByText('show advanced'));
+    fireEvent.click(screen.getByText('edit as yaml'));
+    const yaml = screen.getByPlaceholderText('Launch spec YAML') as HTMLTextAreaElement;
+    fireEvent.change(yaml, {
+      target: { value: yaml.value.replace(/system_prompt:.*/, 'system_prompt: From the yaml') },
+    });
+    fireEvent.click(screen.getByTestId('wizard-next'));
+    await screen.findByTestId('step-confirm-content');
+    await waitFor(() => expect(screen.getByTestId('wizard-next')).toBeEnabled());
+    fireEvent.click(screen.getByTestId('wizard-next'));
+
+    await waitFor(() => expect(startSession).toHaveBeenCalled());
+    expect(startSession).toHaveBeenCalledWith(
+      expect.objectContaining({ systemPrompt: 'From the yaml' }),
+    );
+    expect(saveLaunchSpec).not.toHaveBeenCalled();
+  });
+
+  it('stays on the runtime step while the yaml view cannot be applied', async () => {
+    wrap();
+
+    await advanceToRuntime();
+    fireEvent.click(screen.getByText('show advanced'));
+    fireEvent.click(screen.getByText('edit as yaml'));
+    fireEvent.change(screen.getByPlaceholderText('Launch spec YAML'), {
+      target: { value: 'env_vars:\n  LOG_LEVEL: debug' },
+    });
+    fireEvent.click(screen.getByText('hide advanced'));
+    fireEvent.click(screen.getByTestId('wizard-next'));
+
+    expect(screen.getByTestId('step-runtime-content')).toBeInTheDocument();
+    expect(screen.getByText(/does not take env_vars/)).toBeInTheDocument();
+  });
+
   it('launches a saved launch spec by id without writing it again', async () => {
     const service = createMockVolundrService();
     const [template] = await service.getLaunchSpecs();

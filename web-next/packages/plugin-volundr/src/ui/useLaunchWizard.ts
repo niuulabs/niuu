@@ -38,6 +38,7 @@ import {
   normalizeDefinitionKey,
   pickDefaultModelForDefinition,
   validateSessionName,
+  yamlFormPatch,
   withDefaultSourceControlIntegrations,
   type RuntimeModelDescriptor,
   type WizardForm,
@@ -542,19 +543,34 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
     }
   }
 
+  // Leaving the runtime step reads the YAML view back, so what was typed there is what
+  // launches. YAML that cannot be applied keeps the step open, where the reason shows.
+  function leaveStep(next: (typeof STEPS)[number]) {
+    if (step === 'runtime' && form.yamlMode) {
+      let patch: Partial<WizardForm>;
+      try {
+        patch = yamlFormPatch(form);
+      } catch {
+        return;
+      }
+      update(patch);
+    }
+    setStep(next);
+  }
+
   function handleNext() {
     if (isLastStep) {
       void handleLaunch();
       return;
     }
     if (stepIdx < STEPS.length - 1) {
-      setStep(STEPS[stepIdx + 1]!);
+      leaveStep(STEPS[stepIdx + 1]!);
     }
   }
 
   function handleBack() {
     if (stepIdx > 0) {
-      setStep(STEPS[stepIdx - 1]!);
+      leaveStep(STEPS[stepIdx - 1]!);
     }
   }
 
