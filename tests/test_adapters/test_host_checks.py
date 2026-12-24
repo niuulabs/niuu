@@ -185,7 +185,7 @@ def test_programs_are_valid_posix_sh(program):
 class TestBound:
     """The host ends a check itself: Forge's ssh client going away ends nothing there."""
 
-    def _run(self, program, *args):
+    def _run(self, program, *args, bound=BOUND_SH):
         """Run in a process group of its own, as sshd starts a command."""
         process = subprocess.Popen(
             ["sh", "-s", "--", *args],
@@ -194,7 +194,7 @@ class TestBound:
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
-        stdout, stderr = process.communicate((BOUND_SH + program).encode(), timeout=60)
+        stdout, stderr = process.communicate((bound + program).encode(), timeout=60)
         return process, stdout.decode(), stderr.decode()
 
     def _wait_until_nothing_runs(self, group):
@@ -221,6 +221,17 @@ class TestBound:
         process, stdout, stderr = self._run('set -u\necho "$#:$1:$2:$3"\n', "600", "61000", "", "x")
 
         assert (process.returncode, stdout, stderr) == (0, "3:61000::x\n", "")
+        self._wait_until_nothing_runs(process.pid)
+
+    def test_a_check_that_ends_while_its_timer_starts_leaves_no_timer(self):
+        started = 'sleep "$bound" &\n'
+        assert BOUND_SH.count(started) == 1
+        busy = "x=0; while [ $x -lt 60000 ]; do x=$((x+1)); done\n"
+        slow_start = BOUND_SH.replace(started, started + busy)
+
+        process, stdout, _ = self._run("sleep 0.05\necho done\n", "600", bound=slow_start)
+
+        assert (process.returncode, stdout) == (0, "done\n")
         self._wait_until_nothing_runs(process.pid)
 
 
