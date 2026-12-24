@@ -279,7 +279,8 @@
         "depends_on": {"type": "array", "items": {"$ref": "#/$defs/Edge"}},
         "evidence": {"type": "array", "items": {"$ref": "#/$defs/EvidenceRef"}},
         "ask_id": {"$ref": "#/$defs/Id"},
-        "ask_state": {"type": "string", "enum": ["open", "answered", "withdrawn"]}
+        "ask_state": {"type": "string", "enum": ["open", "answered", "withdrawn"]},
+        "needs_confirmation": {"description": "Whether an answer to this item's ask takes a second tap: true two, false one. Absent counts as true. Never false on an approval. As the item stands now: read it again before answering.", "type": "boolean"}
       }
     },
     "Receipt": {

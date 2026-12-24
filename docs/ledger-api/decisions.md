@@ -85,3 +85,6 @@ addition or, where it would break a reader, by `2`.
     options the edge names does, so the ask comes first. This refuses a call that 1.0 took before, and an edge from
     before is no longer met by `done`: the one exception to "`1.x` only adds" ([versioning.md](versioning.md)): it was
     settled before any Ledger accepted answers through 1.0, and the forms of calls and answers are the same.
+33. **The Ledger says how many taps an answer takes.** Doors and apps each worked it out from what they knew of an item, and
+    could differ. One optional field, `needs_confirmation`, and leaving it out means the careful answer, so a Ledger
+    without it and a client that doesn't know it both stay right.

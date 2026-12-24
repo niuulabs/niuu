@@ -42,6 +42,7 @@ MUTATIONS = frozenset(
         "no_replay",
         "default_unchecked",
         "plain_edge_after_answer",
+        "approval_takes_one_tap",
         "plain_edge_onto_a_decision",
         "plain_edge_onto_an_approval",
         "plain_edge_onto_a_closed_decision",
@@ -426,6 +427,8 @@ class ReferenceLedger:
         if ask_id is not None:
             out["ask_id"] = ask_id
             out["ask_state"] = self.s.asks[ask_id]["state"]
+        one_tap = item["kind"] == "decision" or "approval_takes_one_tap" in self.mutations
+        out["needs_confirmation"] = not one_tap
         return out
 
     def _render_ask(self, ask: dict) -> dict:

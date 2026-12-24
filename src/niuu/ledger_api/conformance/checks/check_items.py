@@ -283,3 +283,13 @@ def test_owners_act_on_their_own_items(ledger: Harness) -> None:
     assert unblock.code == "forbidden", unblock.describe()
     theirs_now = ledger.get_item(theirs["item_id"], by="agent")["item"]
     assert theirs_now["state"] == "open" and theirs_now["ready"] is False
+
+
+def test_an_approval_never_takes_one_tap(ledger: Harness) -> None:
+    """needs_confirmation may be left out, which means two taps; on an approval it is never false,
+    before its ask and with it, wherever the item is shown."""
+    approval = ledger.create_item(kind="approval")
+    assert approval.get("needs_confirmation") is not False
+    ledger.open_ask(approval["item_id"])
+    shown = ledger.get_item(approval["item_id"])["item"]
+    assert shown.get("needs_confirmation") is not False

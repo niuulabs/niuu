@@ -144,6 +144,12 @@ open makes no new ask revision: the owner is not part of what is approved, the `
 
 **Ready**: an item is Ready when it is open and every one of its dependencies is met.
 
+**How many taps an answer takes.** An item may say it in `needs_confirmation`: `false` one tap, `true` two, the second
+after the client has named the consequence. A Ledger that doesn't say leaves it out, and a client then asks for two; it
+never works it out from the kind. On an `approval` it is never `false`: that kind is for a question about money, people
+outside, deleting, access, or anything that can't be undone. It is the Ledger's word on the item as it stands and no
+part of the terms, so it can change without a new ask revision: whoever signs answers reads it again when one arrives.
+
 `item_close` closes an item `done` or `dropped`. It is **protected** while the decision is still out, and free once it is
 taken. The asks concerned are the item's own ask and every ask it has a conditional edge onto:
 

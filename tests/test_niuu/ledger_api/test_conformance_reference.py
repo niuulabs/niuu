@@ -50,6 +50,7 @@ MUTANTS = {
         "check_protection",
         {"test_plain_edge_refused_after_answer_or_withdrawal"},
     ),
+    "approval_takes_one_tap": ("check_items", {"test_an_approval_never_takes_one_tap"}),
     "plain_edge_onto_a_decision": (
         "check_protection",
         {"test_work_never_waits_plainly_for_a_decision"},
