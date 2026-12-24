@@ -36,6 +36,8 @@ _POOL_REQUEST_KEYS = ("execution_profile", "compute_profile", RUNTIME_GRANTS_KEY
 class PlacementPodManager(PodManager):
     """Route sessions between a local pod manager and a compute pool's pod manager."""
 
+    places_on_hosts = True
+
     def __init__(self, *, local: PodManager, pool: PodManager, **_extra: object) -> None:
         if not isinstance(local, PodManager) or not isinstance(pool, PodManager):
             raise TypeError("Placement pod manager local and pool must implement PodManager")

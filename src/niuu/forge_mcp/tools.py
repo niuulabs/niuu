@@ -398,6 +398,8 @@ class _CreateSessionArgs(_Args):
     definition: str | None = None
     launch_spec: str | None = None
     mcp_servers: list[str] = Field(default_factory=list)
+    target_tags: list[str] = Field(default_factory=list)
+    instance_id: str | None = Field(default=None, pattern=_INSTANCE_ID_PATTERN)
     repo: str | None = None
     branch: str | None = None
     local_path: str | None = None
@@ -1186,6 +1188,17 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         args_model=_ListSessionsArgs,
     ),
     ToolSpec(
+        name="list_machines",
+        description=(
+            "What a new session can run on, across every Guild host: each Forge's tags, its "
+            "machines (tags, OS, CPU, memory, GPUs, free slots), the MCP servers it offers "
+            "(host_tags: the machine must carry them) and its free session slots. Use it to "
+            "choose target_tags and mcp_servers for create_session."
+        ),
+        input_schema=_object({}),
+        args_model=_NoArgs,
+    ),
+    ToolSpec(
         name="get_session",
         description="Get one Forge session's state: status, activity, model, source, project.",
         input_schema=_object(
@@ -1589,7 +1602,10 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             "not completion; follow it with get_session and session_transcript. Give "
             "either repo (+branch) or an absolute local_path as the workspace. When you "
             "belong to a Forge project, the new session joins it as your worker (you are "
-            "its parent) unless you pass standalone, another project_id or a parent. For "
+            "its parent) unless you pass standalone, another project_id or a parent. It "
+            "may run on any Forge of your owner: name the kind of machine with target_tags "
+            "and the tools with mcp_servers (see list_machines) and Forge picks one that has "
+            "both, or says what is missing. For "
             "anything beyond these fields (mcp_servers, forge_mcp grants, workload_config "
             "such as reasoningEffort or host_selector, resource_config, source, …) pass "
             "spec: the same body POST /sessions takes. Forge validates it exactly as that "
@@ -1615,6 +1631,15 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
                     "items": {"type": "string"},
                     "description": "MCP servers to give it, by catalogue name, e.g. the ones "
                     "you have yourself. An unknown name is refused and the error lists them.",
+                },
+                "target_tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Tags the machine must carry, all of them; see list_machines.",
+                },
+                "instance_id": {
+                    "type": "string",
+                    "description": "Forge to run on, when you want a particular one.",
                 },
                 "repo": {"type": "string"},
                 "branch": {"type": "string"},
@@ -2046,6 +2071,7 @@ class ForgeMcpToolbox:
             WORKFLOW_STEP_CLOSE_TOOL: self._workflow_step_close,
             "list_notifications": self._list_notifications,
             "list_sessions": self._list_sessions,
+            "list_machines": self._list_machines,
             "get_session": self._get_session,
             "session_transcript": self._session_transcript,
             "send_message": self._send_message,
@@ -2287,6 +2313,16 @@ class ForgeMcpToolbox:
             payload["unavailable_instances"] = list(listing.unavailable)
             payload["note"] = (
                 "This list is incomplete: the sessions on unavailable_instances are missing."
+            )
+        return self._ok(payload)
+
+    async def _list_machines(self, args: _NoArgs) -> ToolResult:
+        listing = await self._client.list_machines()
+        payload: dict[str, Any] = {"forges": listing.forges}
+        if listing.unavailable:
+            payload["unavailable_instances"] = list(listing.unavailable)
+            payload["note"] = (
+                "This list is incomplete: the machines of unavailable_instances are missing."
             )
         return self._ok(payload)
 
@@ -2870,6 +2906,8 @@ class ForgeMcpToolbox:
             "definition",
             "launch_spec",
             "mcp_servers",
+            "target_tags",
+            "instance_id",
         ):
             value = getattr(args, key)
             if value:

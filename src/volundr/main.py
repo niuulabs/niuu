@@ -76,6 +76,7 @@ from volundr.adapters.inbound.rest_git import create_git_router
 from volundr.adapters.inbound.rest_guild import create_guild_router
 from volundr.adapters.inbound.rest_integrations import create_canonical_integrations_router
 from volundr.adapters.inbound.rest_issues import create_canonical_issues_router
+from volundr.adapters.inbound.rest_machines import create_machines_router
 from volundr.adapters.inbound.rest_memory_context import create_memory_context_router
 from volundr.adapters.inbound.rest_memory_gateway import create_memory_gateway_router
 from volundr.adapters.inbound.rest_memory_proposals import create_memory_proposals_router
@@ -248,6 +249,7 @@ from volundr.domain.services.mesh_identity import MeshIdentityService
 from volundr.domain.services.mount_strategies import SecretMountStrategyRegistry
 from volundr.domain.services.notification_images import NotificationImageWorker
 from volundr.domain.services.notifications import NotificationService, engine_resolver_for
+from volundr.domain.services.peer_launch import PeerLaunches
 from volundr.domain.services.resident_runtime import (
     ResidentRuntimeNotFoundError,
     ResidentRuntimeService,
@@ -2277,6 +2279,15 @@ def create_app(
             app.include_router(create_canonical_credentials_router(credential_service))
             app.include_router(create_canonical_secrets_router(mcp_provider, secret_manager))
             app.include_router(create_forge_mcp_servers_router(mcp_provider, guild_membership))
+            app.include_router(
+                create_machines_router(
+                    pod_manager=pod_manager,
+                    mcp_provider=mcp_provider,
+                    host_service=compute_host_service,
+                    pool_service=compute_pool,
+                    guild_membership=guild_membership,
+                )
+            )
 
             app.include_router(create_integrations_settings_router())
             app.include_router(
@@ -2529,6 +2540,11 @@ def create_app(
                     forge_peering.client,
                     forge_name=guild_membership.instance.name,
                     discovery_timeout_seconds=(settings.guild.peering.discovery_timeout_seconds),
+                    launches=PeerLaunches(
+                        get_session=session_service.get_session,
+                        projects=project_service,
+                        forge_id=forge_peering.signer.forge_id,
+                    ),
                 )
                 app.include_router(
                     create_forge_peer_router(

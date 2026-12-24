@@ -33,6 +33,7 @@ from volundr.adapters.inbound.forge_peer_forwarding import (
 )
 from volundr.adapters.inbound.rest_forge_peer import create_forge_peer_router
 from volundr.domain.models import SessionStatus
+from volundr.domain.services.peer_launch import PeerLaunches
 
 HOME, AWAY, OLDER = str(uuid4()), str(uuid4()), str(uuid4())
 NAMES = {HOME: "home", AWAY: "away", OLDER: "older"}
@@ -113,10 +114,13 @@ def over(app: FastAPI) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
-def fleet(*, older: bool = False) -> Fleet:
+def fleet(*, older: bool = False, projects: bool = False) -> Fleet:
     """Two Forges with peering on, plus (``older``) one that has not been upgraded."""
     guild = FastAPI()
-    forges = {HOME: build_forge_app(), AWAY: build_forge_app()}
+    forges = {
+        forge_id: build_forge_app(projects=projects, project_instance_id=NAMES[forge_id])
+        for forge_id in (HOME, AWAY)
+    }
     signers = {i: ForgeRequestSigner(i, Ed25519PrivateKey.generate()) for i in forges}
     network = Network({"home": forges[HOME].app, "away": forges[AWAY].app, "older": FastAPI()})
     registry = Registry([HOME, AWAY, *([OLDER] if older else [])])
@@ -138,7 +142,14 @@ def fleet(*, older: bool = False) -> Fleet:
             http_client=lambda: over(guild),
         )
         forge.app.state.peer_forwarder = PeerForwarder(
-            client, forge_name=NAMES[forge_id], discovery_timeout_seconds=5
+            client,
+            forge_name=NAMES[forge_id],
+            discovery_timeout_seconds=5,
+            launches=PeerLaunches(
+                get_session=forge.session_service.get_session,
+                projects=forge.projects,
+                forge_id=forge_id,
+            ),
         )
         forge.app.include_router(
             create_forge_peer_router(
@@ -342,10 +353,9 @@ async def test_what_is_not_open_across_forges_says_so() -> None:
     worker = await running(world.away, "worker")
 
     async with over(world.home.app) as client:
-        local_only = await client.post(f"{PREFIX}/sessions/{worker.id}/stop", headers=auth)
-        named = await client.post(
-            f"{PREFIX}/sessions/{worker.id}/stop?instance_id={AWAY}", headers=auth
-        )
+        path = f"{PREFIX}/sessions/{worker.id}/mcp/reconnect"
+        local_only = await client.post(path, json={}, headers=auth)
+        named = await client.post(f"{path}?instance_id={AWAY}", json={}, headers=auth)
 
     assert local_only.status_code == 404
     assert "own Forge" in local_only.json()["detail"]

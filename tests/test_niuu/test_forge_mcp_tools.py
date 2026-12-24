@@ -28,6 +28,7 @@ from niuu.forge_mcp import (
     ForgeMcpLimits,
     ForgeMcpNotifyMode,
     ForgeMcpToolbox,
+    MachineListing,
     SessionListing,
     ToolResult,
     UnknownToolError,
@@ -87,6 +88,10 @@ class FakeClient(ForgeClient):
         if self.sessions is not None:
             return self.sessions
         return [_session(str(uuid.uuid4())) for _ in range(5)]
+
+    async def list_machines(self):
+        self._record("list_machines", None)
+        return MachineListing([{"instance_id": "i-1", "machines": []}])
 
     async def get_session(self, session_id, *, instance_id):
         self._record("get_session", (session_id, instance_id))
@@ -364,6 +369,7 @@ class TestToolList:
         assert [tool["name"] for tool in tools] == list(TOOL_NAMES)
         assert set(TOOL_NAMES) == {
             "environment",
+            "list_machines",
             "notify",
             "report_artifact",
             "request_secret",

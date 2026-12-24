@@ -35,6 +35,9 @@ class Principal:
     scopes: tuple[str, ...] = ()
     bound_session_id: str | None = None
     actor: str = ""
+    #: For a session on another Forge: the connection records its own launch attached,
+    #: which is all a launch it makes here may use. ``None`` for every other caller.
+    vouched_connections: tuple[dict, ...] | None = field(default=None, compare=False, hash=False)
 
 
 def actor_name(actor: str) -> str:

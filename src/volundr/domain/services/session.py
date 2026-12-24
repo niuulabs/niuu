@@ -32,7 +32,11 @@ from niuu.domain.session_description import SessionDescriptionPatch
 from niuu.forge_mcp.credentials import grants_from_scopes, normalize_grants
 from niuu.forge_mcp.models import ForgeMcpGrant
 from sleipnir.domain.catalog import volundr_session_forge_mcp_grants_changed
-from volundr.domain.execution_catalog import ExecutionCatalogError, ExecutionSelectionError
+from volundr.domain.execution_catalog import (
+    ExecutionCatalogError,
+    ExecutionSelectionError,
+    HostPlacementError,
+)
 from volundr.domain.models import (
     HOSTED_LAUNCH_KEY,
     CleanupTarget,
@@ -108,6 +112,7 @@ from volundr.domain.services.session_startup import SessionStartupRecorder
 from volundr.domain.session_changes import SessionChanges
 from volundr.domain.session_connections import (
     RESOLVED_CONNECTIONS_KEY,
+    connections_from_records,
     resolved_connections_of,
     with_resolved_connections,
     without_resolved_connections,
@@ -127,7 +132,11 @@ from volundr.domain.session_resize import (
     ResizeState,
     validate_request,
 )
-from volundr.domain.session_runtimes import SessionRuntimeOffer, requested_grants
+from volundr.domain.session_runtimes import (
+    SessionRuntimeOffer,
+    requested_grants,
+    requested_host_selector,
+)
 from volundr.ports.workflow_execution_credentials import ExecutionCredentialProjectionPort
 
 if TYPE_CHECKING:
@@ -209,6 +218,31 @@ class RepoValidationError(Exception):
         self.repo = repo
         self.reason = reason
         super().__init__(f"Repository validation failed for '{repo}': {reason}")
+
+
+def _refuse_foreign_connections(
+    session: Session,
+    principal: Principal,
+    connections: list[IntegrationConnection],
+    source: str,
+) -> None:
+    """Refuse a connection another Forge sent that this launch has no claim to.
+
+    A record from another Forge may name only the owner's own connections and those of
+    the project the new session joins, whose membership the create route checked here.
+    """
+    project_id = session.coordination.project_id if session.coordination else None
+    own_project = str(project_id) if project_id else None
+    for connection in connections:
+        if connection.project_id:
+            foreign = connection.project_id != own_project
+        else:
+            foreign = connection.owner_id != principal.user_id
+        if foreign:
+            raise ValueError(
+                f"{source.capitalize()} was sent with a connection of another person or "
+                f"project: {connection.id}"
+            )
 
 
 class SessionService:
@@ -1791,6 +1825,10 @@ class SessionService:
             return []
         source = f"session {session.id}"
         recorded = resolved_connections_of(workload_config)
+        if recorded is None and principal.vouched_connections is not None:
+            source = f"session {principal.bound_session_id}"
+            recorded = connections_from_records(principal.vouched_connections)
+            _refuse_foreign_connections(session, principal, recorded, source)
         if recorded is None:
             caller = await self._calling_session(principal)
             source = f"session {caller.id}"
@@ -2222,6 +2260,24 @@ class SessionService:
                 "catalogue or ask for them on a Forge whose hosts have them"
             )
         return placed
+
+    def require_host_placement(self, workload_config: dict) -> None:
+        """Refuse a machine selector on a Forge that has no machines to choose from.
+
+        Raises:
+            ExecutionSelectionError: for a malformed selector, or for one this Forge
+                would otherwise ignore.
+        """
+        try:
+            selector = requested_host_selector(workload_config)
+        except ValueError as exc:
+            raise ExecutionSelectionError(str(exc)) from exc
+        if not selector.tags or self._pod_manager.places_on_hosts:
+            return
+        raise HostPlacementError(
+            "This Forge has no registered machines, so it cannot place a session on one "
+            f"tagged {sorted(selector.tags)}; send the launch to a Forge that has them"
+        )
 
     def check_forge_mcp_grants(
         self,

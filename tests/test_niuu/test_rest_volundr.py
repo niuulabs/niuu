@@ -3673,9 +3673,17 @@ def test_no_residual_adds_no_host_selector() -> None:
 
 
 @respx.mock
-def test_a_callers_host_selector_is_left_alone_without_target_tags() -> None:
-    client = _client([_instance("default", base_url="http://default", is_default=True)])
-    route = respx.post("http://default/api/v1/forge/sessions").mock(
+def test_a_callers_host_selector_goes_to_the_forge_whose_host_carries_it() -> None:
+    client = _client(
+        [
+            _instance("plain", base_url="http://plain", is_default=True, tags=["gpu"]),
+            _instance("hosts", base_url="http://hosts"),
+        ]
+    )
+    # A Forge's own tag does not answer a host selector: only one of its hosts does.
+    respx.get(f"http://plain{TAG_SETS}").mock(return_value=Response(404))
+    respx.get(f"http://hosts{TAG_SETS}").mock(return_value=_tag_sets(["gpu"]))
+    route = respx.post("http://hosts/api/v1/forge/sessions").mock(
         return_value=Response(201, json={"id": "s1"})
     )
     selector = {"tags": ["gpu"], "match": "all"}
@@ -3687,7 +3695,23 @@ def test_a_callers_host_selector_is_left_alone_without_target_tags() -> None:
     )
 
     assert response.status_code == 201
+    assert response.json()["instance_id"] == "hosts"
     assert _sent(route)["workload_config"] == {"host_selector": selector, "other": 1}
+
+
+@respx.mock
+def test_a_host_selector_no_host_carries_is_refused_not_ignored() -> None:
+    client = _client([_instance("hosts", base_url="http://hosts", is_default=True)])
+    respx.get(f"http://hosts{TAG_SETS}").mock(return_value=_tag_sets(["arm64"]))
+
+    response = client.post(
+        "/api/v1/forge/sessions",
+        headers=_headers(),
+        json={"workload_config": {"host_selector": {"tags": ["gpu"]}}},
+    )
+
+    assert response.status_code == 503
+    assert "has a host for workload_config.host_selector tags ['gpu']" in response.json()["detail"]
 
 
 @respx.mock

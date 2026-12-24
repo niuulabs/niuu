@@ -161,12 +161,21 @@ class TestStartingATeam:
 
     async def test_the_gateways_host_selector_places_the_whole_unit(self, rig: TeamRig):
         selector = {"tags": ["gpu"], "match": "all"}
+        rig.pod_manager.places_on_hosts = True  # a Forge with registered machines
         response = _post(_client(rig), _body(workload_config={"host_selector": selector}))
         await rig.settle()
 
         assert response.status_code == 201, response.text
         root = next(s for s in await rig.repository.list() if s.name == "ship-it")
         assert root.workload_config["host_selector"] == selector
+
+    async def test_a_forge_without_machines_refuses_a_host_selector(self, rig: TeamRig):
+        selector = {"tags": ["gpu"], "match": "all"}
+        response = _post(_client(rig), _body(workload_config={"host_selector": selector}))
+
+        assert response.status_code == 422
+        assert "has no registered machines" in response.json()["detail"]
+        assert await rig.repository.list() == []
 
     async def test_the_team_is_started_and_not_held(self, rig: TeamRig):
         _post(_client(rig), _body())

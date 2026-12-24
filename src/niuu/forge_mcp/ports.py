@@ -24,6 +24,14 @@ class SessionListing:
     unavailable: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class MachineListing:
+    """What each Forge can run a session on; ``unavailable`` as in :class:`SessionListing`."""
+
+    forges: list[dict[str, Any]]
+    unavailable: tuple[str, ...] = ()
+
+
 class ForgeClient(ABC):
     """Forge REST (``/api/v1/forge``) as the tools need it.
 
@@ -40,6 +48,10 @@ class ForgeClient(ABC):
     @abstractmethod
     async def list_sessions(self, params: dict[str, str]) -> list[dict[str, Any]]:
         """``GET /sessions``."""
+
+    @abstractmethod
+    async def list_machines(self) -> MachineListing:
+        """``GET /machines?scope=guild``: machines and MCP servers of every Forge."""
 
     async def list_sessions_listing(self, params: dict[str, str]) -> SessionListing:
         """:meth:`list_sessions` with the Forges missing from it.

@@ -80,6 +80,41 @@ class PeerOperation(BaseModel):
     body: dict[str, Any] | None = None
 
 
+class ProjectSnapshot(BaseModel):
+    """What another Forge needs to hold a copy of a session's project.
+
+    ``role`` is the session owner's role on it where the request comes from; the copy
+    gives them that role and no more. ``owners`` are the user ids who own the project
+    there, so the copy is theirs too.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(min_length=1)
+    slug: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    description: str = ""
+    brief: str = ""
+    repo_url: str = ""
+    home_instance_id: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    owners: tuple[str, ...] = Field(min_length=1)
+
+
+class LaunchContext(BaseModel):
+    """What a launch on another Forge takes from the calling session's own Forge.
+
+    ``connections`` are the records that session's launch attached (ids and settings,
+    never a secret), so what it launches gets the same ones; ``None`` when its Forge has
+    no record of them.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    connections: tuple[dict[str, Any], ...] | None = None
+    project: ProjectSnapshot | None = None
+
+
 class ForgeRequest(BaseModel):
     """The signed body of one cross-Forge request."""
 
@@ -91,6 +126,7 @@ class ForgeRequest(BaseModel):
     nonce: str = Field(pattern=r"^[0-9a-f]{32}$")
     session: SessionClaim | None = None
     request: PeerOperation | None = None
+    launch: LaunchContext | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +171,7 @@ class VouchedSession:
     claim: SessionClaim
     forge_id: str
     forge_name: str
+    launch: LaunchContext | None = None
 
 
 def peer_tenants(config: dict) -> tuple[str, ...]:

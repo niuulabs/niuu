@@ -82,6 +82,8 @@ logger = logging.getLogger(__name__)
 
 
 class VmPodManager(PodManager):
+    places_on_hosts = True
+
     @property
     def runtime_backend(self) -> str:
         return "vm"

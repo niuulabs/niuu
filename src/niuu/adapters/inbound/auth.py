@@ -88,6 +88,7 @@ def vouched_principal(request: Request) -> Principal | None:
         token_use=FORGE_SESSION_TOKEN_USE,
         scopes=claim.scopes,
         bound_session_id=claim.session_id,
+        vouched_connections=vouched.launch.connections if vouched.launch else None,
     )
 
 

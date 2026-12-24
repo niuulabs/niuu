@@ -146,6 +146,7 @@ def create_forge_peer_router(
                 claim=claim,
                 forge_id=verified.signer.forge_id,
                 forge_name=verified.signer.name,
+                launch=verified.envelope.launch,
             ),
         )
         return Response(

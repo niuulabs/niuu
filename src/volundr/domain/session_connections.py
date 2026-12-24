@@ -59,6 +59,21 @@ def resolved_connections_of(
     return [_from_record(record) for record in records]
 
 
+def connection_records_of(
+    workload_config: Mapping[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    """The record as stored, for another Forge to read; validated as ``resolved_connections_of``."""
+    connections = resolved_connections_of(workload_config)
+    if connections is None:
+        return None
+    return [_to_record(connection) for connection in connections]
+
+
+def connections_from_records(records: tuple[dict, ...]) -> list[IntegrationConnection]:
+    """The connections another Forge's record names."""
+    return [_from_record(record) for record in records]
+
+
 def without_resolved_connections(workload_config: Mapping[str, Any]) -> dict[str, Any]:
     """The workload config without the record (what contributors and callers see)."""
     return {key: value for key, value in workload_config.items() if key != RESOLVED_CONNECTIONS_KEY}

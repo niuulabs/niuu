@@ -698,6 +698,8 @@ class PodManager(ABC):
 
     #: What resolves a unit root's members; set by ``configure_hosted_members``.
     _hosted_members: HostedMemberSource | None = None
+    #: Whether this manager chooses a machine by its tags (``workload_config.host_selector``).
+    places_on_hosts: bool = False
 
     def configure_hosted_members(self, source: HostedMemberSource) -> None:
         """Attach what resolves a unit root's members (their sessions and own specs).

@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from identity.models import TenantRole
 from identity.ports import UserRepository
+from niuu.domain.forge_peering import ProjectSnapshot
 from volundr.domain.models import Principal, SessionStatus
 from volundr.domain.project_ports import (
     ProjectAccessDeniedError,
@@ -28,6 +29,7 @@ from volundr.domain.project_ports import (
 )
 from volundr.domain.projects import (
     ForgeProject,
+    ProjectMember,
     ProjectReceipt,
     ProjectRole,
     SessionCoordination,
@@ -199,6 +201,84 @@ class ProjectService:
         if project.workspace_path:
             await self.workspace.context(project)
         return await self.repository.register(project)
+
+    async def snapshot(
+        self, project_id: UUID, principal: Principal, *, own_instance_id: str
+    ) -> ProjectSnapshot | None:
+        """The project as another Forge may copy it for a launch by ``principal``.
+
+        ``None`` when this Forge does not have it. Raises ``ProjectNotFoundError`` when the
+        principal is not on it and ``ProjectAccessDeniedError`` when they may only view.
+        """
+        if await self.repository.get(project_id) is None:
+            return None
+        project = await self.get(project_id, principal, ProjectRole.CONTRIBUTOR)
+        role = await self.role_of(project, principal)
+        owners = [
+            member.user_id
+            for member in await self.members.list_for_project(project.id)
+            if member.role is ProjectRole.OWNER
+        ]
+        return ProjectSnapshot(
+            id=str(project.id),
+            slug=project.slug,
+            name=project.name,
+            description=project.description,
+            brief=project.brief,
+            repo_url=project.repo_url,
+            home_instance_id=project.home_instance_id or own_instance_id,
+            role=role.value,
+            owners=tuple(owners) or (principal.user_id,),
+        )
+
+    async def hold_copy(self, snapshot: ProjectSnapshot, principal: Principal) -> None:
+        """Keep a copy of another Forge's project, for a launch here by its session.
+
+        A project this Forge already has is left as it is: who may do what with it is
+        decided by this Forge's own record.
+        """
+        project_id = UUID(snapshot.id)
+        if await self.repository.get(project_id) is not None:
+            return
+        role = ProjectRole(snapshot.role)
+        if role not in (ProjectRole.OWNER, ProjectRole.CONTRIBUTOR, ProjectRole.APPROVER):
+            raise ProjectAccessDeniedError("Starting sessions needs the contributor role")
+        user_id, tenant_id = self.scope(principal)
+        roles = {owner: ProjectRole.OWNER for owner in snapshot.owners}
+        roles[user_id] = role
+        owners = [member for member, held in roles.items() if held is ProjectRole.OWNER]
+        if not owners:
+            raise ProjectConflictError(f"Project {project_id} arrived without an owner")
+        now = datetime.now(UTC)
+        await self.repository.register(
+            ForgeProject(
+                id=project_id,
+                slug=snapshot.slug,
+                name=snapshot.name,
+                description=snapshot.description,
+                brief=snapshot.brief,
+                repo_url=snapshot.repo_url,
+                home_instance_id=snapshot.home_instance_id,
+                owner_id=owners[0],
+                tenant_id=tenant_id,
+                revision=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await self.members.replace(
+            project_id,
+            [
+                ProjectMember(
+                    project_id=project_id,
+                    user_id=member,
+                    tenant_id=tenant_id,
+                    role=held,
+                    added_by=user_id,
+                )
+                for member, held in roles.items()
+            ],
+        )
 
     async def update(self, project_id: UUID, changes: dict, revision: int, principal):
         project = await self.get(project_id, principal, ProjectRole.CONTRIBUTOR)

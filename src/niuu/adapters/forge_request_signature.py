@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from niuu.domain.forge_peering import (
     ForgeRequest,
     ForgeRequestAuthError,
+    LaunchContext,
     PeerOperation,
     SessionClaim,
     VerifiedForgeRequest,
@@ -64,6 +65,7 @@ class ForgeRequestSigner:
         target: str,
         session: SessionClaim | None = None,
         request: PeerOperation | None = None,
+        launch: LaunchContext | None = None,
     ) -> tuple[dict[str, str], bytes]:
         """The headers and body of one signed request for ``target``."""
         body = (
@@ -73,8 +75,10 @@ class ForgeRequestSigner:
                 nonce=secrets.token_hex(_NONCE_BYTES),
                 session=session,
                 request=request,
+                launch=launch,
             )
-            .model_dump_json()
+            # Left out when empty, so a Forge that does not know a field is not sent it.
+            .model_dump_json(exclude_none=True)
             .encode()
         )
         timestamp = int(time.time() * 1000)
