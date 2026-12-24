@@ -19,9 +19,12 @@ off is refused with an error that says so.
    The Forge makes its signing key on first start and keeps it in its credential store
    under owner `forge/<instance id>`, name `peer-signing-key`. The store must allow that
    path, and nothing but that Forge should be able to read it.
-3. **Trust**: set `config.peer_tenants: [<tenant id>]` on the Forge's registry entry, in
-   `registry.instances` of the Guild or with an admin `PATCH /api/v1/niuu/instances/{id}`
-   (a PATCH replaces `config`, so send the other keys too).
+3. **Trust**: set `config.peer_tenants: [<tenant id>]` on **every** Forge that takes
+   part, the receiving ones too (checking a signature means asking the Guild, which only
+   answers a trusted Forge). Set it in `registry.instances` of the Guild, or with an admin
+   `PATCH /api/v1/niuu/instances/{id}` (a PATCH replaces `config`, so send the other keys
+   too). Through the API an admin can only name their own tenant; trust for another tenant
+   is set in `registry.instances`.
 
 The Guild must be able to reach each Forge's `base_url`, and each Forge must be able to
 reach `guild.url`.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from niuu.domain.forge_peering import (
     GuildForge,
     SessionClaim,
@@ -38,6 +40,10 @@ class GuildForgeTrust(ForgeKeyDirectory):
         self._keys = keys
 
     async def trusted_forge(self, forge_id: str) -> TrustedForge | None:
+        try:
+            UUID(forge_id)
+        except ValueError:
+            return None  # Registry ids are UUIDs; anything else names no Forge.
         instance = await self._repository.get_instance(forge_id)
         if instance is None or not self._serves(instance):
             return None

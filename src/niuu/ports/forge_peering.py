@@ -25,12 +25,22 @@ class ForgeRequestNonces(ABC):
     """Nonces of signed requests already served, so none is served twice."""
 
     @abstractmethod
-    async def claim(self, *, audience: str, signer: str, nonce: str, expires_at: datetime) -> bool:
+    async def claim(
+        self,
+        *,
+        audience: str,
+        signer: str,
+        nonce: str,
+        expires_at: datetime,
+        forget_before: datetime,
+    ) -> bool:
         """Record the nonce and return ``True``; ``False`` when it was already recorded.
 
         ``audience`` is who serves the request (a Forge id, or the Guild), so a Guild and
-        a Forge sharing a database each see a relayed request once. A record is only
-        needed until ``expires_at``, after which the signature is refused for its age.
+        a Forge sharing a database each see a relayed request once. Records that expired
+        before ``forget_before`` may be dropped; it lies a margin in the past, and the
+        caller checks the request's age again after claiming, so a replay arriving as
+        its original expires is refused by one or the other.
         """
 
 

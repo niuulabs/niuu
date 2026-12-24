@@ -1,7 +1,7 @@
 """The Guild's side of cross-Forge requests (``/api/v1/niuu/guild/peer``).
 
 Forges call these with no bearer token: a request carries the signature of the Forge that
-made it (``niuu.domain.forge_peering``), so the three routes are exempt from the
+made it (``niuu.domain.forge_peering``), so the three POST routes are exempt from the
 JWT-identity middleware and from Envoy's jwt_authn filter. The Guild only relays a signed
 request, byte for byte, to the Forge it names, which verifies the signature itself; the
 Guild holds no key of its own and adds no identity.
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Request, Response, status
@@ -80,9 +81,16 @@ def create_guild_peering_router(
         except ForgePeerUnavailableError as exc:
             return _answer(status.HTTP_502_BAD_GATEWAY, str(exc))
 
-    @router.get(GUILD_FORGE_PATH)
-    async def trusted_forge(forge_id: str) -> Response:
-        """Whether a Forge may sign, with its public key. Nothing here is secret."""
+    @router.post(GUILD_FORGE_PATH)
+    async def trusted_forge(forge_id: str, request: Request) -> Response:
+        """Whether a Forge may sign, with its public key; asked by a Forge that may.
+
+        The asker signs the path, so what it asks about is bound to its signature.
+        """
+        path = GUILD_FORGE_PATH.format(forge_id=quote(forge_id, safe=""))
+        checked = await verified(verifier(path, GUILD_TARGET), request, await request.body())
+        if isinstance(checked, JSONResponse):
+            return checked
         try:
             forge = await trust.trusted_forge(forge_id)
         except ForgePeerUnavailableError as exc:

@@ -420,7 +420,8 @@ Limits of this exception, enforced together:
 
 - **Off unless configured twice.** `guild.peering.enabled` on the Guild and on each Forge,
   and `config.peer_tenants` on the signing Forge's registry entry. Only an admin creates
-  or changes an entry that carries it (`InstanceService`). Disabling the entry or removing
+  or changes an entry that carries it, and only with their own tenant in it
+  (`InstanceService`); trust across tenants comes from the Guild's deployment config. Disabling the entry or removing
   the key revokes it on the next request: nothing about trust is cached.
 - **The key is made by the Forge** and kept in its own credential store
   (`forge/<instance id>/peer-signing-key`). Only the public half is served

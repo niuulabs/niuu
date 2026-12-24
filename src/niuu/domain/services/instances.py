@@ -84,18 +84,26 @@ def _require_secure_transport(base_url: str, config: dict) -> None:
 
 
 def _require_signer_rights(principal: Principal, *configs: dict) -> None:
-    """Only an admin decides which Forge may sign requests for other people's sessions.
+    """Only an admin decides which Forge may sign requests, and only for their own tenant.
 
     ``config.peer_tenants`` lets a Forge act for any user of those tenants on the other
     Forges, and the Guild reads its key from the entry's ``base_url``. So once any of
-    *configs* carries it, creating or changing the entry is an admin's act. (Entries the
-    Guild seeds from its own deployment config do not pass through here.)
+    *configs* carries it, creating or changing the entry is an admin's act, and every
+    tenant it names must be that admin's: the admin role is held within one tenant.
+    Trust across tenants comes only from the Guild's deployment config, whose seeded
+    entries do not pass through here.
     """
     if not any(PEER_TENANTS_KEY in config for config in configs):
         return
     if not _is_admin(principal):
         raise InstanceAccessError(
             f"Only admins may create or change an instance with config.{PEER_TENANTS_KEY}"
+        )
+    named = {tenant for config in configs for tenant in peer_tenants(config)}
+    if named - {principal.tenant_id}:
+        raise InstanceAccessError(
+            f"config.{PEER_TENANTS_KEY} may only name your own tenant ({principal.tenant_id}); "
+            "trust for another tenant is set in the Guild's deployment config"
         )
 
 
@@ -216,8 +224,8 @@ class InstanceService:
         normalized_base_url = base_url.strip().rstrip("/")
         normalized_config = dict(config or {})
         _require_secure_transport(normalized_base_url, normalized_config)
-        _require_signer_rights(principal, normalized_config)
         _require_valid_signer_config(normalized_config)
+        _require_signer_rights(principal, normalized_config)
         instance = RegisteredInstance(
             id=str(uuid4()),
             kind=kind,
@@ -270,8 +278,8 @@ class InstanceService:
             base_url.strip().rstrip("/") if base_url is not None else existing.base_url
         )
         resolved_config = dict(config) if config is not None else existing.config
-        _require_signer_rights(principal, existing.config, resolved_config)
         _require_valid_signer_config(resolved_config)
+        _require_signer_rights(principal, existing.config, resolved_config)
         # A row can predate this validation, so an
         # update that does not touch base_url/config, or that disables the
         # instance, must not be trapped behind a security check it isn't

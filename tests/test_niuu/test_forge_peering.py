@@ -77,7 +77,7 @@ class MemoryNonces(ForgeRequestNonces):
     def __init__(self) -> None:
         self.seen: set[tuple[str, str, str]] = set()
 
-    async def claim(self, *, audience, signer, nonce, expires_at) -> bool:
+    async def claim(self, *, audience, signer, nonce, expires_at, forget_before) -> bool:
         key = (audience, signer, nonce)
         if key in self.seen:
             return False
@@ -444,8 +444,10 @@ def guild_with_two_forges(*, away_app: FastAPI | None = None) -> Guild:
         instance(HOME, "home", "https://home.test"),
         instance(AWAY, "away", "https://away.test"),
     )
+    away_signer = make_signer(AWAY)
     repository_service = InstanceService(registry, authorization=AllowAllAuthorizationAdapter())
-    trust = GuildForgeTrust(registry, repository_service, Keys({HOME: signer.public_key}))
+    keys = Keys({HOME: signer.public_key, AWAY: away_signer.public_key})
+    trust = GuildForgeTrust(registry, repository_service, keys)
     guild = FastAPI()
 
     def over(app: FastAPI):
@@ -453,9 +455,7 @@ def guild_with_two_forges(*, away_app: FastAPI | None = None) -> Guild:
 
     client = GuildPeerClient("http://test", signer, timeout_seconds=5, http_client=over(guild))
     away = away_app or receiving_forge(
-        GuildPeerClient(
-            "http://test", make_signer(AWAY), timeout_seconds=5, http_client=over(guild)
-        ),
+        GuildPeerClient("http://test", away_signer, timeout_seconds=5, http_client=over(guild)),
         sessions,
     )
     guild.include_router(
@@ -531,7 +531,7 @@ async def test_the_directory_lists_only_what_the_owner_can_reach() -> None:
     assert (refused.status_code, refused.from_target) == (404, False)
 
 
-async def test_the_guild_says_which_forge_may_sign() -> None:
+async def test_the_guild_tells_only_a_trusted_forge_who_may_sign() -> None:
     guild = guild_with_two_forges()
 
     home = await guild.client.trusted_forge(HOME)
@@ -539,7 +539,16 @@ async def test_the_guild_says_which_forge_may_sign() -> None:
     assert home.public_key == guild.signer.public_key
     assert home.tenants == (TENANT,)
     assert await guild.client.trusted_forge(str(uuid4())) is None
-    assert GUILD_FORGE_PATH.startswith(GUILD_RELAY_PATH.rsplit("/", 1)[0])
+    assert await guild.client.trusted_forge("not-a-uuid") is None
+
+    stranger = GuildPeerClient(
+        "http://test",
+        make_signer(HOME),  # the right id, not the key the Forge publishes
+        timeout_seconds=5,
+        http_client=guild.client._http_client,
+    )
+    with pytest.raises(ForgePeerUnavailableError, match=AUTH_FAILED):
+        await stranger.trusted_forge(AWAY)
 
 
 # --- who may be trusted ----------------------------------------------------------------
@@ -636,10 +645,10 @@ def test_the_guild_asks_no_bearer_of_signed_routes_only() -> None:
 
     assert _signed_route("POST", GUILD_RELAY_PATH)
     assert _signed_route("POST", GUILD_DIRECTORY_PATH)
-    assert _signed_route("GET", forge)
+    assert _signed_route("POST", forge)
     assert not _signed_route("GET", GUILD_RELAY_PATH)
-    assert not _signed_route("POST", forge)
-    assert not _signed_route("GET", "/api/v1/niuu/guild/peer/forges")
+    assert not _signed_route("GET", forge)
+    assert not _signed_route("POST", "/api/v1/niuu/guild/peer/forges")
     assert not _signed_route("POST", "/api/v1/niuu/instances")
 
 
@@ -695,12 +704,14 @@ def test_the_forge_chart_opens_exactly_the_signed_routes() -> None:
 
 @pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
 def test_the_guild_chart_opens_exactly_the_signed_routes() -> None:
-    on = dict(jwt_bypasses("guild", **{"guild.peering.enabled": "true"}))
+    on = jwt_bypasses("guild", **{"guild.peering.enabled": "true"})
 
-    assert re.fullmatch(on["POST"], GUILD_RELAY_PATH)
-    assert re.fullmatch(on["POST"], GUILD_DIRECTORY_PATH)
-    assert re.fullmatch(on["GET"], GUILD_FORGE_PATH.format(forge_id=HOME))
-    assert not re.fullmatch(on["GET"], "/api/v1/niuu/guild/peer/forges")
+    assert [method for method, _ in on] == ["POST"]
+    regex = on[0][1]
+    assert re.fullmatch(regex, GUILD_RELAY_PATH)
+    assert re.fullmatch(regex, GUILD_DIRECTORY_PATH)
+    assert re.fullmatch(regex, GUILD_FORGE_PATH.format(forge_id=HOME))
+    assert not re.fullmatch(regex, "/api/v1/niuu/guild/peer/forges")
     assert jwt_bypasses("guild") == []
 
 
@@ -730,3 +741,61 @@ async def test_a_forge_builds_peering_only_when_it_is_on() -> None:
     assert built.signer.forge_id == HOME == built.client.forge_id
     with pytest.raises(ValueError, match="needs guild.url, guild.instanceId"):
         await build_forge_peering(nameless, nameless.guild.membership(), **parts)
+
+
+async def test_a_replay_arriving_as_the_original_expires_is_refused(monkeypatch) -> None:
+    """The copy passes the age check, then its own claim drops the original's record."""
+    signer = make_signer()
+    headers, body = signed(signer)
+    sent_at = int(headers[TIMESTAMP_HEADER]) / 1000
+    clock = [sent_at]
+    monkeypatch.setattr("niuu.adapters.forge_request_signature.time.time", lambda: clock[0])
+
+    class SlowDirectory(Directory):
+        async def trusted_forge(self, forge_id):
+            clock[0] += delay
+            return await super().trusted_forge(forge_id)
+
+    class ForgettingNonces(MemoryNonces):
+        async def claim(self, **kwargs):
+            self.seen.clear()  # the worst case: the original's record is already gone
+            return await super().claim(**kwargs)
+
+    delay = 0.0
+    check = verifier(SlowDirectory(trusted(signer)), ForgettingNonces())
+    await check.verify(headers, body)
+
+    clock[0], delay = sent_at + 29.9, 1.0
+    with pytest.raises(ForgeRequestAuthError):
+        await check.verify(headers, body)
+
+
+@pytest.mark.parametrize("stamp", ["\u00b2", "9" * 400, "9" * 5000], ids=["digit", "long", "huge"])
+async def test_odd_timestamps_are_refused_not_crashed_on(stamp) -> None:
+    signer = make_signer()
+    headers, body = signed(signer)
+    headers[TIMESTAMP_HEADER] = stamp
+
+    with pytest.raises(ForgeRequestAuthError):
+        await verifier(Directory(trusted(signer))).verify(headers, body)
+
+
+async def test_an_admin_cannot_trust_a_forge_for_another_tenant() -> None:
+    mine = instance(HOME, "mine", "https://mine.test", config={"peer_tenants": ["tenant-b"]})
+    service = InstanceService(Registry(mine), authorization=AllowAllAuthorizationAdapter())
+    admin = principal("volundr:admin")
+
+    with pytest.raises(InstanceAccessError, match="your own tenant"):
+        await service.create_instance(
+            admin,
+            kind=InstanceKind.VOLUNDR,
+            slug="new",
+            name="new",
+            base_url="https://new.test",
+            visibility=InstanceVisibility.TENANT,
+            config={"peer_tenants": ["tenant-b"]},
+        )
+    with pytest.raises(InstanceAccessError):  # moving an entry trusted for another tenant
+        await service.update_instance(admin, HOME, base_url="https://elsewhere.test")
+    with pytest.raises(InstanceAccessError):  # taking over its trust
+        await service.update_instance(admin, HOME, config={"peer_tenants": [TENANT]})

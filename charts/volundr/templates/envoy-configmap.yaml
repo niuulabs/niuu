@@ -107,6 +107,7 @@ data:
                                     exact_match: {{ .method | quote }}
                               route:
                                 cluster: local_service
+                                timeout: {{ $.Values.envoy.upstreamTimeout }}
                               typed_per_filter_config:
                                 envoy.filters.http.ext_authz:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute

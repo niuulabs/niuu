@@ -13,9 +13,19 @@ class PostgresForgeRequestNonces(ForgeRequestNonces):
     def __init__(self, pool: asyncpg.Pool) -> None:
         self._pool = pool
 
-    async def claim(self, *, audience: str, signer: str, nonce: str, expires_at: datetime) -> bool:
+    async def claim(
+        self,
+        *,
+        audience: str,
+        signer: str,
+        nonce: str,
+        expires_at: datetime,
+        forget_before: datetime,
+    ) -> bool:
         async with self._pool.acquire() as connection:
-            await connection.execute("DELETE FROM forge_request_nonces WHERE expires_at < now()")
+            await connection.execute(
+                "DELETE FROM forge_request_nonces WHERE expires_at < $1", forget_before
+            )
             inserted = await connection.fetchval(
                 """
                 INSERT INTO forge_request_nonces (audience, signer, nonce, expires_at)

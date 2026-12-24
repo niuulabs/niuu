@@ -120,15 +120,13 @@ class ForgeRequestVerifier:
         signer_id = headers.get(NODE_ID_HEADER, "")
         signature = headers.get(SIGNATURE_HEADER, "")
         stamp = headers.get(TIMESTAMP_HEADER, "")
-        if not signer_id or not signature or not stamp.isdigit():
+        if not signer_id or not signature or not (stamp.isascii() and stamp.isdigit()):
             raise self._refused(signer_id, "missing or malformed signature headers")
-        timestamp = int(stamp)
-        if abs(time.time() * 1000 - timestamp) > self._max_age_ms:
-            raise self._refused(
-                signer_id,
-                "older or newer than guild.peering.signature_max_age_seconds allows "
-                "(check both hosts' clocks)",
-            )
+        try:
+            timestamp = int(stamp)
+        except ValueError:
+            raise self._refused(signer_id, "malformed timestamp") from None
+        self._require_recent(signer_id, timestamp)
         try:
             envelope = ForgeRequest.model_validate_json(body)
         except ValidationError as exc:
@@ -155,14 +153,29 @@ class ForgeRequestVerifier:
             raise self._refused(signer_id, "may not sign for this session's tenant or owner")
 
         expires_at = datetime.fromtimestamp((timestamp + self._max_age_ms) / 1000, tz=UTC)
+        # Records outlive the signature by one more age window, for clocks that differ
+        # between replicas sharing the table.
+        forget_before = datetime.fromtimestamp(time.time() - self._max_age_ms / 1000, tz=UTC)
         if not await self._nonces.claim(
             audience=self._audience,
             signer=signer_id,
             nonce=envelope.nonce,
             expires_at=expires_at,
+            forget_before=forget_before,
         ):
             raise self._refused(signer_id, "already served (replay)")
+        # Looking up the signer takes time: a copy that was recent on arrival may have
+        # expired since, with the original's record already dropped.
+        self._require_recent(signer_id, timestamp)
         return VerifiedForgeRequest(envelope=envelope, signer=forge)
+
+    def _require_recent(self, signer_id: str, timestamp: int) -> None:
+        if abs(int(time.time() * 1000) - timestamp) > self._max_age_ms:
+            raise self._refused(
+                signer_id,
+                "older or newer than guild.peering.signature_max_age_seconds allows "
+                "(check both hosts' clocks)",
+            )
 
     def _refused(self, signer_id: str, reason: str) -> ForgeRequestAuthError:
         logger.warning(

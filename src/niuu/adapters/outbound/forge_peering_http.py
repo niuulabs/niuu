@@ -140,7 +140,8 @@ class GuildPeerClient(ForgeKeyDirectory):
 
     async def trusted_forge(self, forge_id: str) -> TrustedForge | None:
         path = GUILD_FORGE_PATH.format(forge_id=quote(forge_id, safe=""))
-        response = await self._call("GET", path)
+        headers, body = self._signer.sign(path=path, target=GUILD_TARGET)
+        response = await self._call("POST", path, headers=headers, content=body)
         if response.status_code == 404:
             return None
         if response.status_code != 200:
