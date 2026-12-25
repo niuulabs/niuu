@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import type { BifrostModel, IBifrostService } from '@niuulabs/plugin-bifrost';
@@ -9,7 +9,6 @@ import type { IVolundrService } from '../ports/IVolundrService';
 import type {
   CatalogEntry,
   ClusterResourceInfo,
-  McpServerConfig,
   SessionDefinition,
   IntegrationConnection,
   VolundrTarget,
@@ -22,10 +21,9 @@ import type {
 import { availableEngines, withEngineProvider } from './launchEngines';
 import { errorText } from './errorText';
 import { useRunsAs } from './hooks/useRunsAs';
+import { offeredTools, useSessionTools } from './hooks/useSessionTools';
 import {
-  buildPresetComparisonPayload,
   buildPresetPayload,
-  buildPresetRuntimePayload,
   buildResourceConfig,
   buildSessionSource,
   buildWorkloadConfig,
@@ -36,11 +34,11 @@ import {
   getMatchingTargets,
   getResourceErrors,
   getTargetTagOptions,
-  hasPresetBackedRuntime,
   launchSpecRef,
   normalizeDefinitionKey,
   pickDefaultModelForDefinition,
   validateSessionName,
+  yamlFormPatch,
   withDefaultSourceControlIntegrations,
   type RuntimeModelDescriptor,
   type WizardForm,
@@ -81,7 +79,6 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
   const [clusterResources, setClusterResources] = useState<ClusterResourceInfo | null>(null);
   const [presets, setPresets] = useState<VolundrLaunchSpec[]>([]);
   const [targets, setTargets] = useState<VolundrTarget[]>([]);
-  const [availableMcpServers, setAvailableMcpServers] = useState<McpServerConfig[]>([]);
   const [sessionDefinitions, setSessionDefinitions] = useState<SessionDefinition[]>([]);
   const [personas, setPersonas] = useState<PersonaSummary[]>([]);
   const [trackerResults, setTrackerResults] = useState<TrackerIssue[]>([]);
@@ -104,9 +101,7 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
     trackerIssue: null,
     selectedCredentials: [],
     selectedIntegrations: [],
-    mcpServers: [],
-    envVars: [],
-    setupScripts: [],
+    tools: [],
     definition: 'skuldClaudeInteractive',
     model: 'sonnet-primary',
     cpu: '2',
@@ -121,6 +116,12 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
     yamlContent: '',
     ...initialForm,
   }));
+  const toolsQuery = useSessionTools(
+    form.targetMode === 'instance' ? form.instanceId || undefined : undefined,
+    open,
+  );
+  const toolServers = useMemo(() => toolsQuery.data ?? [], [toolsQuery.data]);
+  const sessionTools = offeredTools(form.tools, toolServers);
   const [bootStep, setBootStep] = useState(0);
   const [bootProgress, setBootProgress] = useState(0);
   const [launching, setLaunching] = useState(false);
@@ -172,7 +173,6 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
       volundr.getClusterResources().catch(() => null),
       volundr.getLaunchSpecs().catch(() => []),
       volundr.getTargets().catch(() => []),
-      volundr.getAvailableMcpServers().catch(() => []),
       volundr.getSessionDefinitions().catch(() => FALLBACK_SESSION_DEFINITIONS),
       personaCatalog?.listPersonas().catch(() => []) ?? Promise.resolve([]),
       volundr.getIntegrationCatalog().catch(recordProviderFailure),
@@ -186,7 +186,6 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
         nextClusterResources,
         nextPresets,
         nextTargets,
-        nextMcpServers,
         nextSessionDefinitions,
         nextPersonas,
         nextIntegrationCatalog,
@@ -222,7 +221,6 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
         setClusterResources(nextClusterResources);
         setPresets(nextPresets);
         setTargets(nextTargets);
-        setAvailableMcpServers(nextMcpServers);
         setSessionDefinitions(
           nextSessionDefinitions.length > 0 ? nextSessionDefinitions : FALLBACK_SESSION_DEFINITIONS,
         );
@@ -366,9 +364,6 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
             integrationCatalog,
           ).find((candidate) => candidate.definition.key === presetDefinition),
         ),
-        mcpServers: [...preset.mcpServers],
-        envVars: Object.entries(preset.envVars).map(([key, value]) => ({ key, value })),
-        setupScripts: [...preset.setupScripts],
         cpu: preset.resourceConfig.cpu ?? current.cpu,
         mem: preset.resourceConfig.memory ?? current.mem,
         gpu: preset.resourceConfig.gpu ?? current.gpu,
@@ -503,33 +498,12 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
     setLaunching(true);
 
     try {
-      let launchSpec: string | undefined;
-      let launchSpecId: string | undefined;
+      // Launching never writes a launch spec: the Forge reads none that a person saved,
+      // and saving one is what the "save as launch spec" button is for.
       const selectedPreset = presets.find((preset) => launchSpecRef(preset) === form.presetId);
-      const currentPresetPayload = buildPresetRuntimePayload(
-        form,
-        selectedPreset?.name ?? `${effectiveSessionName}-runtime`,
-      );
-
-      if (
-        hasPresetBackedRuntime(form) &&
-        (!selectedPreset ||
-          JSON.stringify(buildPresetComparisonPayload(selectedPreset)) !==
-            JSON.stringify(currentPresetPayload))
-      ) {
-        const savedPreset = await volundr.saveLaunchSpec(currentPresetPayload);
-        launchSpecId = savedPreset.id ?? undefined;
-        launchSpec = undefined;
-        setPresets((current) => {
-          const next = current.filter((preset) => preset.id !== savedPreset.id);
-          return [...next, savedPreset];
-        });
-        setForm((current) => ({ ...current, presetId: launchSpecRef(savedPreset) }));
-      } else if (selectedPreset?.scope === 'system') {
-        launchSpec = selectedPreset.name;
-      } else if (selectedPreset?.id) {
-        launchSpecId = selectedPreset.id;
-      }
+      const launchSpec = selectedPreset?.scope === 'system' ? selectedPreset.name : undefined;
+      const launchSpecId =
+        selectedPreset?.scope === 'user' ? (selectedPreset.id ?? undefined) : undefined;
 
       const session = await volundr.startSession({
         name: effectiveSessionName,
@@ -548,6 +522,7 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
         workspaceId: form.workspaceId || undefined,
         credentialNames: form.selectedCredentials.length ? form.selectedCredentials : undefined,
         integrationIds: form.selectedIntegrations.length ? form.selectedIntegrations : undefined,
+        mcpServers: sessionTools.length ? sessionTools : undefined,
         resourceConfig: buildResourceConfig(form),
         systemPrompt: form.systemPrompt.trim() || undefined,
         initialPrompt: form.initialPrompt.trim() || undefined,
@@ -568,19 +543,34 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
     }
   }
 
+  // Leaving the runtime step reads the YAML view back, so what was typed there is what
+  // launches. YAML that cannot be applied keeps the step open, where the reason shows.
+  function leaveStep(next: (typeof STEPS)[number]) {
+    if (step === 'runtime' && form.yamlMode) {
+      let patch: Partial<WizardForm>;
+      try {
+        patch = yamlFormPatch(form);
+      } catch {
+        return;
+      }
+      update(patch);
+    }
+    setStep(next);
+  }
+
   function handleNext() {
     if (isLastStep) {
       void handleLaunch();
       return;
     }
     if (stepIdx < STEPS.length - 1) {
-      setStep(STEPS[stepIdx + 1]!);
+      leaveStep(STEPS[stepIdx + 1]!);
     }
   }
 
   function handleBack() {
     if (stepIdx > 0) {
-      setStep(STEPS[stepIdx - 1]!);
+      leaveStep(STEPS[stepIdx - 1]!);
     }
   }
 
@@ -600,7 +590,9 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
 
   return {
     runsAs,
-    availableMcpServers,
+    toolServers,
+    toolsError: toolsQuery.error,
+    sessionTools,
     bootProgress,
     bootStep,
     canGoBack,

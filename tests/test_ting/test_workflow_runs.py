@@ -1472,3 +1472,16 @@ async def test_the_settled_notification_names_the_person_by_email_not_by_id(
     assert harness.forge.resolved == {note["id"]: "Approved by jozef@niuu.world."}
     [answered] = await harness.runs.gates(harness.current)
     assert answered["decided_by"] == "jozef@niuu.world"
+
+
+async def test_a_runs_definition_names_whose_run_it_is_for_the_progress_it_tells() -> None:
+    campaigns = _Campaigns()
+    campaign = await campaigns.save_campaign(_campaign())
+
+    definition = await CampaignStepRunDefinitions(campaigns).get(campaign.id)  # type: ignore[arg-type]
+
+    assert (definition.owner_id, definition.run_slug, definition.run_name) == (
+        OWNER,
+        campaign.slug,
+        campaign.name,
+    )

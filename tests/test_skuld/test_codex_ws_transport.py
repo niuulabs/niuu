@@ -16,6 +16,7 @@ from skuld.transports.codex_ws import (
     _codex_effort_for_model,
     _CodexApproval,
     _model_supports_ultra,
+    _normalize_codex_effort,
     _pick_free_port,
     _rpc_notification,
     _rpc_request,
@@ -744,8 +745,8 @@ class TestSpawnAppServer:
 
 class TestStartupFailure:
     @pytest.mark.asyncio
-    async def test_required_mcp_failure_prevents_initial_prompt(self, tmp_path):
-        t = _make_transport(tmp_path, initial_prompt="Coordinate delivery")
+    async def test_required_mcp_failure_prevents_start(self, tmp_path):
+        t = _make_transport(tmp_path)
         t._spawn_app_server = AsyncMock()
         t._connect_ws = AsyncMock()
         t._handshake = AsyncMock(
@@ -761,7 +762,7 @@ class TestStartupFailure:
 
     @pytest.mark.asyncio
     async def test_start_rejects_app_server_failure_without_substitution(self, tmp_path):
-        t = _make_transport(tmp_path, initial_prompt="Investigate this")
+        t = _make_transport(tmp_path)
         emit = AsyncMock()
         t.on_event(emit)
         t._spawn_app_server = AsyncMock()
@@ -3524,37 +3525,6 @@ class TestConfigIntegration:
         assert settings.transport_adapter == "skuld.transports.codex.CodexSubprocessTransport"
 
 
-class TestResumeInitialPromptSkip:
-    @pytest.mark.asyncio
-    async def test_start_skips_initial_prompt_on_resume(self, tmp_path):
-        """On resume the prior thread already contains the initial prompt."""
-        t = _make_transport(
-            tmp_path,
-            initial_prompt="kick off",
-            resume_session_id="thread-resume-1",
-        )
-        t._spawn_app_server = AsyncMock()
-        t._connect_ws = AsyncMock()
-        t._handshake = AsyncMock()
-        t.send_message = AsyncMock()
-
-        await t.start()
-
-        t.send_message.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_start_sends_initial_prompt_without_resume(self, tmp_path):
-        t = _make_transport(tmp_path, initial_prompt="kick off")
-        t._spawn_app_server = AsyncMock()
-        t._connect_ws = AsyncMock()
-        t._handshake = AsyncMock()
-        t.send_message = AsyncMock()
-
-        await t.start()
-
-        t.send_message.assert_awaited_once_with("kick off")
-
-
 class TestSteeringCorrelation:
     """Codex pending→active flip: send_message records a (msg_id, request_id) correlation that
     turn/started pops to emit `user_consumed`, which the broker turns into the bubble flip."""
@@ -3733,6 +3703,29 @@ class TestReasoningEffort:
         assert _model_supports_ultra("gpt-6-astra") is True
         assert _model_supports_ultra("GPT-6-Astra") is True
         assert _codex_effort_for_model("gpt-6-astra") == "ultra"
+
+    def test_effort_helpers_recognize_gpt_6_2_astra(self) -> None:
+        # Codex 0.170.0's bundled metadata lists low..max plus ultra for GPT-6.2 Astra,
+        # so a Forge session may ask for high, xhigh or ultra.
+        assert _model_supports_ultra("gpt-6.2-astra") is True
+        assert _codex_effort_for_model("gpt-6.2-astra") == "ultra"
+        for effort in ("high", "xhigh", "ultra"):
+            assert _normalize_codex_effort(effort, "gpt-6.2-astra") == effort
+
+    def test_effort_helpers_recognize_gpt_6_3_astra(self) -> None:
+        # Codex 0.177.3's bundled metadata lists low..max plus ultra for GPT-6.3 Astra,
+        # so a Forge session may ask for high, xhigh or ultra.
+        assert _model_supports_ultra("gpt-6.3-astra") is True
+        assert _codex_effort_for_model("gpt-6.3-astra") == "ultra"
+        for effort in ("high", "xhigh", "ultra"):
+            assert _normalize_codex_effort(effort, "gpt-6.3-astra") == effort
+
+    def test_effort_helpers_recognize_gpt_6_2_sol(self) -> None:
+        # Codex 0.172.0's bundled metadata lists low..max plus ultra for GPT-6.2 Sol.
+        assert _model_supports_ultra("gpt-6.2-sol") is True
+        assert _codex_effort_for_model("gpt-6.2-sol") == "ultra"
+        for effort in ("high", "xhigh", "ultra"):
+            assert _normalize_codex_effort(effort, "gpt-6.2-sol") == effort
 
     def test_effort_helpers_recognize_gpt_6_sol_not_luna(self) -> None:
         # Codex 0.157.0 lists ultra for GPT-6 Sol; GPT-6 Luna tops out at max.

@@ -23,6 +23,9 @@ PIN = {"execution_id": "host", "revision": "1", "plan_digest": "digest"}
 TARGET = SessionProxyTarget(
     service_url="http://10.0.0.5:8443", connect_host="10.0.0.5", connect_port=8443
 )
+SERVER_TARGET = SessionProxyTarget(
+    service_url="http://10.0.0.6:8443", connect_host="10.0.0.6", connect_port=8443
+)
 
 
 class LocalManager(MockPodManager):
@@ -108,6 +111,9 @@ class PoolManager(MockPodManager):
     async def broker_target(self, session: Session) -> SessionProxyTarget:
         return TARGET
 
+    async def server_broker_target(self, session: Session) -> SessionProxyTarget:
+        return SERVER_TARGET
+
     def configure_compute(self, *args, **kwargs) -> None:
         self.configured.append(("compute", args, kwargs))
 
@@ -182,6 +188,7 @@ async def test_a_session_that_asks_for_the_pool_runs_there_and_never_locally(wor
     assert placement.initial_chat_endpoint(session) == f"ws://forge/s/{session.id}/session"
     assert await placement.session_proxy_target(session) == TARGET
     assert await placement.broker_target(session) == TARGET
+    assert await placement.server_broker_target(session) == SERVER_TARGET
 
 
 @pytest.mark.parametrize(
@@ -204,6 +211,7 @@ async def test_a_session_that_asks_for_nothing_stays_local(workload_config):
     assert placement.initial_code_endpoint(session) is None
     assert await placement.session_proxy_target(session) is None
     assert await placement.broker_target(session) is None
+    assert await placement.server_broker_target(session) is None
     assert await placement.status_detail(session) is None
 
 

@@ -540,3 +540,17 @@ html.theme-transitioning::view-transition-new(root) {
     animation: none;
   }
 }
+
+/* A page that needs the height (a conversation) marks itself `data-shell-compact`: on a phone
+   the plugin's tabs give way to it, and the page's own bar leads back to them. */
+@media (max-width: 480px) {
+  .niuu-shell:has([data-shell-compact]) {
+    grid-template-rows: 46px minmax(0, 1fr) 28px;
+  }
+  .niuu-shell:has([data-shell-compact]) .niuu-shell__topbar {
+    grid-template-rows: 46px;
+  }
+  .niuu-shell:has([data-shell-compact]) .niuu-shell__tabs {
+    display: none;
+  }
+}

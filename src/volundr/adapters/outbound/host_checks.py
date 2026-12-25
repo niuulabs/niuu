@@ -20,6 +20,7 @@ unless the Forge runs shared slots (``darwin_shared_slots``).
 
 from __future__ import annotations
 
+import math
 import shlex
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -43,6 +44,24 @@ LEAVE_PATH = "/usr/local/sbin/niuu-host-leave"
 #: Connector hooks niuu-host-leave runs before it removes the files join set up; each is a
 #: setup file of its connector, so leave removes it too.
 LEAVE_HOOKS_DIR = "/etc/niuu/leave.d"
+
+#: Goes before every program Forge runs as a check; its argument, in seconds, comes before the
+#: program's own. Killing Forge's ssh client does not end what it started: without a terminal
+#: the host gets no signal, and a scan would run on beside the next check's. So the host ends
+#: the check itself when Forge has stopped waiting for it: sshd starts each command in a
+#: process group of its own, and the whole group is ended. A quick check stops its timer while
+#: the timer is still starting, so the trap takes the sleep from ``$!``, which is set the moment
+#: it exists, and ends it with KILL, which it cannot miss.
+BOUND_SH = r"""
+bound=$1; shift
+(
+  trap 'kill -KILL "$!"; exit 0' TERM
+  sleep "$bound" &
+  wait "$!" && kill -TERM 0
+) </dev/null >/dev/null 2>&1 &
+watchdog=$!
+trap 'kill "$watchdog" 2>/dev/null' EXIT
+"""
 
 #: Reads what the capacity step and the host list show. Shared with join.sh, which sends the
 #: same facts at join.
@@ -158,6 +177,9 @@ echo "fact os $(sw_vers -productName) $(sw_vers -productVersion)"
 #: Mac has one slot, so the user is the whole boundary: what the audit proves is that
 #: nothing of a finished session's user is left (account, processes, launchd jobs, files,
 #: IPC, cron, Nix profile) and that no slot user holds a group that reaches past it.
+#:
+#: Files are found in one walk of each directory for all the audited slots, which skips the
+#: storage of live slots: it holds millions of files, is theirs alone, and goes with them.
 DARWIN_AUDIT_SH = r"""
 set -u
 uid_base=$1; slots=$2; live=",$3,"; floor_mib=$4; mode=$5; only=${6:-}
@@ -182,22 +204,27 @@ for group in $(dscl . -list /Groups | awk '/^niuu-slot-[0-9]+$/'); do
   is_live "${group#niuu-slot-}" && continue
   echo "finding group $group still exists"
 done
+# What find looks for: past the storage of live slots, anything an audited slot's uid owns.
+set --
+for dir in /var/lib/niuu/slots/*; do
+  n=${dir##*/}
+  case "$n" in *[!0-9]*) continue ;; esac
+  is_live "$n" && set -- "$@" -path "$dir" -prune -o
+done
+audited=0
 n=0
 while [ "$n" -lt "$slots" ]; do
   if ! is_live "$n"; then
     uid=$((uid_base + n))
+    [ "$audited" -gt 0 ] && set -- "$@" -o
+    audited=$((audited + 1))
+    # macOS keeps each user's folder skeleton in /private/var/folders flagged sunlnk:
+    # not even root may remove it, and no user can set the flag. What is in it counts.
+    set -- "$@" -uid "$uid" ! -flags +sunlnk -prune \
+      -exec printf "finding %s is owned by uid $uid\n" {} +
     ps -axo uid=,pid=,comm= | awk -v u="$uid" '$1 == u {
       pid = $2; $1 = ""; $2 = ""; sub(/^ +/, "")
       print "finding process " $0 " (pid " pid ") still runs as uid " u }'
-    for dir in /private/tmp /private/var/tmp /private/var/folders /Users/Shared \
-        /var/lib/niuu/slots /var/run/niuu/slots; do
-      [ -d "$dir" ] || continue
-      # macOS keeps each user's folder skeleton in /private/var/folders flagged sunlnk:
-      # not even root may remove it, and no user can set the flag. What is in it counts.
-      find "$dir" -xdev -uid "$uid" ! -flags +sunlnk -prune 2>/dev/null | while read -r path; do
-        echo "finding $path is owned by uid $uid"
-      done
-    done
     [ -e "/var/lib/niuu/slots/$n" ] && echo "finding /var/lib/niuu/slots/$n still exists"
     [ -e "/var/run/niuu/slots/$n" ] && echo "finding /var/run/niuu/slots/$n still exists"
     [ -e "/var/run/niuu/host-sessions/$n" ] && \
@@ -230,6 +257,12 @@ while [ "$n" -lt "$slots" ]; do
   fi
   n=$((n + 1))
 done
+if [ "$audited" -gt 0 ]; then
+  for dir in /private/tmp /private/var/tmp /private/var/folders /Users/Shared \
+      /var/lib/niuu/slots /var/run/niuu/slots; do
+    [ -d "$dir" ] && find "$dir" -xdev "$@" 2>/dev/null
+  done
+fi
 for user in $slot_users; do
   for group in admin wheel _developer com.apple.access_ssh com.apple.access_screensharing; do
     dseditgroup -o checkmember -m "$user" "$group" >/dev/null 2>&1 && \
@@ -418,13 +451,19 @@ class SshHostInspector(HostInspector):
     async def _run(self, host: RegisteredHost, program: str, args: tuple[str, ...]) -> CheckOutput:
         await self._connectors[host.connector].require_connection(host)
         ref = self._ref(host)
-        command = shlex.join(["sudo", "-n", "sh", "-s", "--", *args])
-        result = await self._access_for(host).execute(
-            ref,
-            MachineBootstrap(),
-            command,
-            data=program.encode(),
-            capture_stdout=True,
-            timeout_seconds=self._timeout,
-        )
+        bound = str(math.ceil(self._timeout))
+        command = shlex.join(["sudo", "-n", "sh", "-s", "--", bound, *args])
+        try:
+            result = await self._access_for(host).execute(
+                ref,
+                MachineBootstrap(),
+                command,
+                data=(BOUND_SH + program).encode(),
+                capture_stdout=True,
+                timeout_seconds=self._timeout,
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"no result within {self._timeout:g} s (compute.hosts.command_timeout_seconds)"
+            ) from exc
         return parse_check_output(result.stdout.decode(errors="replace"))

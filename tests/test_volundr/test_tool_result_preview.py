@@ -82,10 +82,15 @@ class _CountingEventLog(InMemorySessionEventLog):
     def __init__(self) -> None:
         super().__init__()
         self.read_after_calls = 0
+        self.tool_lookups: list[str] = []
 
     async def read_after(self, session_id, after_seq, **kwargs):  # type: ignore[override]
         self.read_after_calls += 1
         return await super().read_after(session_id, after_seq, **kwargs)
+
+    async def read_tool_frames(self, session_id, tool_use_id, page_size=1000):  # type: ignore[override]
+        self.tool_lookups.append(tool_use_id)
+        return await super().read_tool_frames(session_id, tool_use_id, page_size)
 
 
 def _png_b64(width: int, height: int, color=(200, 30, 30), fmt: str = "PNG") -> str:
@@ -416,7 +421,9 @@ def test_preview_cache_evicts_oldest_past_max_entries(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_preview_warm_pass_caches_all_images_in_one_rebuild(tmp_path) -> None:
+async def test_preview_reads_only_its_own_tool_rows(tmp_path) -> None:
+    """A durable preview reads the rows that hold its tool call, never the whole
+    transcript; the next image does its own small lookup, and a repeat is a cache hit."""
     event_log = _CountingEventLog()
     client, repository, cache, _ = _build(tmp_path, event_log)
     session = await _stopped_session(repository)
@@ -433,15 +440,16 @@ async def test_preview_warm_pass_caches_all_images_in_one_rebuild(tmp_path) -> N
 
     resp = client.get(_PREVIEW_PATH.format(sid=session.id, tuid="tu-one"))
     assert resp.status_code == 200
-    assert event_log.read_after_calls == 1
-
-    # The OTHER image was warmed by the same rebuild; the text result was not.
-    assert cache.has(str(session.id), "tu-two")
-    assert not cache.has(str(session.id), "tu-text")
+    assert event_log.tool_lookups == ["tu-one"]
+    assert not cache.has(str(session.id), "tu-two")
 
     other = client.get(_PREVIEW_PATH.format(sid=session.id, tuid="tu-two"))
     assert other.status_code == 200
-    assert event_log.read_after_calls == 1  # served from the warm cache, no new rebuild
+    assert event_log.tool_lookups == ["tu-one", "tu-two"]
+
+    again = client.get(_PREVIEW_PATH.format(sid=session.id, tuid="tu-one"))
+    assert again.status_code == 200
+    assert event_log.tool_lookups == ["tu-one", "tu-two"]  # cached, no new read
 
 
 # --- (8) the validation-session shape: live pod 404s (old broker) → durable feed ---
@@ -470,6 +478,33 @@ async def test_preview_old_broker_pod_404_served_from_durable_log(
     assert mock_client.get.await_count == 2
     with Image.open(io.BytesIO(resp.content)) as img:
         assert max(img.size) <= 400
+
+
+@pytest.mark.asyncio
+async def test_preview_current_broker_404_skips_the_live_history(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A broker WITH the per-id endpoint that answers "tool_result not found" does not
+    hold the result (a restart dropped it), so its whole history is never pulled: one
+    pod request, then the durable log's rows for this tool call."""
+    event_log = _CountingEventLog()
+    client, repository, _, _ = _build(tmp_path, event_log)
+    session = await _running_session(repository)
+    await event_log.append(_frames(session.id, {"tu-img": _image_envelope(1280, 720)}))
+
+    _, mock_client = _patch_tool_result_pod(
+        status_code=404, body={"detail": "tool_result not found: tu-img"}
+    )
+    with monkeypatch.context() as m:
+        client_cls = MagicMock()
+        client_cls.return_value.__aenter__.return_value = mock_client
+        m.setattr("volundr.adapters.inbound.rest.httpx.AsyncClient", client_cls)
+        resp = client.get(_PREVIEW_PATH.format(sid=session.id, tuid="tu-img"))
+
+    assert resp.status_code == 200
+    assert mock_client.get.await_count == 1
+    assert "history" not in str(mock_client.get.await_args.args[0])
+    assert event_log.tool_lookups == ["tu-img"]
 
 
 # --- (8b) Finding-3: per-id 404 + durable MISS, but the live history has the image --
@@ -824,9 +859,9 @@ async def test_preview_each_edge_is_cached_separately(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_preview_large_edge_after_warm_pass_is_generated(tmp_path) -> None:
-    """The durable rebuild warms the default edge; a larger first request still gets
-    its own edge from the same rebuild, not the warmed 400px entry."""
+async def test_preview_large_edge_from_the_durable_log_is_generated(tmp_path) -> None:
+    """A larger first request gets its own edge from the one tool lookup, and nothing
+    else in the session is read or warmed."""
     event_log = _CountingEventLog()
     client, repository, cache, _ = _build(tmp_path, event_log)
     session = await _stopped_session(repository)
@@ -842,8 +877,8 @@ async def test_preview_large_edge_after_warm_pass_is_generated(tmp_path) -> None
     )
 
     assert _edge(resp) == (1000, 500)
-    assert event_log.read_after_calls == 1
-    assert cache.has(str(session.id), "tu-two")  # default edge warmed for the session
+    assert event_log.tool_lookups == ["tu-one"]
+    assert not cache.has(str(session.id), "tu-two")
 
 
 def test_router_refuses_a_default_edge_outside_its_bounds(tmp_path) -> None:

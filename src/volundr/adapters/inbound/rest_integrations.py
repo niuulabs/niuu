@@ -14,12 +14,20 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from niuu.adapters.inbound.rest_integration_models import IntegrationResponse
+from niuu.domain.connection_adapters import ConnectionAdapters, UnapprovedAdapterError
+from niuu.domain.credential_names import (
+    CredentialName,
+    InvalidCredentialNameError,
+    OptionalCredentialName,
+    require_credential_name,
+)
 from niuu.domain.models import SecretType
 from niuu.domain.oauth_credentials import OAUTH_ENGINE, OAuthCredentialUnavailableError
 from niuu.http_compat import LegacyRouteNotice, warn_on_legacy_route
 from volundr.adapters.inbound.auth import extract_principal
 from volundr.adapters.outbound.mcp_oauth import MCPOAuthDiscovery
 from volundr.domain.models import (
+    CODE_ENTRY_ENROLLMENT_METHODS,
     CredentialEnrollment,
     IntegrationConnection,
     IntegrationDefinition,
@@ -73,9 +81,9 @@ class IntegrationCreateRequest(BaseModel):
         default=None,
         max_length=500,
         description="Fully-qualified adapter class path (empty for env-only integrations)",
-        examples=["volundr.adapters.trackers.linear.LinearAdapter"],
+        examples=["volundr.adapters.outbound.linear.LinearAdapter"],
     )
-    credential_name: str | None = Field(
+    credential_name: CredentialName | None = Field(
         default=None,
         validation_alias=AliasChoices("credential_name", "credentialName"),
         min_length=1,
@@ -139,7 +147,7 @@ class IntegrationUpdateRequest(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
 
-    credential_name: str | None = Field(
+    credential_name: CredentialName | None = Field(
         default=None,
         validation_alias=AliasChoices("credential_name", "credentialName"),
         max_length=253,
@@ -200,7 +208,7 @@ class CatalogEntryResponse(BaseModel):
     integration_type: str = Field(description="Integration category", examples=["issue_tracker"])
     adapter: str = Field(
         description="Fully-qualified adapter class path",
-        examples=["volundr.adapters.trackers.linear.LinearAdapter"],
+        examples=["volundr.adapters.outbound.linear.LinearAdapter"],
     )
     icon: str = Field(description="Icon identifier for the UI", examples=["linear"])
     credential_schema: dict = Field(
@@ -321,7 +329,7 @@ class CredentialEnrollmentStartRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     slug: str = Field(min_length=1, max_length=100)
-    credential_name: str = Field(
+    credential_name: OptionalCredentialName = Field(
         default="",
         validation_alias=AliasChoices("credential_name", "credentialName"),
         max_length=253,
@@ -371,7 +379,7 @@ class CredentialEnrollmentResponse(BaseModel):
             user_code=enrollment.user_code,
             expires_at=enrollment.expires_at,
             error_code=enrollment.error_code,
-            input_required=enrollment.method == "claude_setup",
+            input_required=enrollment.method in CODE_ENTRY_ENROLLMENT_METHODS,
         )
 
 
@@ -546,11 +554,19 @@ def _build_integrations_router(
     async def integration_response(connection: IntegrationConnection) -> IntegrationResponse:
         if credential_store is None:
             return IntegrationResponse.from_connection(connection)
-        credential = await credential_store.get(
-            "user",
-            connection.owner_id,
-            connection.credential_name,
-        )
+        try:
+            credential = await credential_store.get(
+                "user",
+                connection.owner_id,
+                connection.credential_name,
+            )
+        except InvalidCredentialNameError:
+            # Saved before names were checked. Report this one; the others still list.
+            return IntegrationResponse.from_connection(
+                connection,
+                credential_status="missing",
+                credential_error_code="invalid_credential_name",
+            )
         if credential is None:
             return IntegrationResponse.from_connection(
                 connection,
@@ -864,6 +880,15 @@ def _build_integrations_router(
                         "connects it from the project's Team integrations"
                     ),
                 )
+        elif adapter:
+            declared = registry.list_definitions() if registry else []
+            try:
+                ConnectionAdapters.declared_by(declared).require(adapter)
+            except UnapprovedAdapterError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
 
         if not integration_type:
             raise HTTPException(
@@ -892,6 +917,13 @@ def _build_integrations_router(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="credential.name is required",
                 )
+            try:
+                require_credential_name(credential_name)
+            except InvalidCredentialNameError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
             if not isinstance(credential_data, dict) or not credential_data:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

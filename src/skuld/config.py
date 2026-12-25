@@ -30,6 +30,7 @@ from identity.authz_config import AuthorizationAdapterConfig
 from niuu.config import DynamicAdapterConfig
 from niuu.domain.message_sender import parse_recorded_sender
 from niuu.domain.observability import ObservabilityConfig
+from niuu.domain.session_program import PROGRAM_CACHE
 from niuu.forge_mcp.models import ForgeMcpGrant
 from niuu.mesh.config import DEFAULT_RPC_REPLY_CACHE_SIZE, MeshAttestationConfig, MeshNatsConfig
 from personas.archived import reject_archived_persona
@@ -431,7 +432,13 @@ class SkuldSessionConfig(BaseModel):
             "session plays no persona and nothing is projected."
         ),
     )
-    initial_prompt: str = Field(default="")
+    initial_prompt: str = Field(
+        default="",
+        description=(
+            "The session's first message. Skuld hands it to the harness once, under a durable "
+            "delivery claim, and tells the owner when it cannot (``skuld.initial_prompt``)."
+        ),
+    )
     conversational: bool = Field(
         default=False,
         description=(
@@ -797,6 +804,30 @@ class WorkloadIdentityConfig(BaseModel):
         if isinstance(value, str):
             return [part.strip() for part in value.split(",") if part.strip()]
         return value
+
+
+class ProgramsConfig(BaseModel):
+    """Where and how the pinned programs of this session's MCP servers are installed."""
+
+    cache_dir: str = Field(
+        default="",
+        description=(
+            "Where programs are unpacked, one directory per archive digest; empty uses "
+            "`.cache/niuu/programs` in the session's home, so sessions that share a home share it."
+        ),
+    )
+    connect_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="How long to wait for an archive's server to answer before start fails.",
+    )
+    read_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="How long a download may stand still before start fails.",
+    )
 
 
 class PreviewConfig(BaseModel):
@@ -1647,7 +1678,7 @@ class SkuldSettings(BaseSettings):
     )
 
     session: SkuldSessionConfig = Field(default_factory=SkuldSessionConfig)
-    cli_type: str = Field(default="claude")  # "claude" | "codex" | "grok" | "muse"
+    cli_type: str = Field(default="claude")  # "claude" | "codex" | "grok" | "muse" | "antigravity"
     transport: str = Field(default="sdk")  # claude only: "sdk" | "subprocess"
     transport_adapter: str = Field(default=_DEFAULT_TRANSPORT_ADAPTER)
     skip_permissions: bool = Field(
@@ -1806,10 +1837,37 @@ class SkuldSettings(BaseSettings):
     # Native-session recovery restores the durable transcript before the CLI
     # starts, so reconnect snapshots include the imported conversation prefix.
     history_hydration_enabled: bool = Field(default=True)
-    history_hydration_timeout_seconds: float = Field(default=30.0, gt=0)
+    history_hydration_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "Seconds one durable-history read on restart may take, all its pages together "
+            "(the log head, each state read and the conversation fold are timed "
+            "separately). The only time limit on these reads: the Forge client's own "
+            "request timeout does not apply to them. Bounded by how long a restart may "
+            "wait before the harness starts; a hit raises, is counted on ravn.cap.hits "
+            "and names this knob."
+        ),
+    )
     history_hydration_page_size: int = Field(default=1000, ge=1, le=5000)
-    history_hydration_max_frames: int = Field(default=100_000, ge=1)
-    history_hydration_max_bytes: int = Field(default=64 * 1024 * 1024, gt=0)
+    history_hydration_max_frames: int = Field(
+        default=100_000,
+        ge=1,
+        description=(
+            "Frames one durable-history read on restart may hold in memory (the state "
+            "read and the conversation fold are counted separately). Bounded by the "
+            "broker's memory; a hit raises, is counted on ravn.cap.hits and names this knob."
+        ),
+    )
+    history_hydration_max_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        gt=0,
+        description=(
+            "Bytes one durable-history read on restart may download (the state read and "
+            "the conversation fold are counted separately). Bounded by the broker's "
+            "memory; a hit raises, is counted on ravn.cap.hits and names this knob."
+        ),
+    )
     # Leave room below clients with a 1 MiB WebSocket receive limit. Large
     # reconnect histories use the existing lazy tool-result preview contract.
     conversation_snapshot_max_bytes: int = Field(default=900 * 1024, gt=0)
@@ -1835,6 +1893,16 @@ class SkuldSettings(BaseSettings):
         default="",
         validation_alias=AliasChoices("muse_bin", "SKULD__MUSE_BIN", "MUSE_BIN"),
         description="Muse executable override; empty resolves muse on PATH.",
+    )
+    grok_bin: str = Field(
+        default="",
+        validation_alias=AliasChoices("grok_bin", "SKULD__GROK_BIN", "GROK_BIN"),
+        description="Grok CLI executable override; empty resolves grok on PATH.",
+    )
+    agy_bin: str = Field(
+        default="",
+        validation_alias=AliasChoices("agy_bin", "SKULD__AGY_BIN"),
+        description="Antigravity CLI (agy) executable override; empty resolves agy on PATH.",
     )
     tmux_question_transcript_max_bytes: int = Field(
         default=1048576,
@@ -1925,6 +1993,15 @@ class SkuldSettings(BaseSettings):
         ),
     )
     codex_receive_max_bytes: int = Field(default=16 * 1024 * 1024, ge=1024)
+    claude_sdk_max_message_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        ge=1024 * 1024,
+        description=(
+            "Largest single message the Claude SDK transport reads from Claude's output. "
+            "A Read of a screenshot carries the image in one message; past this limit the "
+            "transport reports the lost stream and restarts Claude on the next message."
+        ),
+    )
     # Unified internal-visibility default for a freshly-connected live channel
     # (SRD FR-7 / INV-10). The read paths thread the SAME configured default
     # (``ReplayConfig.default_show_internal`` in volundr); a live ``WebSocketChannel``
@@ -1944,14 +2021,18 @@ class SkuldSettings(BaseSettings):
         ),
     )
     max_presented_file_bytes: int = Field(
-        default=52_428_800,
-        gt=0,
+        default=0,
+        ge=0,
         validation_alias=AliasChoices(
             "max_presented_file_bytes",
             "SKULD__MAX_PRESENTED_FILE_BYTES",
             "MAX_PRESENTED_FILE_BYTES",
         ),
-        description="Maximum size of a file staged by the present-file endpoint.",
+        description=(
+            "Largest file the present-file endpoint stages, or 0 for no limit (the default). "
+            "A file over a cap set here fails present-file with HTTP 413 naming this setting; "
+            "keep it matching Forge's presented_files.max_bytes."
+        ),
     )
     effort_control_timeout_s: float = Field(
         default=15.0,
@@ -1968,8 +2049,28 @@ class SkuldSettings(BaseSettings):
             "switch then times out (effort_control_timeout_s) and is cancelled."
         ),
     )
-    acp_prompt_timeout_s: float = Field(default=300.0)  # ACP/MSP (Grok Build, Muse) turn timeout
+    mcp_reconnect_timeout_s: float = Field(
+        default=120.0,
+        gt=0,
+        description=(
+            "Time allowed for the engine to answer the reconnect of one MCP server (Claude "
+            "Code dials it, lists its tools and may retry). A server with no answer by then "
+            "is reported failed, naming this setting, and counted as a cap hit."
+        ),
+    )
+    acp_prompt_timeout_s: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            "Grok Build and Antigravity (ACP): how long a turn may go with no message from "
+            "the agent before it is cancelled; any streamed update restarts the wait, so a "
+            "turn that keeps working is never cut off. A hit ends the turn with an error "
+            "naming this setting and is counted as a cap hit. Muse (MSP) still applies it "
+            "to the whole turn."
+        ),
+    )
     mcp_servers: list[dict[str, Any]] = Field(default_factory=list)
+    programs: ProgramsConfig = Field(default_factory=ProgramsConfig)
     forge_mcp: ForgeMcpConfig = Field(default_factory=ForgeMcpConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     voice_channel: VoiceConfig = Field(default_factory=VoiceConfig)
@@ -2015,6 +2116,9 @@ class SkuldSettings(BaseSettings):
             return self
         if self.cli_type == "muse":
             self.transport_adapter = "skuld.transports.muse.MuseMSPTransport"
+            return self
+        if self.cli_type == "antigravity":
+            self.transport_adapter = "skuld.transports.antigravity.AntigravityACPTransport"
             return self
 
         if self.transport == "subprocess":
@@ -2135,6 +2239,13 @@ class SkuldSettings(BaseSettings):
         if self.home_dir or self.persistent_home_path:
             return False
         return Path(self.home_path).parent == Path(self.workspace_path).parent
+
+    @property
+    def programs_path(self) -> str:
+        """Where the programs of the session's MCP servers are installed."""
+        if self.programs.cache_dir:
+            return self.programs.cache_dir
+        return f"{self.home_path}/{PROGRAM_CACHE}"
 
     @property
     def presented_files_path(self) -> str:

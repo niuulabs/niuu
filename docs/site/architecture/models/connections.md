@@ -27,7 +27,7 @@ sequenceDiagram
     participant W as Login worker<br/>(Job / container)
     participant S as Credential store
     participant K as Session (session gateway)
-    U->>F: POST /api/v1/integrations/enrollments (claude-code, codex, grok-build)
+    U->>F: POST /api/v1/integrations/enrollments (claude-code, codex, grok-build, antigravity)
     F->>W: run the vendor CLI login
     W-->>U: URL / device code
     U->>W: sign in at the vendor
@@ -50,6 +50,7 @@ sequenceDiagram
 | `openai` | API key, probed | `OPENAI_API_KEY` |
 | `grok-build` | Device code (`grok_device`) | File `~/.grok/auth.json` |
 | `xai` | API key, probed | `XAI_API_KEY` |
+| `antigravity` | Browser login (`antigravity_login`) | File `~/.gemini/antigravity-cli/antigravity-oauth-token` |
 | `deepseek` | API key, probed | `DEEPSEEK_API_KEY` |
 | `meta` | API key | `META_API_KEY` |
 | `model-server` | None (registered from Settings → Runtime) | `SKULD__MODEL_GATEWAY__URL` and `__TOKEN` from the Connection's config |
@@ -66,7 +67,7 @@ not code.
 | Login | A runner starts the vendor's CLI login with a memory-backed home and no platform environment |
 | Code | Device flows show a code; browser flows may need `POST …/enrollments/{id}/code` |
 | Store | Forge reads the credential, writes it to the credential store and creates the Connection |
-| Expiry | Claude and Grok tokens cannot be refreshed; the worker reports when they run out and the wizard asks for a new sign-in |
+| Expiry | Claude and Grok tokens cannot be refreshed; the worker reports when they run out and the wizard asks for a new sign-in. Google's token file carries a refresh token and has no fixed expiry |
 
 | Runner | Used by |
 |---|---|

@@ -84,6 +84,9 @@ class FakeSecretClient(ForgeClient):
     async def list_sessions(self, params):
         raise AssertionError("not exercised")
 
+    async def list_machines(self):
+        raise NotImplementedError
+
     async def get_session(self, session_id, *, instance_id):
         raise AssertionError("not exercised")
 
@@ -117,6 +120,12 @@ class FakeSecretClient(ForgeClient):
         raise AssertionError("not exercised")
 
     async def stop_session(self, session_id, *, instance_id):
+        raise AssertionError("not exercised")
+
+    async def resize_session(self, session_id, body, *, instance_id):
+        raise AssertionError("not exercised")
+
+    async def reconnect_mcp(self, session_id, servers, *, instance_id):
         raise AssertionError("not exercised")
 
     async def submit_notification(self, session_id, draft, *, idempotency_key, instance_id):

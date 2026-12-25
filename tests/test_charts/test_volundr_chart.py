@@ -101,6 +101,25 @@ class TestValuesDefaults:
         skuld = values_yaml["sessionDefinitions"]["skuldClaude"]
         assert "session" in skuld["labels"]
 
+    def test_agent_session_definitions_give_skuld_the_memory(self, values_yaml):
+        """The agent CLI and everything it runs live in the Skuld container.
+
+        skuldClaudeInteractive became the default definition while still at 1Gi, and its
+        sessions were OOM-killed mid-turn (2026-11-28) with an idle 4Gi devrunner beside them.
+        """
+        skuld_chart = yaml.safe_load((CHART_DIR.parent / "skuld" / "values.yaml").read_text())
+        terminal = skuld_chart["localServices"]["devrunner"]["resources"]["limits"]
+        assert terminal == {"memory": "512Mi", "cpu": "500m"}
+        agents = {
+            name: definition
+            for name, definition in values_yaml["sessionDefinitions"].items()
+            if isinstance(definition, dict) and definition.get("helm", {}).get("chart") == "skuld"
+        }
+        assert {"skuldClaude", "skuldClaudeInteractive", "skuldCodex"} <= agents.keys()
+        for name, definition in agents.items():
+            limits = definition["defaults"]["resources"]["limits"]
+            assert limits == {"memory": "4Gi", "cpu": "2"}, name
+
     def test_skuld_claude_interactive_session_definition_enabled(self, values_yaml):
         """Test skuld-claude-interactive session definition is enabled."""
         skuld = values_yaml["sessionDefinitions"]["skuldClaudeInteractive"]
@@ -534,6 +553,26 @@ class TestRbacTemplate:
         for cluster_role in cluster_roles:
             assert self._secret_verbs(cluster_role) == []
 
+    def test_roles_let_forge_resize_a_session_pod_in_place_and_nothing_wider(self):
+        """PATCH /sessions/{id}/resources patches pods/resize, and reads the container's use
+        from the metrics API before a decrease: those verbs, in the Role and the ClusterRole."""
+        documents = self._render_rbac()
+        roles = [doc for doc in documents if doc.get("kind") in ("Role", "ClusterRole")]
+        granting = [
+            doc
+            for doc in roles
+            if any(
+                rule["resources"] == ["pods/resize"] and rule["verbs"] == ["patch"]
+                for rule in doc.get("rules", [])
+            )
+        ]
+        assert {doc["kind"] for doc in granting} == {"Role", "ClusterRole"}
+        for doc in granting:
+            metrics = [r for r in doc["rules"] if r.get("apiGroups") == ["metrics.k8s.io"]]
+            assert metrics == [
+                {"apiGroups": ["metrics.k8s.io"], "resources": ["pods"], "verbs": ["get"]}
+            ]
+
     def test_namespaced_role_grants_secret_writes_for_execution_credentials(self):
         documents = self._render_rbac("--set", "workflowExecutionCredentials.enabled=true")
         role = next(
@@ -757,6 +796,88 @@ class TestConfigMapTemplate:
         assert configured.a2a_public_base_url == "https://guild.example"
         assert configured.a2a_reply_timeout_seconds == 20
 
+    def test_an_operator_defined_sign_in_keeps_every_field(self):
+        """A subscription sign-in defined in values must reach Forge whole, or it has none."""
+        from volundr.config import IntegrationDefinitionConfig
+
+        definition = {
+            "slug": "antigravity",
+            "name": "Google Gemini (Antigravity)",
+            "integration_type": "ai_provider",
+            "auth_type": "browser_login",
+            "model_vendor": "google",
+            "credential_enrollment": {
+                "method": "antigravity_login",
+                "credential_field": "antigravity-oauth-token",
+                "default_credential_name": "antigravity-credentials",
+            },
+            "file_mounts": {
+                "/home/skuld/.gemini/antigravity-cli/antigravity-oauth-token": (
+                    "antigravity-oauth-token"
+                )
+            },
+            "env_from_config": {"GOOGLE_CLOUD_PROJECT": "project"},
+            "key_probe": {"url": "https://example.test/models", "auth": "bearer"},
+        }
+        result = subprocess.run(
+            ["helm", "template", "test", str(CHART_DIR), *BIFROST_URL]
+            + ["--set-json", f"integrations.definitions={json.dumps([definition])}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        documents = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+        configmap = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "ConfigMap"
+            and doc.get("metadata", {}).get("name") == "test-volundr"
+        )
+        rendered = yaml.safe_load(configmap["data"]["config.yaml"])["integrations"]["definitions"]
+
+        parsed = IntegrationDefinitionConfig.model_validate(rendered[0])
+        assert parsed.auth_type == "browser_login"
+        assert parsed.model_vendor == "google"
+        assert parsed.credential_enrollment == definition["credential_enrollment"]
+        assert parsed.file_mounts == definition["file_mounts"]
+        assert parsed.env_from_config == definition["env_from_config"]
+        assert parsed.key_probe == definition["key_probe"]
+
+    def test_the_mcp_server_catalogue_renders_into_config(self):
+        from volundr.config import MCPServerEntry
+
+        catalogue = [
+            {
+                "name": "solidcraft",
+                "args": ["mcp", "--headless"],
+                "program": {
+                    "version": "0.46.0",
+                    "platforms": {
+                        "linux-x86_64": {
+                            "url": "https://downloads.example/solidcraft.tar.gz",
+                            "sha256": "0" * 64,
+                            "command": "bin/solidcraft-cli",
+                        }
+                    },
+                },
+            }
+        ]
+        result = subprocess.run(
+            ["helm", "template", "test", str(CHART_DIR), *BIFROST_URL]
+            + ["--set-json", f"mcpServers={json.dumps(catalogue)}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        configmap = next(
+            doc
+            for doc in yaml.safe_load_all(result.stdout)
+            if doc and doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == "test-volundr"
+        )
+        rendered = yaml.safe_load(configmap["data"]["config.yaml"])["mcp_servers"]
+        assert rendered == catalogue
+        assert MCPServerEntry.model_validate(rendered[0]).program.version == "0.46.0"
+
     def test_artifact_and_presented_file_sections_render_into_config(self):
         from volundr.config import ArtifactsConfig, HostIdentityConfig, PresentedFilesConfig
 
@@ -792,7 +913,7 @@ class TestConfigMapTemplate:
         files = PresentedFilesConfig.model_validate(config["presented_files"])
         assert files.enabled and files.public_base_url == "https://forge.example.com"
         assert files.public_access.value == "authenticated"
-        assert files.max_total_bytes == 5368709120 and files.max_bytes == 52428800
+        assert files.max_total_bytes == 5368709120 and files.max_bytes == 0
         assert files.store == {
             "adapter": "volundr.adapters.outbound.postgres_presented_files."
             "PostgresPresentedFileStore",
@@ -1899,6 +2020,41 @@ class TestStorageContributorHomePlacement:
         assert kwargs["home_colocate"] is True
         assert kwargs["home_excluded_workload_types"] == ["batch"]
 
+    def test_the_adapters_home_access_mode_decides_colocation(self):
+        # storage.home is the chart's own claim; user homes follow the adapter.
+        shared = self._storage_kwargs(
+            "--set",
+            "storage.home.accessMode=ReadWriteOnce",
+            "--set",
+            "storageAdapter.kwargs.home_access_mode=ReadWriteMany",
+        )
+        assert shared["home_colocate"] is False
+        pinned = self._storage_kwargs(
+            "--set",
+            "storageAdapter.kwargs.home_access_mode=ReadWriteOnce",
+        )
+        assert pinned["home_colocate"] is True
+
+    def test_scratch_volume_defaults_to_home_and_follows_storage(self):
+        assert self._storage_kwargs()["scratch_volume"] == "home"
+        kwargs = self._storage_kwargs("--set", "storage.scratchVolume=workspace")
+        assert kwargs["scratch_volume"] == "workspace"
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is required")
+class TestWorkspaceRetentionConfig:
+    def test_off_unless_configured(self):
+        assert "workspace_retention" not in _rendered_configmap()
+
+    def test_configured_retention_reaches_the_config(self):
+        config = _rendered_configmap(
+            "--set",
+            "config.workspaceRetention.enabled=true",
+            "--set",
+            "config.workspaceRetention.stopped_for_days=30",
+        )
+        assert config["workspace_retention"] == {"enabled": True, "stopped_for_days": 30}
+
 
 def _rendered_volundr_deployment(*extra_args: str) -> dict:
     command = ["helm", "template", "test", str(CHART_DIR), *BIFROST_URL, *extra_args]
@@ -2746,6 +2902,25 @@ class TestSessionVoice:
             *_voice_args("voice.enabled=true", "voice.defaultPersona=lexi"), *WORKLOAD_SIGNING_KEY
         )
         assert "voice.enabled needs voice.providers" in stderr
+
+
+def _web_next_services(*extra_args: str) -> dict:
+    command = ["helm", "template", "test", str(CHART_DIR), *BIFROST_URL]
+    command += ["--set", "webNext.enabled=true", *extra_args]
+    docs = list(yaml.safe_load_all(subprocess.check_output(command)))
+    config = next(d for d in docs if d and "config.live.json" in d.get("data", {}))["data"]
+    live = json.loads(config["config.live.json"])["services"]
+    assert json.loads(config["config.json"])["services"] == live
+    return live
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is required")
+def test_a_host_without_ting_says_so_in_its_web_config():
+    services = _web_next_services("--set", "webNext.config.services.ting.enabled=false")
+
+    assert services["ting"]["enabled"] is False
+    assert "enabled" not in services["forge"]
+    assert "enabled" not in _web_next_services()["ting"]
 
 
 def test_claude_code_interactive_is_the_chart_default():

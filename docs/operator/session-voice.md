@@ -77,9 +77,18 @@ run arbitrary code, so only Forge holds the key and only short-lived secrets lea
    rest of a session's persona is the coding agent's instructions, and the voice model
    must not take them as its own. Put the voice's personality in `voice.style`.
 
-3. **Each owner stores their provider key** as a user credential in Forge's credential
-   store, under the name and field the provider is configured with (the default field is
-   `api_key`):
+3. **Each owner has a key for each provider.** Forge reads, in this order:
+
+   1. the owner's user credential named by the provider's `credential_name`, field
+      `credential_key` (default `api_key`);
+   2. otherwise the owner's own enabled AI provider connection for that provider (an
+      xAI or OpenAI connection made under Integrations, the one coding sessions already
+      use), from that connection's own credential, same field. Only personal connections
+      count, never a team's; a connection signed in with a device (no API key) is
+      skipped.
+
+   So an owner whose xAI connection works for sessions needs nothing more. A missing key
+   is an error naming each place Forge checked. To store the key by name instead:
 
    ```http
    POST /api/v1/credentials/user

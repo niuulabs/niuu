@@ -1434,7 +1434,7 @@ class TestPersonaPassedToSpawnRequest:
         await asyncio.sleep(0)
 
         assert len(volundr.spawned) == 1
-        assert volundr.spawned[0].profile == "code-reviewer"
+        assert volundr.spawned[0].persona == "code-reviewer"
 
         await adapter.stop()
 
@@ -1514,7 +1514,7 @@ class TestPersonaPassedToSpawnRequest:
         await adapter_obj._spawn_run(volundr, saga, phase, run, tpl_run)
 
         assert len(volundr.spawned) == 1
-        assert volundr.spawned[0].profile is None
+        assert volundr.spawned[0].persona is None
 
 
 # ---------------------------------------------------------------------------

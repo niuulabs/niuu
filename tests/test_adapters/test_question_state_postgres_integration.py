@@ -1,4 +1,4 @@
-"""Real PostgreSQL checks for question state (LEX-1932): migration 000123 through the
+"""Real PostgreSQL checks for question state (LEX-1932): migration 000129 through the
 production startup runner, and what only separate connections can show (two devices
 answering at once).
 
@@ -77,7 +77,7 @@ async def _claim(repo, question, device_id, request_id):
 
 async def test_the_startup_runner_applies_the_migration_once(pool):
     files = ordered_migration_files(MIGRATIONS)
-    assert "000123_forge_question_states.up.sql" in [path.name for path in files]
+    assert "000129_forge_question_states.up.sql" in [path.name for path in files]
     async with pool.acquire() as conn:
         await apply_startup_migrations(conn, files)
         tables = {

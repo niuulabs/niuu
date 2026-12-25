@@ -42,6 +42,7 @@ class FakeKubernetes:
         self.services: dict[str, int] = {}
         self.release_creates = 0
         self.secret_creates = 0
+        self.patches: list[list[dict[str, Any]]] = []
         self.fail_with: Exception | None = None
 
     # CustomObjectsApi
@@ -56,6 +57,23 @@ class FakeKubernetes:
         created["metadata"]["generation"] = 1
         self.releases[name] = created
         return copy.deepcopy(created)
+
+    async def patch_namespaced_custom_object(
+        self, group, version, namespace, plural, name, body, _content_type
+    ):
+        self._maybe_fail()
+        assert _content_type == "application/json-patch+json"
+        self.patches.append(copy.deepcopy(body))
+        release = self.releases[name]
+        for operation in body:
+            *parents, leaf = operation["path"].strip("/").split("/")
+            node = release
+            for part in parents:
+                node = node[part]
+            assert operation["op"] == "add" or leaf in node
+            node[leaf] = copy.deepcopy(operation["value"])
+        release["metadata"]["generation"] += 1
+        return copy.deepcopy(release)
 
     async def get_namespaced_custom_object(self, group, version, namespace, plural, name):
         self._maybe_fail()
@@ -343,6 +361,76 @@ class TestValuesAndListing:
         del kube.releases[NAME]["metadata"]["annotations"]["niuu.world/tenant-id"]
         with pytest.raises(MemoryProvisioningError, match="not made by the gateway"):
             await target.memory_systems()
+
+
+class TestUpgrade:
+    async def _provisioned(self, kube, **kwargs) -> None:
+        await _target(kube, **kwargs).provision_memory_system(TENANT)
+        kube.install()
+
+    def _upgraded_target(self, kube) -> FluxKnowledgeDeploymentAdapter:
+        target = _target(kube)
+        target.versions = {"gbrain": "2.0.0-dev.700"}
+        target.images = {"gbrain": "ghcr.io/niuulabs/gbrain:dev-new"}
+        return target
+
+    async def test_an_existing_brain_gets_the_configured_version_and_values(self, kube) -> None:
+        await self._provisioned(kube, memory_values={"resources": {"a": 1}})
+        target = self._upgraded_target(kube)
+
+        assert await target.upgrade_memory_systems() == [NAME]
+
+        spec = kube.releases[NAME]["spec"]
+        assert spec["chart"]["spec"]["version"] == "2.0.0-dev.700"
+        assert spec["values"]["image"] == {
+            "repository": "ghcr.io/niuulabs/gbrain",
+            "tag": "dev-new",
+        }
+        assert "resources" not in spec["values"]  # no longer configured
+        assert spec["values"]["niuu"]["tenantId"] == TENANT
+        assert (await target.memory_system(TENANT)).phase is MemorySystemPhase.PREPARING
+
+    async def test_a_current_brain_is_not_touched(self, kube) -> None:
+        await self._provisioned(kube)
+        assert await _target(kube).upgrade_memory_systems() == []
+        assert kube.patches == []
+
+    async def test_a_moved_chart_source_is_followed(self, kube) -> None:
+        await self._provisioned(kube)
+        target = _target(kube)
+        target._source_ref_name = "mirror"
+        assert await target.upgrade_memory_systems() == [NAME]
+        assert kube.releases[NAME]["spec"]["chart"]["spec"]["sourceRef"]["name"] == "mirror"
+
+    async def test_a_suspended_brain_is_left_and_logged(self, kube, caplog) -> None:
+        await self._provisioned(kube)
+        kube.releases[NAME]["spec"]["suspend"] = True
+
+        assert await self._upgraded_target(kube).upgrade_memory_systems() == []
+
+        assert kube.patches == []
+        assert "suspended" in caplog.text
+
+    async def test_kubernetes_refusing_the_patch_raises(self, kube) -> None:
+        await self._provisioned(kube)
+
+        async def refuse(*args, **kwargs):
+            raise ApiException(status=403, reason="Forbidden")
+
+        kube.patch_namespaced_custom_object = refuse
+        with pytest.raises(MemoryProvisioningError, match="Forbidden"):
+            await self._upgraded_target(kube).upgrade_memory_systems()
+
+    async def test_without_brains_nothing_is_needed(self, kube) -> None:
+        target = FluxKnowledgeDeploymentAdapter(
+            namespace=NS, source_name="niuu", chart_versions={}, images={}
+        )
+
+        async def api():
+            return kube
+
+        target._get_api = api
+        assert await target.upgrade_memory_systems() == []
 
 
 @pytest.mark.parametrize(

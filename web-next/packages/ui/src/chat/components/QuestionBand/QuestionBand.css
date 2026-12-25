@@ -44,6 +44,14 @@
   color: var(--color-accent-amber);
   font-size: var(--text-sm);
   font-weight: 600;
+  /* While the choices scroll inside the question list, what this is stays on screen. */
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: calc(-1 * var(--space-3)) calc(-1 * var(--space-4)) 0;
+  padding: var(--space-3) var(--space-4) var(--space-1);
+  border-radius: 18px 18px 0 0;
+  background: color-mix(in srgb, var(--color-accent-amber) 8%, var(--color-bg-secondary));
 }
 
 .niuu-question-band__icon {
@@ -56,6 +64,21 @@
   color: var(--color-text-muted);
   font-weight: 400;
   font-variant-numeric: tabular-nums;
+  /* One line, so a phone's narrow band keeps its height for the choices: the waiting time gives
+     way first, the title stays whole. */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.niuu-question-band__title {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.niuu-question-band__head .niuu-question-band__ghost {
+  white-space: nowrap;
 }
 
 .niuu-question-band__head .niuu-question-band__ghost {
@@ -233,6 +256,14 @@
   align-items: center;
   justify-content: flex-end;
   gap: var(--space-2);
+  /* The answer is always one tap away, however long the choices. */
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin: 0 calc(-1 * var(--space-4)) calc(-1 * var(--space-3));
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  border-radius: 0 0 18px 18px;
+  background: color-mix(in srgb, var(--color-accent-amber) 2%, var(--color-bg-secondary));
 }
 
 .niuu-question-band__ghost,

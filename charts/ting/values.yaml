@@ -624,6 +624,9 @@ sharedIntegrations:
   baseUrl: ""
   # -- HTTP timeout for shared integration requests
   timeoutSeconds: 30.0
+  # -- Class paths of external tracker and channel adapters Ting may load for a
+  # connection, besides the ones the platform ships. Any other class is refused.
+  adapters: []
 
 auth:
   adapter: identity.adapters.identity.EnvoyHeaderAuthenticationAdapter

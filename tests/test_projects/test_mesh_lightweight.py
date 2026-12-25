@@ -1,6 +1,7 @@
 """The Guild facade carries lightweight projects to whichever host runs the session."""
 
 import json
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -8,6 +9,8 @@ import respx
 
 from tests.test_niuu.test_rest_volundr import _headers
 from tests.test_projects.test_mesh import client
+from volundr.domain.projects import SessionReference
+from volundr.domain.services.projects import ProjectService
 
 THOR = "http://thor.test/api/v1/forge"
 SPARK = "http://spark.test/api/v1/forge"
@@ -29,6 +32,10 @@ def project(project_id, **fields):
     }
 
 
+def target_names_itself(name="spark-native"):
+    respx.get(f"{SPARK}/feature-flags").respond(200, json={"project_instance_id": name})
+
+
 def launch_body(project_id, parent_instance="thor"):
     return {
         "name": "garden-worker",
@@ -43,6 +50,7 @@ def launch_body(project_id, parent_instance="thor"):
 
 @respx.mock
 def test_launch_on_another_host_replicates_a_repository_less_project():
+    target_names_itself()
     project_id = uuid4()
     home = project(project_id)
     spark_copy = respx.get(f"{SPARK}/projects/{project_id}")
@@ -52,12 +60,15 @@ def test_launch_on_another_host_replicates_a_repository_less_project():
     ]
     respx.get(f"{THOR}/projects/{project_id}").respond(200, json=home)
     register = respx.post(f"{SPARK}/projects").respond(201, json=home)
+    copied = respx.post(f"{SPARK}/projects/{project_id}/team/refresh")
+    copied.respond(200, json={"state": "updated", "version": 1})
     respx.get(f"{THOR}/feature-flags").respond(200, json={"project_instance_id": "thor-native"})
     created = respx.post(f"{SPARK}/sessions").respond(201, json={"id": str(uuid4())})
     response = client().post(
         "/api/v1/forge/sessions", json=launch_body(project_id), headers=_headers()
     )
     assert response.status_code == 201, response.text
+    assert copied.called
     replica = json.loads(register.calls[0].request.content)
     assert replica == {
         "id": str(project_id),
@@ -75,6 +86,7 @@ def test_launch_on_another_host_replicates_a_repository_less_project():
 
 @respx.mock
 def test_launch_refreshes_a_stale_replica_from_its_home():
+    target_names_itself()
     project_id = uuid4()
     respx.get(f"{THOR}/projects/{project_id}").respond(
         200, json=project(project_id, brief="Grow basil.", name="Herbs")
@@ -98,6 +110,7 @@ def test_launch_refreshes_a_stale_replica_from_its_home():
 
 @respx.mock
 def test_old_host_without_lightweight_projects_is_reported_before_launch():
+    target_names_itself()
     project_id = uuid4()
     respx.get(f"{SPARK}/projects/{project_id}").respond(404)
     respx.get(f"{THOR}/projects/{project_id}").respond(200, json=project(project_id))
@@ -113,6 +126,7 @@ def test_old_host_without_lightweight_projects_is_reported_before_launch():
 
 @respx.mock
 def test_old_host_gets_the_version_1_shape_for_a_repository_project():
+    target_names_itself()
     project_id = uuid4()
     repo = "https://github.com/xteo/garden"
     respx.get(f"{SPARK}/projects/{project_id}").side_effect = [
@@ -121,6 +135,9 @@ def test_old_host_gets_the_version_1_shape_for_a_repository_project():
     ]
     respx.get(f"{THOR}/projects/{project_id}").respond(200, json=project(project_id, repo_url=repo))
     register = respx.post(f"{SPARK}/projects")
+    respx.post(f"{SPARK}/projects/{project_id}/team/refresh").respond(
+        404, json={"detail": "Not Found"}
+    )
     register.side_effect = [httpx.Response(422), httpx.Response(201, json={})]
     respx.get(f"{THOR}/feature-flags").respond(200, json={"project_instance_id": "thor"})
     respx.post(f"{SPARK}/sessions").respond(201, json={"id": str(uuid4())})
@@ -178,3 +195,65 @@ def test_assignment_forwards_role_parent_and_detach():
     assignment.respond(422, json={"detail": "extra fields"})
     response = client().put(path, json=body, headers=_headers())
     assert response.status_code == 501 and "Update" in response.json()["detail"]
+
+
+def _two_forges(project_id, thor_name: str, spark_name: str):
+    """Thor holds the parent; spark is asked to launch the worker and judges the link
+    with the real ``ProjectService``, as a Forge does."""
+    sessions = AsyncMock()
+    sessions.get_session.return_value = None  # spark does not hold thor's session
+    spark_projects = ProjectService(
+        None, None, sessions, instance_id=spark_name, members=None, users=None
+    )
+
+    async def launch(request: httpx.Request) -> httpx.Response:
+        parent = json.loads(request.content)["coordination"]["parent"]
+        try:
+            await spark_projects.validate_reference(SessionReference(**parent), project_id, None)
+        except ValueError as exc:
+            return httpx.Response(422, json={"detail": str(exc)})
+        return httpx.Response(201, json={"id": str(uuid4())})
+
+    respx.get(f"{SPARK}/projects/{project_id}").respond(200, json=project(project_id))
+    respx.get(f"{THOR}/feature-flags").respond(200, json={"project_instance_id": thor_name})
+    respx.get(f"{SPARK}/feature-flags").respond(200, json={"project_instance_id": spark_name})
+    return respx.post(f"{SPARK}/sessions").mock(side_effect=launch)
+
+
+@respx.mock
+def test_launch_with_a_parent_on_another_host_is_a_link_not_a_local_parent():
+    project_id = uuid4()
+    created = _two_forges(project_id, "thor-guild-id", "127.0.0.1")
+    response = client().post(
+        "/api/v1/forge/sessions", json=launch_body(project_id), headers=_headers()
+    )
+    assert response.status_code == 201, response.text
+    forwarded = json.loads(created.calls[0].request.content)
+    assert forwarded["coordination"]["parent"]["instance_id"] == "thor-guild-id"
+
+
+@respx.mock
+def test_launch_refuses_a_parent_on_a_host_that_shares_the_targets_name():
+    project_id = uuid4()
+    created = _two_forges(project_id, "127.0.0.1", "127.0.0.1")
+    response = client().post(
+        "/api/v1/forge/sessions", json=launch_body(project_id), headers=_headers()
+    )
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "thor" in detail and "spark" in detail and "127.0.0.1" in detail
+    assert "projects.instance_id" in detail
+    assert not created.called
+
+
+@respx.mock
+def test_launch_with_a_parent_on_the_target_itself_takes_the_targets_name():
+    project_id = uuid4()
+    respx.get(f"{SPARK}/projects/{project_id}").respond(200, json=project(project_id))
+    respx.get(f"{SPARK}/feature-flags").respond(200, json={"project_instance_id": "127.0.0.1"})
+    created = respx.post(f"{SPARK}/sessions").respond(201, json={"id": str(uuid4())})
+    body = launch_body(project_id, parent_instance="spark")
+    response = client().post("/api/v1/forge/sessions", json=body, headers=_headers())
+    assert response.status_code == 201, response.text
+    forwarded = json.loads(created.calls[0].request.content)
+    assert forwarded["coordination"]["parent"]["instance_id"] == "127.0.0.1"

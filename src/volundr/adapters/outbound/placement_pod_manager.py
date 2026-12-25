@@ -17,11 +17,13 @@ from niuu.ports.session_proxy import SessionProxyTarget
 from volundr.domain.execution_catalog import ResolvedExecutionPlan
 from volundr.domain.models import Session, SessionSpec, SessionStatus
 from volundr.domain.ports import HostedMemberSource, PodManager, PodStartResult, SessionCapacity
+from volundr.domain.session_resize import ResizeRequest, ResizeResult
 from volundr.domain.session_runtimes import (
     HOST_SELECTOR_KEY,
     RUNTIME_GRANTS_KEY,
     SessionRuntimeOffer,
 )
+from volundr.domain.session_size import SlotSize
 from volundr.domain.session_startup import StartupStage
 
 #: The workload_config key the session service pins a pool execution under.
@@ -34,6 +36,8 @@ _POOL_REQUEST_KEYS = ("execution_profile", "compute_profile", RUNTIME_GRANTS_KEY
 
 class PlacementPodManager(PodManager):
     """Route sessions between a local pod manager and a compute pool's pod manager."""
+
+    places_on_hosts = True
 
     def __init__(self, *, local: PodManager, pool: PodManager, **_extra: object) -> None:
         if not isinstance(local, PodManager) or not isinstance(pool, PodManager):
@@ -175,6 +179,9 @@ class PlacementPodManager(PodManager):
     async def broker_target(self, session: Session) -> SessionProxyTarget | None:
         return await self._for(session).broker_target(session)
 
+    async def server_broker_target(self, session: Session) -> SessionProxyTarget | None:
+        return await self._for(session).server_broker_target(session)
+
     async def session_proxy_target(self, session: Session) -> SessionProxyTarget | None:
         child = self._for(session)
         resolve = getattr(child, "session_proxy_target", None)
@@ -190,6 +197,17 @@ class PlacementPodManager(PodManager):
 
     async def destroy(self, session: Session) -> bool:
         return await self._for(session).destroy(session)
+
+    def configure_hosts(self, hosts) -> None:
+        self._pool.configure_hosts(hosts)
+
+    async def slot_sizes(self, session: Session | None = None) -> list[SlotSize]:
+        if session is None:
+            return await self._pool.slot_sizes()
+        return await self._for(session).slot_sizes(session)
+
+    async def resize(self, session: Session, request: ResizeRequest) -> ResizeResult:
+        return await self._for(session).resize(session, request)
 
     async def restart_hosted_member(self, member: Session) -> bool:
         return await self._for(member).restart_hosted_member(member)

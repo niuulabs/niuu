@@ -57,6 +57,7 @@ from skuld.event_log import FORGE_SESSIONS_PATH
 from skuld.file_routes import register_file_routes
 from skuld.forge_mcp.routes import register_forge_mcp_routes
 from skuld.harness_control import HarnessControl, HarnessControlError
+from skuld.mcp_reconnect import McpReconnectError, McpReconnector
 from skuld.memory_mcp.routes import register_memory_mcp_routes
 from skuld.native_question_index import NativeTranscriptUnavailableError
 from skuld.path_security import (
@@ -77,7 +78,6 @@ from skuld.presented_durable import (
 from skuld.preview import PreviewMiddleware
 from skuld.question_reconcile import RECONCILE_OWNER, NativeQuestionsUnsupportedError
 from skuld.room_role_port import RoomRoleResolutionError
-from skuld.service_manager import ServiceCreateRequest, ServiceStatus
 from skuld.voice.channel import register_voice_routes
 from skuld.websocket_auth import author_from_headers
 from skuld.workflow_steps import WorkflowOfferRefusedError, WorkflowStepNotHostedError
@@ -100,6 +100,7 @@ class _BrokerProxy:
 
 broker = _BrokerProxy()
 harness_control = HarnessControl(lambda: _broker_getter())
+mcp_reconnector = McpReconnector()
 
 
 def bind_broker(getter: Callable[[], Any], log_buffer: deque[dict]) -> None:
@@ -297,9 +298,9 @@ async def _effective_room_role(request: Request) -> str | None:
       (niuu.session_proxy) resolves and stamps the header itself from
       session_participants grants, so trust it — a missing header means
       viewer, except a loopback caller carrying no x-forwarded-for (same-pod
-      tooling a reverse proxy could never present as: containers/skuld/svc,
-      tmux_interactive.py's present-file/hooks calls, Ravn/Ting service
-      clients dialing localhost).
+      tooling a reverse proxy could never present as: tmux_interactive.py's
+      present-file/hooks calls, Ravn/Ting service clients dialing
+      localhost).
     - "remote" (Kubernetes/OpenShell/VM pods deliberately opted in — see
       ``PodManagerConfig.room_role_source``): asks Forge for this caller's
       grant via ``broker._room_role_resolver``
@@ -319,11 +320,11 @@ async def _effective_room_role(request: Request) -> str | None:
         identity = _resolve_http_principal(request, cfg)
         if identity is None:
             # Same-pod tooling exception "proxy" mode already carries
-            # (containers/skuld/svc, hooks, present-file, in-pod Ravn/Ting
-            # service clients dialing localhost): a genuine loopback caller
-            # presenting no verified identity headers AND no x-forwarded-for
-            # cannot be a browser routed through the deployment's Gateway —
-            # only in-pod callers can present as loopback with no XFF.
+            # (hooks, present-file, in-pod Ravn/Ting service clients dialing
+            # localhost): a genuine loopback caller presenting no verified
+            # identity headers AND no x-forwarded-for cannot be a browser routed
+            # through the deployment's Gateway — only in-pod callers can present
+            # as loopback with no XFF.
             if _is_loopback_http_client(request) and not request.headers.get("x-forwarded-for"):
                 return "owner"
             return None
@@ -650,6 +651,10 @@ async def get_conversation_history(
             else None
         ),
     }
+    if broker._history_incomplete:
+        # A restart could not rebuild the conversation from the durable log; these turns
+        # are only what this process saw. Forge serves the durable history instead.
+        result["history_incomplete"] = True
     if history_protocol != 2:
         if cursor:
             raise HTTPException(400, "cursor requires history_protocol=2")
@@ -804,7 +809,8 @@ async def download_send_user_file(tool_use_id: str, file_uuid: str) -> FileRespo
         raise HTTPException(status_code=410, detail="file no longer available") from None
     if not resolved.is_file():
         raise HTTPException(status_code=410, detail="file no longer available")
-    if resolved.stat().st_size > broker._settings.max_presented_file_bytes:
+    cap = broker._settings.max_presented_file_bytes
+    if cap > 0 and resolved.stat().st_size > cap:
         raise HTTPException(status_code=413, detail="file exceeds max_presented_file_bytes")
 
     media_type = str(attachment.get("media_type") or "").strip()
@@ -940,78 +946,40 @@ async def send_slash_command(body: _SlashCommandRequest) -> dict[str, str]:
     return {"status": "sent", "command": name}
 
 
+class _McpReconnectRequest(BaseModel):
+    servers: list[str] | None = Field(
+        default=None, description="Servers to reconnect by name; every server when absent."
+    )
+
+
+@app.post("/api/mcp/reconnect")
+async def reconnect_mcp(body: _McpReconnectRequest) -> dict[str, Any]:
+    """Reconnect the session's MCP servers in place; one row per server, nothing silent.
+
+    Each row is ``{name, status, reason, checked_at, source}`` (see ``skuld.mcp_reconnect``).
+    """
+    try:
+        rows = await mcp_reconnector.reconnect(
+            broker._transport, broker._effective_mcp_servers(), body.servers
+        )
+    except McpReconnectError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"servers": rows}
+
+
+@app.get("/api/mcp/status")
+async def mcp_status() -> dict[str, Any]:
+    """The last state found per MCP server, with when and how; never a live reading."""
+    return {"servers": mcp_reconnector.status(broker._effective_mcp_servers())}
+
+
 @app.post("/api/claude/hooks", dependencies=_LOOPBACK_GUARD)
 async def receive_claude_hook(payload: dict[str, Any]) -> dict[str, bool]:
     """Receive Claude Code HTTP hook callbacks for interactive tmux sessions."""
     await broker.handle_claude_hook(payload)
     return {"ok": True}
-
-
-# --- Service Management API ---
-
-
-@app.post("/api/services", response_model=ServiceStatus)
-async def create_service(request: ServiceCreateRequest) -> ServiceStatus:
-    """Start a new local service."""
-    if not broker.service_manager:
-        raise HTTPException(status_code=503, detail="Service manager not initialized")
-    return await broker.service_manager.add_service(request)
-
-
-@app.get("/api/services", response_model=list[ServiceStatus])
-async def list_services() -> list[ServiceStatus]:
-    """List all local services."""
-    if not broker.service_manager:
-        raise HTTPException(status_code=503, detail="Service manager not initialized")
-    return await broker.service_manager.list_services()
-
-
-@app.get("/api/services/{name}", response_model=ServiceStatus)
-async def get_service(name: str) -> ServiceStatus:
-    """Get status of a specific service."""
-    if not broker.service_manager:
-        raise HTTPException(status_code=503, detail="Service manager not initialized")
-
-    result = await broker.service_manager.get_service(name)
-    if not result:
-        raise HTTPException(status_code=404, detail=f"Service '{name}' not found")
-    return result
-
-
-@app.delete("/api/services/{name}")
-async def delete_service(name: str) -> dict:
-    """Stop and remove a local service."""
-    if not broker.service_manager:
-        raise HTTPException(status_code=503, detail="Service manager not initialized")
-
-    removed = await broker.service_manager.remove_service(name)
-    if not removed:
-        raise HTTPException(status_code=404, detail=f"Service '{name}' not found")
-    return {"status": "removed", "name": name}
-
-
-@app.get("/api/services/{name}/logs")
-async def get_service_logs(name: str, lines: int = 100) -> dict:
-    """Get logs for a service."""
-    if not broker.service_manager:
-        raise HTTPException(status_code=503, detail="Service manager not initialized")
-
-    logs = await broker.service_manager.get_logs(name, lines=lines)
-    if logs is None:
-        raise HTTPException(status_code=404, detail=f"No logs found for service '{name}'")
-    return {"name": name, "lines": lines, "logs": logs}
-
-
-@app.post("/api/services/{name}/restart", response_model=ServiceStatus)
-async def restart_service(name: str) -> ServiceStatus:
-    """Restart a local service."""
-    if not broker.service_manager:
-        raise HTTPException(status_code=503, detail="Service manager not initialized")
-
-    result = await broker.service_manager.restart_service(name)
-    if not result:
-        raise HTTPException(status_code=404, detail=f"Service '{name}' not found")
-    return result
 
 
 register_file_routes(app, lambda: broker)
@@ -1260,7 +1228,8 @@ async def present_host_file(
     if not safe_source.is_file():
         raise HTTPException(400, "not a regular file")
     size = safe_source.stat().st_size
-    if size > broker._settings.max_presented_file_bytes:
+    cap = broker._settings.max_presented_file_bytes
+    if cap > 0 and size > cap:
         raise HTTPException(413, "file exceeds max_presented_file_bytes")
 
     file_id = "pf_" + uuid.uuid4().hex
@@ -1283,7 +1252,8 @@ async def present_host_file(
         # The pending record first, then the copy under a temporary name made visible
         # by one rename: a restart resumes every complete copy, never a partial one.
         write_pending_record(dest, name=name, mime=mime, artifact_key=artifact_key)
-        shutil.copyfile(safe_source, partial)
+        # Off the event loop: a large file's copy must not stall every other request.
+        await asyncio.to_thread(shutil.copyfile, safe_source, partial)
         os.replace(partial, dest)
     except (OSError, UnsafePathError) as exc:
         logger.error("present-file: staging copy failed: %s", exc)

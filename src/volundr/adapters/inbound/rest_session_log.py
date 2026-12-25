@@ -40,6 +40,7 @@ from niuu.domain.services.token_scope import (
     FORGE_SESSION_READ_SCOPE,
     require_scope,
 )
+from niuu.domain.transcript_rebuild import collapse_terminal_runs as collapse_terminal_runs_of
 from niuu.domain.transcript_reducer import is_per_connect_ephemeral, is_read_path_excluded
 from skuld.channels import filter_internal_blocks
 from volundr.adapters.inbound.forge_session_auth import require_bound_session
@@ -518,6 +519,37 @@ def create_session_log_router(
                 "participant replies exist only as seeds. Requires show_internal=true."
             ),
         ),
+        kind: list[str] = Query(
+            default=[],
+            description=(
+                "State read, not a wire replay: return exactly the stored rows of these "
+                "kinds (repeat the parameter for several), unfiltered, up to `limit`. An "
+                "empty page means the log holds no more rows of those kinds after the "
+                "cursor. A restarting broker reads the state it owns this way without "
+                "paging through the whole conversation. Requires show_internal=true and "
+                "cannot be combined with include_seeds."
+            ),
+        ),
+        collapse_terminal_runs: bool = Query(
+            default=False,
+            description=(
+                "Rebuild read, with `kind`: drop each terminal frame the next row of the page "
+                "repaints over. The conversation rebuild keeps only the newest pane, so it "
+                "folds the page to the same turns, and an interactive session's log is "
+                "mostly such frames. The last row of a page is always returned."
+            ),
+        ),
+        payload_key: list[str] = Query(
+            default=[],
+            description=(
+                "State read, with `kind`: reduce each row's payload to these top-level "
+                "keys (repeat the parameter for several; JSON nulls left out) and leave "
+                "out rows that carry none of them. A restarting broker reads the author "
+                "of its human messages this way: a `user` frame is mostly tool output, "
+                "and a long session's would not fit its restart budget. Cannot be "
+                "combined with collapse_terminal_runs, which reads whole frames."
+            ),
+        ),
     ) -> list[SessionLogEntryResponse]:
         """Replay the session transcript from a cursor (full fidelity), gated by the
         same internal-visibility filter as the live and replay read paths."""
@@ -528,6 +560,35 @@ def create_session_log_router(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="include_seeds requires show_internal=true",
             )
+        if collapse_terminal_runs and not kind:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="collapse_terminal_runs requires kind",
+            )
+        if payload_key and (not kind or collapse_terminal_runs):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="payload_key requires kind and no collapse_terminal_runs",
+            )
+        if kind:
+            if not show_internal or include_seeds:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="kind requires show_internal=true and no include_seeds",
+                )
+            # Every row of the named kinds, as stored: a read-path filter dropping some
+            # of them would make a short page look like the end of the log.
+            rows = await log_repository.read_after_kinds(
+                session_id,
+                after_seq=after,
+                limit=limit,
+                kinds=frozenset(kind),
+                payload_keys=frozenset(payload_key),
+            )
+            if collapse_terminal_runs:
+                # The page keeps its last row, so a reader's cursor still advances by it.
+                rows = collapse_terminal_runs_of(rows)
+            return [SessionLogEntryResponse.from_entry(e) for e in rows]
         entries = await log_repository.read_after(session_id, after_seq=after, limit=limit)
         # Drop frames that were never on the canonical shared wire from the RAW
         # wire stream ALWAYS — independent of show_internal — so literal

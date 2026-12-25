@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import sys
 import tomllib
+from pathlib import Path
 
 import pytest
 
+from skuld import mcp_http_bridge
 from skuld.transports.mcp_config import (
     build_acp_mcp_servers,
     build_claude_mcp_config,
@@ -203,8 +206,168 @@ class TestAcp:
             {"type": "sse", "name": "legacy", "url": "https://old.example/sse", "headers": []},
         ]
 
-    def test_unsupported_transport_and_missing_bearer_fail_loudly(self) -> None:
-        with pytest.raises(ValueError, match="does not advertise"):
-            build_acp_mcp_servers([SSE], env={}, supports_http=True, supports_sse=False)
+    def test_missing_bearer_fails_loudly(self) -> None:
         with pytest.raises(ValueError, match=r"\$MIMIR_TOKEN"):
             build_acp_mcp_servers([HTTP_BEARER], env={}, supports_http=True, supports_sse=True)
+        with pytest.raises(ValueError, match=r"\$MIMIR_TOKEN"):
+            build_acp_mcp_servers([HTTP_BEARER], env={}, supports_http=False, supports_sse=False)
+
+    @staticmethod
+    def _bridge_config(entry: dict) -> dict:
+        assert entry["command"] == sys.executable
+        assert entry["args"] == [str(Path(mcp_http_bridge.__file__).resolve())]
+        [pair] = entry["env"]
+        assert pair["name"] == "NIUU_MCP_BRIDGE"
+        return json.loads(pair["value"])
+
+    def test_unsupported_transports_are_bridged_over_stdio(self) -> None:
+        bridged_http, bridged_sse = build_acp_mcp_servers(
+            [HTTP_BEARER, SSE],
+            env={"MIMIR_TOKEN": "tok"},
+            supports_http=False,
+            supports_sse=False,
+        )
+        assert bridged_http["name"] == "mimir"
+        assert self._bridge_config(bridged_http) == {
+            "url": "https://mimir.example/mcp",
+            "transport": "http",
+            "headers": {"X-Tenant": "acme", "Authorization": "Bearer tok"},
+        }
+        assert self._bridge_config(bridged_sse)["transport"] == "sse"
+        # The token travels in the env list (the agent's stdin), never in argv.
+        assert "tok" not in json.dumps(bridged_http["args"])
+
+    def test_rotating_credential_file_is_bridged_even_when_http_is_supported(self) -> None:
+        server = {
+            "name": "linear",
+            "type": "http",
+            "url": "https://mcp.linear.app/mcp",
+            "credential_file": "/run/secrets/mcp/abc/token",
+            "credential_format": "oauth",
+            "auth_header": "Authorization",
+            "auth_prefix": "Bearer ",
+        }
+        [entry] = build_acp_mcp_servers([server], env={}, supports_http=True, supports_sse=True)
+        assert self._bridge_config(entry) == {
+            "url": "https://mcp.linear.app/mcp",
+            "transport": "http",
+            "headers": {},
+            "credential": {
+                "file": "/run/secrets/mcp/abc/token",
+                "header": "Authorization",
+                "prefix": "Bearer ",
+                "oauth": True,
+            },
+        }
+
+    def test_long_server_names_are_shortened_with_a_hash_of_the_name(self) -> None:
+        long_name = "mcp-3502b901-c4e7-4cc6-aaa3-db76a91c57a0"
+        servers = [
+            {"name": long_name, "type": "http", "url": "https://smidja.example/mcp"},
+            {"name": "stokk", "type": "http", "url": "https://stokk.example/mcp"},
+        ]
+        first = build_acp_mcp_servers(
+            servers, env={}, supports_http=True, supports_sse=False, max_name_length=16
+        )
+        again = build_acp_mcp_servers(
+            servers, env={}, supports_http=True, supports_sse=False, max_name_length=16
+        )
+        short = first[0]["name"]
+        assert len(short) == 16
+        assert short.startswith("mcp-3502b-")
+        assert short == again[0]["name"]  # stable across sessions
+        assert first[1]["name"] == "stokk"
+        assert (
+            build_acp_mcp_servers(servers, env={}, supports_http=True, supports_sse=False)[0][
+                "name"
+            ]
+            == long_name
+        )
+
+    def test_names_that_collide_after_shortening_are_refused(self, monkeypatch) -> None:
+        from skuld.transports import mcp_config
+
+        monkeypatch.setattr(mcp_config, "_short_server_name", lambda name, limit: "same")
+        servers = [
+            {"name": "a" * 20, "type": "http", "url": "https://a.example/mcp"},
+            {"name": "b" * 20, "type": "http", "url": "https://b.example/mcp"},
+        ]
+        with pytest.raises(ValueError, match="both become 'same'"):
+            build_acp_mcp_servers(
+                servers, env={}, supports_http=True, supports_sse=False, max_name_length=16
+            )
+
+    def test_always_load_servers_are_fronted_by_the_bridge_for_agents_that_honour_it(
+        self,
+    ) -> None:
+        stdio = {
+            "name": "cad",
+            "type": "stdio",
+            "command": "/opt/cad/bin/cad",
+            "args": ["mcp"],
+            "env": {"CAD_MODE": "headless"},
+            "always_load": True,
+        }
+        url = {
+            "name": "shop",
+            "type": "http",
+            "url": "https://shop.example/mcp",
+            "always_load": True,
+        }
+        cad, shop = build_acp_mcp_servers(
+            [stdio, url],
+            env={},
+            supports_http=True,
+            supports_sse=False,
+            always_load_meta="antigravity/alwaysLoad",
+        )
+        assert self._bridge_config(cad) == {
+            "command": "/opt/cad/bin/cad",
+            "args": ["mcp"],
+            "env": {"CAD_MODE": "headless"},
+            "always_load_meta": "antigravity/alwaysLoad",
+        }
+        assert self._bridge_config(shop)["always_load_meta"] == "antigravity/alwaysLoad"
+        # An agent without the knob gets the servers as they are.
+        plain_cad, plain_shop = build_acp_mcp_servers(
+            [stdio, url], env={}, supports_http=True, supports_sse=False
+        )
+        assert plain_cad["command"] == "/opt/cad/bin/cad"
+        assert plain_shop["type"] == "http"
+
+    def test_tools_when_capped_reach_the_bridge_only_for_capped_agents(self) -> None:
+        shop = {
+            "name": "shop",
+            "type": "http",
+            "url": "https://shop.example/mcp",
+            "tools_when_capped": ["get_part", "list_parts"],
+        }
+        cad = {"name": "cad", "type": "stdio", "command": "/opt/cad/bin/cad"}
+        capped_shop, capped_cad = build_acp_mcp_servers(
+            [shop, cad], env={}, supports_http=True, supports_sse=False, tools_capped=True
+        )
+        assert self._bridge_config(capped_shop)["only_tools"] == ["get_part", "list_parts"]
+        assert capped_cad["command"] == "/opt/cad/bin/cad"
+        [plain_shop] = build_acp_mcp_servers([shop], env={}, supports_http=True, supports_sse=False)
+        assert plain_shop["type"] == "http"
+
+    def test_tools_when_capped_must_be_names(self) -> None:
+        server = {"name": "x", "type": "stdio", "command": "x", "tools_when_capped": "a"}
+        with pytest.raises(ValueError, match="tools_when_capped"):
+            build_acp_mcp_servers([server], env={}, supports_http=True, supports_sse=False)
+
+    def test_credential_env_becomes_a_header(self) -> None:
+        server = {
+            "name": "x",
+            "type": "http",
+            "url": "https://x.example/mcp",
+            "credential_env": "X_TOKEN",
+            "auth_header": "X-Api-Key",
+            "auth_prefix": "",
+        }
+        [entry] = build_acp_mcp_servers(
+            [server], env={"X_TOKEN": "k"}, supports_http=True, supports_sse=False
+        )
+        assert entry["headers"] == [{"name": "X-Api-Key", "value": "k"}]
+        with pytest.raises(ValueError, match=r"\$X_TOKEN"):
+            build_acp_mcp_servers([server], env={}, supports_http=True, supports_sse=False)

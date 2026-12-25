@@ -401,6 +401,60 @@ Limits of this exception, enforced together, not individually:
   an exact `safe_regex` match — never a `prefix`, which would also exempt
   routes that must stay JWT-gated).
 
+### Exception: Forge-signed requests between the Forges of one Guild (`guild.peering`)
+
+A session holds a credential only its own Forge accepts. So that it can reach sessions on
+the owner's other Forges, its Forge makes the request for it and **signs** it: no user
+token or session credential ever leaves the Forge it belongs to. The signature is the
+`niuu join` scheme (`niuu.domain.node_auth.signing_message`), over a body that names the
+signer, the target, the session, the operation and a nonce
+(`niuu.domain.forge_peering.ForgeRequest`). This is sanctioned because it authenticates a
+*Forge*, which has no OIDC principal of its own to act under for another user, and the
+alternative (forwarding the session's credential) would have to be accepted everywhere.
+
+**What trusting a Forge means.** A trusted Forge can claim any session of any user in the
+tenants it is trusted for; that a session really exists on it is enforced only by its own
+code. Trust a Forge for a tenant only if you would trust it with that tenant's users.
+
+Limits of this exception, enforced together:
+
+- **Off unless configured twice.** `guild.peering.enabled` on the Guild and on each Forge,
+  and `config.peer_tenants` on the signing Forge's registry entry. Only an admin creates
+  or changes an entry that carries it, and only with their own tenant in it
+  (`InstanceService`); trust across tenants comes from the Guild's deployment config. Disabling the entry or removing
+  the key revokes it on the next request: nothing about trust is cached.
+- **The key is made by the Forge** and kept in its own credential store
+  (`forge/<instance id>/peer-signing-key`). Only the public half is served
+  (`GET /api/v1/forge/peer/key`); the Guild reads it from the entry's `base_url`.
+- **The receiver verifies for itself.** The Guild relays the signed bytes unchanged and
+  adds no identity; the target checks signer, signature, target, age
+  (`signature_max_age_seconds`), tenant/owner and replay (`forge_request_nonces`).
+- **Deny by default.** Only routes in `PEER_ROUTES`
+  (`niuu.domain.services.forge_session_policy`), under the scopes the session holds at
+  home, as that session's owner, on sessions of that same owner. Grants, ownership and
+  project checks of the route still run. A signer can never speak for a session the
+  receiver holds itself.
+- **A launch carries what the receiver cannot read** (`niuu.domain.forge_peering.LaunchContext`):
+  the calling session's recorded connections (ids and settings, never a credential) and
+  its project's public fields, owners and the owner's role. The receiver trusts the
+  signer for these and for the connections' settings. It attaches only the owner's own
+  connections or those of the project the new session joins, only with an adapter its own
+  catalogue names for that slug and a plain credential name, and it never changes a
+  project it already holds.
+- **A launch needs a user the receiver knows.** Every other route names a session that
+  carries its owner and tenant. A create does not, so the receiver requires its own
+  membership record of that user in that tenant (written only by the user's sign-ins).
+- **Every authentication failure is the same 401**; the reason is logged, never a key or
+  signature.
+- **Enforcement points**, to change together: the routes
+  (`niuu.adapters.inbound.rest_guild_peering`, `volundr.adapters.inbound.rest_forge_peer`),
+  the principal (`niuu.adapters.inbound.auth.vouched_principal`), the sending side
+  (`volundr.adapters.inbound.forge_session_auth` and `.forge_peer_forwarding`, which check
+  the session's credential exactly as for a local request and never forward it), the
+  middleware exemption
+  (`niuu.adapters.pat_revocation_middleware`) and both charts' Envoy bypasses (anchored
+  `safe_regex` with the method, never a `prefix`; rendered only when peering is on).
+
 ### Exception: VM guest metadata identities
 
 A VM session has no kubelet and no human behind it. Its guest agent pulls the

@@ -1,10 +1,10 @@
 import type { BifrostModel } from '@niuulabs/plugin-bifrost';
 import type { RepoRecord } from '@niuulabs/ui';
+import { parsePresetYaml } from '../utils/presetYaml';
 import { sourceControlIdsForRepo } from './launchEngines';
 import type {
   ClusterResourceInfo,
   IntegrationConnection,
-  McpServerConfig,
   SessionDefinition,
   SessionSource,
   TrackerIssue,
@@ -40,9 +40,8 @@ export interface WizardForm {
   trackerIssue: TrackerIssue | null;
   selectedCredentials: string[];
   selectedIntegrations: string[];
-  mcpServers: McpServerConfig[];
-  envVars: Array<{ key: string; value: string }>;
-  setupScripts: string[];
+  /** Names of the host's MCP servers the session turns on. */
+  tools: string[];
   definition: string;
   model: string;
   cpu: string;
@@ -118,7 +117,7 @@ export const FALLBACK_SESSION_DEFINITIONS: SessionDefinition[] = [
     displayName: 'Gemini',
     description: '',
     labels: [],
-    defaultModel: '',
+    defaultModel: 'gemini-4-neon',
     compatibleProviders: ['google'],
   },
   {
@@ -296,7 +295,12 @@ export function pickDefaultModelForDefinition(
   return pickDefaultModel(compatibleModels);
 }
 
+/**
+ * The tags a launch can be routed by. With one host there is nothing to choose between,
+ * so there are none: the host itself is named (a lone Forge node refuses a tag selector).
+ */
 export function getTargetTagOptions(targets: VolundrTarget[]): string[] {
+  if (targets.length < 2) return [];
   return Array.from(new Set(targets.flatMap((target) => target.tags ?? []))).sort((a, b) =>
     a.localeCompare(b),
   );
@@ -547,14 +551,6 @@ export function buildResourceConfig(form: WizardForm): Record<string, string> | 
   return Object.keys(resourceConfig).length > 0 ? resourceConfig : undefined;
 }
 
-export function normalizeEnvVars(
-  entries: Array<{ key: string; value: string }>,
-): Record<string, string> {
-  return Object.fromEntries(
-    entries.filter((entry) => entry.key.trim()).map((entry) => [entry.key.trim(), entry.value]),
-  );
-}
-
 export function buildWorkloadConfig(form: WizardForm): WorkloadConfig {
   const { persona: _persona, ...workloadConfig } = form.workloadConfig ?? {};
   return form.personaName ? { ...workloadConfig, persona: form.personaName } : workloadConfig;
@@ -574,14 +570,14 @@ export function buildPresetRuntimePayload(
     model: form.model || null,
     systemPrompt: form.systemPrompt || null,
     resourceConfig: buildResourceConfig(form) ?? {},
-    mcpServers: form.mcpServers,
+    mcpServers: [],
     terminalSidecar: {
       enabled: false,
       allowedCommands: [],
     },
     skills: [],
     rules: [],
-    envVars: normalizeEnvVars(form.envVars),
+    envVars: {},
     envSecretRefs: form.selectedCredentials,
     source:
       form.sourcetype === 'git' && form.repo
@@ -597,7 +593,7 @@ export function buildPresetRuntimePayload(
           : null,
     integrationIds: form.selectedIntegrations,
     repos: [],
-    setupScripts: form.setupScripts.filter((script) => script.trim()),
+    setupScripts: [],
     workspaceLayout: {},
     workloadConfig: buildWorkloadConfig(form),
   };
@@ -610,34 +606,6 @@ export function buildPresetPayload(
   return buildPresetRuntimePayload(form, presetName);
 }
 
-export function buildPresetComparisonPayload(
-  preset: VolundrLaunchSpec,
-): Omit<VolundrLaunchSpec, 'id' | 'scope' | 'createdAt' | 'updatedAt'> {
-  return {
-    name: preset.name,
-    description: preset.description,
-    isDefault: preset.isDefault,
-    sessionDefinition: preset.sessionDefinition,
-    cliTool: preset.cliTool,
-    workloadType: preset.workloadType,
-    model: preset.model,
-    systemPrompt: preset.systemPrompt,
-    resourceConfig: preset.resourceConfig,
-    mcpServers: preset.mcpServers,
-    terminalSidecar: preset.terminalSidecar,
-    skills: preset.skills,
-    rules: preset.rules,
-    envVars: preset.envVars,
-    envSecretRefs: preset.envSecretRefs,
-    source: preset.source,
-    integrationIds: preset.integrationIds,
-    repos: preset.repos,
-    setupScripts: preset.setupScripts,
-    workspaceLayout: preset.workspaceLayout,
-    workloadConfig: preset.workloadConfig,
-  };
-}
-
 export function buildYamlRuntimeFields(form: WizardForm) {
   return {
     cliTool: deriveCliTool(form.definition) as 'claude' | 'codex' | 'gemini' | 'aider',
@@ -645,14 +613,12 @@ export function buildYamlRuntimeFields(form: WizardForm) {
     model: form.model,
     systemPrompt: form.systemPrompt,
     resourceConfig: buildResourceConfig(form) ?? {},
-    mcpServers: form.mcpServers,
     terminalSidecar: {
       enabled: false,
       allowedCommands: [],
     },
     skills: [],
     rules: [],
-    envVars: normalizeEnvVars(form.envVars),
     envSecretRefs: form.selectedCredentials,
     source:
       form.sourcetype === 'blank'
@@ -667,16 +633,45 @@ export function buildYamlRuntimeFields(form: WizardForm) {
                 : [],
             },
     integrationIds: form.selectedIntegrations,
-    setupScripts: form.setupScripts.filter((script) => script.trim()),
     workloadConfig: buildWorkloadConfig(form),
   };
 }
 
-export function hasPresetBackedRuntime(form: WizardForm): boolean {
-  return (
-    form.mcpServers.length > 0 ||
-    Object.keys(buildWorkloadConfig(form)).length > 0 ||
-    form.envVars.some((entry) => entry.key.trim()) ||
-    form.setupScripts.some((script) => script.trim())
-  );
+/** The form after reading the YAML view back. Throws when the YAML cannot be applied. */
+export function yamlFormPatch(form: WizardForm): Partial<WizardForm> {
+  const parsed = parsePresetYaml(form.yamlContent);
+  const patch: Partial<WizardForm> = { yamlMode: false };
+
+  if (parsed.cliTool) patch.definition = `skuld-${parsed.cliTool}`;
+  if (parsed.model !== undefined) patch.model = parsed.model;
+  if (parsed.systemPrompt !== undefined) patch.systemPrompt = parsed.systemPrompt;
+  if (parsed.resourceConfig) {
+    patch.cpu = parsed.resourceConfig.cpu ?? form.cpu;
+    patch.mem = parsed.resourceConfig.memory ?? form.mem;
+    patch.gpu = parsed.resourceConfig.gpu ?? form.gpu;
+  }
+  if (parsed.envSecretRefs) patch.selectedCredentials = parsed.envSecretRefs;
+  if (parsed.integrationIds) patch.selectedIntegrations = parsed.integrationIds;
+  if (parsed.workloadConfig) {
+    patch.workloadConfig = parsed.workloadConfig;
+    patch.personaName =
+      typeof parsed.workloadConfig.persona === 'string' ? parsed.workloadConfig.persona : '';
+  }
+  if (parsed.source !== undefined) {
+    if (parsed.source === null) {
+      patch.sourcetype = 'blank';
+      patch.repo = '';
+      patch.branch = '';
+      patch.mountPath = form.mountPath;
+    } else if (parsed.source.type === 'git') {
+      patch.sourcetype = 'git';
+      patch.repo = parsed.source.repo;
+      patch.branch = parsed.source.branch;
+    } else {
+      patch.sourcetype = 'local_mount';
+      patch.mountPath =
+        parsed.source.local_path ?? parsed.source.paths[0]?.host_path ?? form.mountPath;
+    }
+  }
+  return patch;
 }

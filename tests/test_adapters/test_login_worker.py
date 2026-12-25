@@ -10,6 +10,7 @@ import pytest
 
 from volundr.adapters.outbound.login_worker import (
     ANSI_ESCAPE,
+    antigravity_login,
     claude_login,
     codex_login,
     grok_login,
@@ -147,13 +148,16 @@ async def test_grok_login_without_session_file_is_a_visible_failure(tmp_path):
         await grok_login(tmp_path, str(executable))
 
 
-@pytest.mark.parametrize("method", ["codex_device", "claude_setup", "grok_device", "unknown"])
+@pytest.mark.parametrize(
+    "method", ["codex_device", "claude_setup", "grok_device", "antigravity_login", "unknown"]
+)
 async def test_worker_deadline_and_safe_error_output(tmp_path, method):
     with (
         patch("os.umask"),
         patch("volundr.adapters.outbound.login_worker.codex_login", new_callable=AsyncMock),
         patch("volundr.adapters.outbound.login_worker.claude_login", new_callable=AsyncMock),
         patch("volundr.adapters.outbound.login_worker.grok_login", new_callable=AsyncMock),
+        patch("volundr.adapters.outbound.login_worker.antigravity_login", new_callable=AsyncMock),
     ):
         await run(tmp_path, method, "test-only-cli", 0.01)
     status = json.loads((tmp_path / "status.json").read_text())
@@ -188,6 +192,8 @@ def test_terminal_hyperlinks_do_not_erase_text_between_them():
     [
         ("claude_exit_-9", "claude_exit_-9"),
         ("claude_token_not_found", "claude_token_not_found"),
+        ("agy_exit_2", "agy_exit_2"),
+        ("agy_token_not_found", "agy_token_not_found"),
         ("unexpected secret from provider", "provider_login_failed"),
     ],
 )
@@ -202,3 +208,112 @@ async def test_worker_preserves_only_safe_diagnostic_codes(tmp_path, reason, exp
     ):
         await run(tmp_path, "claude_setup", "test-only-cli", 0.01)
     assert json.loads((tmp_path / "status.json").read_text())["error_code"] == expected
+
+
+AGY_URL = (
+    "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test-only"
+    "&code_challenge=abc&code_challenge_method=S256&prompt=consent"
+    "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code"
+    "&scope=openid&state=xyz"
+)
+
+
+def _fake_agy(tmp_path, *, url=AGY_URL, exit_code=0, write_token=True):
+    """A CLI with `agy acp --login`'s real prompt shape (captured 2026-12-03, 1.5.23)."""
+    executable = tmp_path / "fake-agy"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import os,sys\nfrom pathlib import Path\n"
+        "assert sys.argv[1:]==['acp','--login']\n"
+        "assert 'GEMINI_API_KEY' not in os.environ\n"
+        "assert os.environ['AGY_CLI_DISABLE_AUTO_UPDATE']=='true'\n"
+        "print('Open this link in a browser to log in with Google:\\n',flush=True)\n"
+        f"print('  {url}\\n',flush=True)\n"
+        "print('Then paste the authorization code, or the full URL of the page you land on, '\n"
+        "      'and press Enter:',flush=True)\n"
+        # agy reads one line from a cooked terminal: Enter arrives as a newline.
+        "assert sys.stdin.isatty() and not sys.stdout.isatty()\n"
+        "assert sys.stdin.readline()=='4/test-only-code\\n'\n"
+        f"if {write_token!r}:\n"
+        "    token=Path(os.environ['HOME'])/'.gemini'/'antigravity-cli'/'antigravity-oauth-token'\n"
+        "    token.parent.mkdir(parents=True)\n"
+        '    token.write_text(\'{"token":{"refresh_token":"agy-secret"}}\')\n'
+        "print('Logged in as someone@example.com',flush=True)\n"
+        f"sys.exit({exit_code})\n"
+    )
+    executable.chmod(0o700)
+    return executable
+
+
+async def _drive_agy(tmp_path, executable):
+    task = asyncio.create_task(antigravity_login(tmp_path, str(executable), 0.001))
+    try:
+        async with asyncio.timeout(5):
+            while not (tmp_path / "status.json").exists():
+                if task.done():
+                    await task
+                await asyncio.sleep(0.001)
+            status = json.loads((tmp_path / "status.json").read_text())
+            assert status == {
+                "state": "awaiting_user",
+                "verification_uri": AGY_URL,
+                "user_code": "",
+            }
+            write_json(tmp_path / "code.json", {"code": "4/test-only-code"})
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
+async def test_antigravity_login_pastes_the_code_and_keeps_the_token_file(tmp_path):
+    await _drive_agy(tmp_path, _fake_agy(tmp_path))
+    assert not (tmp_path / "code.json").exists()
+    credential = json.loads((tmp_path / "credential.json").read_text())
+    assert json.loads(credential["antigravity-oauth-token"]) == {
+        "token": {"refresh_token": "agy-secret"}
+    }
+    # A refresh token has no fixed lifetime; none is invented.
+    assert "expires_at" not in credential
+    status = (tmp_path / "status.json").read_text()
+    assert json.loads(status) == {"state": "complete"}
+    assert "agy-secret" not in status
+
+
+async def test_antigravity_login_cli_failure_is_reported_by_exit_code(tmp_path):
+    with pytest.raises(RuntimeError, match="agy_exit_4"):
+        await _drive_agy(tmp_path, _fake_agy(tmp_path, exit_code=4))
+    assert not (tmp_path / "credential.json").exists()
+
+
+async def test_antigravity_login_without_token_file_is_a_visible_failure(tmp_path):
+    with pytest.raises(RuntimeError, match="agy_token_not_found"):
+        await _drive_agy(tmp_path, _fake_agy(tmp_path, write_token=False))
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        AGY_URL.replace("accounts.google.com", "accounts.example.com"),
+        AGY_URL.replace("antigravity.google%2Foauth-callback", "evil.example%2Fcallback"),
+    ],
+)
+async def test_antigravity_login_refuses_an_unexpected_sign_in_link(tmp_path, url):
+    executable = _fake_agy(tmp_path, url=url)
+    with pytest.raises(RuntimeError, match="unexpected_login_url"):
+        async with asyncio.timeout(5):
+            await antigravity_login(tmp_path, str(executable), 0.001)
+    assert not (tmp_path / "status.json").exists()
+
+
+async def test_antigravity_login_finds_the_sign_in_link_among_other_links(tmp_path):
+    notice = "See https://antigravity.google/docs for help.\\n"
+    executable = _fake_agy(tmp_path)
+    source = executable.read_text().replace(
+        "print('Open this link", f"print('{notice}',flush=True)\nprint('Open this link", 1
+    )
+    executable.write_text(source)
+    await _drive_agy(tmp_path, executable)
+    assert json.loads((tmp_path / "status.json").read_text()) == {"state": "complete"}

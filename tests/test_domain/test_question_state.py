@@ -226,7 +226,7 @@ class TestAnswer:
     async def test_without_question_state_the_answer_is_refused_loudly(self):
         service, _, _ = _service(questions=False)
         question = await _ask(service, _session())
-        with pytest.raises(QuestionStoreUnavailableError, match="000123"):
+        with pytest.raises(QuestionStoreUnavailableError, match="000129"):
             await _answer(service, question)
 
     def test_question_state_needs_a_host_key(self):

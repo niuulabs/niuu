@@ -13,7 +13,12 @@ from volundr.adapters.inbound.rest import SessionCreate, SessionResponse, create
 from volundr.domain.models import Principal, SessionStatus
 from volundr.domain.ports import SessionContribution
 from volundr.domain.project_ports import ProjectConflictError
-from volundr.domain.projects import ProjectReceipt, SessionCoordination, SessionReference
+from volundr.domain.projects import (
+    ForgeProject,
+    ProjectReceipt,
+    SessionCoordination,
+    SessionReference,
+)
 from volundr.domain.services.projects import ProjectNotFoundError, ProjectService
 
 
@@ -135,6 +140,43 @@ async def test_local_parent_validation_and_remote_link(rig):
         )
     )
     assert remote.coordination.parent.instance_id == "spark"
+
+
+async def test_links_written_under_an_earlier_host_name_still_bind_the_family(rig):
+    base, forge, project, repo, _ = rig
+    # The same Forge, renamed: it keeps recognising what it wrote under "thor".
+    service = ProjectService(
+        base.repository,
+        base.workspace,
+        base.sessions,
+        instance_id="guild-id",
+        former_instance_id="thor",
+        members=base.members,
+        users=base.users,
+    )
+    other = await service.register(ForgeProject(name="Other"), None)
+    lead = await forge.create_and_start_session(launch(project, role="coordinator"))
+    worker = await forge.create_and_start_session(
+        launch(
+            project,
+            parent=SessionReference(instance_id="thor", session_id=lead.id),
+        )
+    )
+    await asyncio.gather(*service.sessions._provisioning_tasks.values())
+    with pytest.raises(ValueError, match="own workers"):
+        await service.assign_session(
+            lead.id,
+            project.id,
+            (await repo.get(lead.id)).coordination_revision,
+            None,
+            parent=SessionReference(instance_id="guild-id", session_id=worker.id),
+        )
+    lead = await repo.get(lead.id)
+    await service.assign_session(lead.id, other.id, lead.coordination_revision, None)
+    assert (await repo.get(worker.id)).coordination.project_id == other.id
+    lead = await repo.get(lead.id)
+    await service.assign_session(lead.id, None, lead.coordination_revision, None)
+    assert (await repo.get(worker.id)).coordination.parent is None
 
 
 @pytest.mark.parametrize(

@@ -95,7 +95,7 @@ and `timeout`: no host paths, no environment secrets, no native adapters
 | `platform_tenant_id` | The org that runs the deployment. Other orgs get `403` on host-only routes (`/doctor`, `/related`, `/evidence`, `/eval/`, `/entities/index`, `/routing/rules`, …) and do not see global mounts |
 | `tenant_id` | The instance belongs to one org; any other caller gets `403` |
 | Deployment routes | Need `admin` or `volundr:admin` with a tenant, in every mode |
-| Writes (pages, ingest, registry) | Under `oidc`, need `admin`, `volundr:admin` or `volundr:developer` (`403` otherwise). Under `envoy` and `none` no role is checked; an authenticated caller with no tenant is refused |
+| Writes (pages, ingest, registry) | Under `oidc`, need `admin`, `volundr:admin` or `volundr:developer` (`403` otherwise). Under `envoy` and `none` no role is checked; an authenticated caller with no tenant is refused. Registry changes need a verified caller except under `none` (`401`) |
 
 Clients authenticate to a remote mount with `auth.type`: `bearer` (token,
 `token_file` or `token_env`), `workload` (exchanged at

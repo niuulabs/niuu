@@ -138,6 +138,31 @@ describe('SignInCard', () => {
     expect(await service.listIntegrations()).toHaveLength(1);
   });
 
+  it('words the paste-code hint with the provider name, for Claude and Google alike', async () => {
+    const antigravity = MOCK_CATALOG.find((entry) => entry.slug === 'antigravity')!;
+    for (const entry of [claudeCode, antigravity]) {
+      const service = createMockSetupService({ latencyMs: 0 });
+      const { unmount } = renderWithSetup(<SignInCard entry={entry} connection={undefined} />, {
+        service,
+      });
+      fireEvent.click(screen.getByTestId(`setup-signin-start-${entry.slug}`));
+      await waitFor(() =>
+        expect(screen.getByTestId(`setup-signin-input-${entry.slug}`)).toBeInTheDocument(),
+      );
+      expect(
+        screen.getByText(
+          `${entry.name} shows a one-time code after you approve. Paste the code, or the full URL of that page.`,
+        ),
+      ).toBeInTheDocument();
+      if (entry.slug === 'antigravity') {
+        expect(screen.getByTestId('setup-signin-link-antigravity')).toHaveTextContent(
+          'accounts.google.com',
+        );
+      }
+      unmount();
+    }
+  });
+
   it('cancels a running sign-in and explains the outcome', async () => {
     const service = createMockSetupService({ latencyMs: 0 });
     renderWithSetup(<SignInCard entry={claudeCode} connection={undefined} />, { service });

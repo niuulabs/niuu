@@ -14,6 +14,7 @@ from niuu.adapters.postgres_credential_refresh_lock import PostgresCredentialRef
 from niuu.adapters.postgres_integrations import PostgresIntegrationRepository
 from niuu.adapters.postgres_pats import PostgresPATRepository
 from niuu.cors import apply_cors_middleware
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.service_database import database_pool
 from niuu.service_databases import apply_service_database_settings
 from niuu.service_integrations import (
@@ -87,7 +88,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     ]
                 )
             )
-            tracker_factory = TrackerFactory(credential_store)
+            tracker_factory = TrackerFactory(
+                credential_store,
+                ConnectionAdapters.declared_by(
+                    integration_registry.list_definitions(),
+                    settings.integrations.seed_connections,
+                ),
+            )
             oauth_clients = create_oauth_client_registry(
                 settings,
                 credential_store=credential_store,

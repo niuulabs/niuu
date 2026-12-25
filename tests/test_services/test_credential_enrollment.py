@@ -307,6 +307,38 @@ async def test_fixed_lifetime_sign_ins_record_when_the_token_runs_out() -> None:
     assert stored["metadata"]["auth_expires_at"] == "2026-09-19T10:00:00+00:00"
 
 
+async def test_refresh_token_sign_ins_record_no_invented_expiry() -> None:
+    """Antigravity's token file carries a refresh token: no fixed lifetime is stored."""
+    service, repository, _, credential_store, runner = _service()
+    principal = _principal("user-1")
+    enrollment = await service.start(principal=principal, slug="codex")
+    await repository.save(replace(enrollment, method="antigravity_login"))
+    runner.poll_result = CredentialEnrollmentPoll(
+        state=CredentialEnrollmentState.COMPLETE,
+        credential_data={"auth.json": '{"token": {"refresh_token": "test-only"}}'},
+    )
+
+    completed = await service.get(enrollment.id, principal)
+
+    assert completed.state == CredentialEnrollmentState.COMPLETE
+    stored = credential_store.items[("user", "user-1", "codex-credentials")]
+    assert stored["metadata"]["enrollment_method"] == "antigravity_login"
+    assert "auth_expires_at" not in stored["metadata"]
+
+
+async def test_a_login_that_takes_no_code_refuses_one() -> None:
+    service, repository, _, _, runner = _service()
+    principal = _principal("user-1")
+    attempt = await service.start(principal=principal, slug="codex")
+    await repository.save(
+        replace(attempt, method="grok_device", state=CredentialEnrollmentState.AWAITING_USER)
+    )
+    runner.submit_code = AsyncMock()
+    with pytest.raises(CredentialEnrollmentError, match="not waiting"):
+        await service.submit_code(attempt.id, principal, "test-code")
+    runner.submit_code.assert_not_called()
+
+
 async def test_other_user_cannot_read_or_complete_enrollment() -> None:
     service, _, _, credential_store, runner = _service()
     enrollment = await service.start(principal=_principal("user-1"), slug="codex")
@@ -351,11 +383,12 @@ async def test_pending_worker_publishes_challenge_after_start():
     assert result.verification_uri == runner.poll_result.verification_uri
 
 
-async def test_browser_code_is_owner_scoped_and_cannot_inject_terminal_controls():
+@pytest.mark.parametrize("method", ["claude_setup", "antigravity_login"])
+async def test_browser_code_is_owner_scoped_and_cannot_inject_terminal_controls(method):
     service, repository, _, _, runner = _service()
     principal = _principal("user-1")
     attempt = await service.start(principal=principal, slug="codex")
-    await repository.save(replace(attempt, method="claude_setup"))
+    await repository.save(replace(attempt, method=method))
     runner.submit_code = AsyncMock()
     with pytest.raises(CredentialEnrollmentError, match="not found"):
         await service.submit_code(attempt.id, _principal("other-user"), "test-code")

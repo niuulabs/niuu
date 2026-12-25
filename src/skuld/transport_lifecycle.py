@@ -6,10 +6,9 @@ import asyncio
 import inspect
 import logging
 import os
-import uuid
 from pathlib import Path
 
-from niuu.domain.message_sender import SENDER_KEY, text_for_model
+from niuu.domain.session_program import ProgramError
 from niuu.ports.cli import CLITransport
 from niuu.utils import import_class, resolve_secret_kwargs
 from personas.domain.persona_document import PersonaDocumentError, PortablePersonaDefinition
@@ -17,12 +16,11 @@ from skuld.broker_api import _rebuild_presented_registry, _resume_presented_uplo
 from skuld.channels import TelegramChannelError
 from skuld.chronicle_watcher import ChronicleWatcher
 from skuld.codex_auth import CodexAuthProviderPort
-from skuld.conversation_models import ConversationTurn
 from skuld.memory_mcp.gateway import MemoryContextPackError
 from skuld.personas.projection import PersonaProjectionError, ProjectionContext
 from skuld.personas.registry import projector_for
-from skuld.service_manager import ServiceManager
 from skuld.session_artifacts import _capture_git_workspace_checkpoint
+from skuld.session_programs import ProgramInstaller
 from skuld.session_runtime import write_private_file
 
 logger = logging.getLogger("skuld.broker")
@@ -76,6 +74,7 @@ class TransportLifecycleMixin:
             "service_tier": getattr(self, "_runtime_service_tier", None),
             "effort_control_timeout_s": self._settings.effort_control_timeout_s,
             "effort_confirm_settle_s": self._settings.effort_confirm_settle_s,
+            "mcp_reconnect_timeout_s": self._settings.mcp_reconnect_timeout_s,
             "sdk_port": self._settings.port,
             "session_id": self.session_id,
             "skip_permissions": self._settings.skip_permissions,
@@ -87,7 +86,6 @@ class TransportLifecycleMixin:
             "claude_permission_mode": self._settings.claude_permission_mode,
             "agent_teams": self._settings.agent_teams,
             "system_prompt": self._settings.session.system_prompt,
-            "initial_prompt": self._initial_prompt_for_model(),
             # Configured servers plus the built-in forge MCP (merged by name).
             "mcp_servers": self._effective_mcp_servers(),
             "session_tools": self._session_tools(),
@@ -95,6 +93,8 @@ class TransportLifecycleMixin:
             "ask_user_question_enabled": self._settings.ask_user_question_enabled,
             "acp_prompt_timeout_s": self._settings.acp_prompt_timeout_s,
             "muse_bin": self._settings.muse_bin,
+            "agy_bin": self._settings.agy_bin,
+            "grok_bin": self._settings.grok_bin,
             "pi_bin": self._settings.pi.binary,
             "pi_agent_dir": self._settings.pi.agent_dir,
             "pi_session_dir": self._settings.pi.session_dir,
@@ -115,6 +115,7 @@ class TransportLifecycleMixin:
             "prompt_suggestions": self._settings.tmux_prompt_suggestions,
             "person_only_prompt_timeout_s": self._settings.tmux_person_only_prompt_timeout_s,
             "codex_receive_max_bytes": self._settings.codex_receive_max_bytes,
+            "claude_sdk_max_message_bytes": self._settings.claude_sdk_max_message_bytes,
             "live_frame_max_bytes": self._settings.live_frame_max_bytes,
             "dsh_runtime_bin": self._settings.dsh.runtime_bin,
             "dsh_cordis_config": self._settings.dsh.cordis_config,
@@ -163,6 +164,7 @@ class TransportLifecycleMixin:
             raise ValueError(f"Cannot load transport adapter '{adapter_path}': {exc}") from exc
 
         sig = inspect.signature(cls)
+        self._require_mcp_support(cls, sig)
         kwargs = self._build_transport_kwargs()
         if "codex_auth_provider" in sig.parameters:
             kwargs["codex_auth_provider"] = self._create_codex_auth_provider()
@@ -172,6 +174,29 @@ class TransportLifecycleMixin:
         if "claude_permission_mode" in sig.parameters:
             self._log_claude_permission_mode()
         return cls(**filtered)
+
+    async def _install_session_programs(self) -> None:
+        """Install the programs the session's MCP servers run. Raises ProgramError."""
+        programs = self._settings.programs
+        installer = ProgramInstaller(
+            Path(self._settings.programs_path),
+            connect_timeout_s=programs.connect_timeout_seconds,
+            read_timeout_s=programs.read_timeout_seconds,
+        )
+        self._installed_mcp_servers = await asyncio.to_thread(
+            installer.resolve, list(self._settings.mcp_servers)
+        )
+
+    def _require_mcp_support(self, cls: type, sig: inspect.Signature) -> None:
+        """Refuse a harness that would silently drop a server the session asked for."""
+        if "mcp_servers" in sig.parameters:
+            return
+        asked = [str(s.get("name")) for s in self._settings.mcp_servers if s.get("required")]
+        if asked:
+            raise ProgramError(
+                f"{cls.__name__} takes no MCP servers, and this session asked for "
+                f"{', '.join(asked)}; start it on Claude Code, Codex or Grok, or without them"
+            )
 
     def _project_persona(self, cls: type, adapter_path: str, kwargs: dict) -> None:
         """Play the session's persona on this transport, or refuse to start.
@@ -248,14 +273,6 @@ class TransportLifecycleMixin:
             mode,
         )
 
-    def _initial_prompt_for_model(self) -> str:
-        """The initial prompt as the model receives it: headed when not the user's."""
-        prompt = self._settings.session.initial_prompt
-        sender = self._settings.session.initial_prompt_sender
-        if not prompt or sender is None:
-            return prompt
-        return text_for_model(sender, prompt)
-
     async def _ensure_transport_started(self) -> None:
         """Join any in-flight startup before accepting messages on any channel."""
         async with self._transport_start_lock:
@@ -265,39 +282,13 @@ class TransportLifecycleMixin:
                 await self._transport.start()
 
     async def _auto_start_transport(self) -> None:
-        """Background-task wrapper around ``self._transport.start()``.
+        """Start the transport in the background, and hand it the session's first message."""
+        if self._settings.session.initial_prompt:
+            await self._start_with_initial_prompt()
+            return
+        await self._warm_transport()
 
-        Claude subprocess transports do not echo the user's own prompt back as
-        an event. Without an explicit synthesis the chat UI sees the
-        assistant's reply with no user turn before it. We append a user turn
-        to conversation history (so late-joining browsers see it via replay)
-        and broadcast ``user_confirmed`` so any already-connected channel
-        renders it immediately.
-        """
-        prompt = self._settings.session.initial_prompt
-        if prompt and not any(
-            t.role == "user" and t.content == prompt for t in self._conversation_turns
-        ):
-            turn_id = str(uuid.uuid4())
-            sender = self._settings.session.initial_prompt_sender
-            self._append_turn(
-                ConversationTurn(id=turn_id, role="user", content=prompt, sender=sender)
-            )
-            # The initial prompt is a human turn too — persist it to the durable
-            # log so log-only replay opens with the operator's first message.
-            self._enqueue_human_turn_event(prompt, turn_id, sender=sender)
-            try:
-                await self._emit_broker_frame(
-                    {
-                        "type": "user_confirmed",
-                        "id": turn_id,
-                        "content": prompt,
-                        **({SENDER_KEY: sender} if sender else {}),
-                    }
-                )
-            except Exception:
-                logger.debug("Initial-prompt user_confirmed broadcast failed", exc_info=True)
-
+    async def _warm_transport(self) -> None:
         try:
             await self._ensure_transport_started()
             logger.info("Transport auto-started successfully")
@@ -379,9 +370,29 @@ class TransportLifecycleMixin:
             self._report_startup_failure()
             return
 
+        # Off the event loop: an archive may be hundreds of megabytes.
+        try:
+            await self._install_session_programs()
+        except ProgramError as exc:
+            self._fail_startup(exc)
+            logger.critical(
+                "A tool of this session cannot be provided; broker remains unready: %s",
+                self._startup_failure,
+            )
+            self._report_startup_failure()
+            return
+
         # Initialize transport
         try:
             self._transport = self._create_transport()
+        except ProgramError as exc:
+            self._fail_startup(exc)
+            logger.critical(
+                "This harness takes no MCP servers; broker remains unready: %s",
+                self._startup_failure,
+            )
+            self._report_startup_failure()
+            return
         except (PersonaProjectionError, PersonaDocumentError) as exc:
             # The harness cannot play the session's persona. Keep the HTTP diagnostics alive
             # so /ready reports exactly why, and start nothing that would run unrestricted.
@@ -400,10 +411,8 @@ class TransportLifecycleMixin:
                 self._run_question_reconcile_loop(), name=f"question-reconcile-{self.session_id}"
             )
 
-        # Initialize service manager
-        self.service_manager = ServiceManager(self.workspace_dir)
-        await self.service_manager.init()
-        logger.info("Service manager initialized")
+        # A session without a checkout starts with no workspace directory.
+        Path(self.workspace_dir).mkdir(parents=True, exist_ok=True)
         self._start_preview()
         self._git_workspace_checkpoint = _capture_git_workspace_checkpoint(self.workspace_dir)
 
@@ -453,6 +462,8 @@ class TransportLifecycleMixin:
             # frames. A restarted resident always has prior history, so this
             # guard must precede the resume branch below.
             logger.info("Room-routed session — skipping transport auto-start")
+            if self._settings.session.initial_prompt:
+                await self._report_unroutable_initial_prompt()
         elif self._settings.session.initial_prompt:
             logger.info("Initial prompt configured — auto-starting transport in background")
             asyncio.create_task(self._auto_start_transport())

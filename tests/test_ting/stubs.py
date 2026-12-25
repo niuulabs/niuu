@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -19,6 +20,11 @@ from ting.domain.models import (
     TrackerMilestone,
     TrackerProject,
 )
+from ting.domain.notification_subscriptions import (
+    NotificationSubscription,
+    SubscriptionConflictError,
+)
+from ting.ports.notification_subscriptions import NotificationSubscriptionRepository
 from ting.ports.saga_repository import SagaRepository
 from ting.ports.tracker import TrackerPort
 from ting.ports.volundr import (
@@ -514,3 +520,101 @@ def make_run(
         created_at=_NOW,
         updated_at=_NOW,
     )
+
+
+class InMemoryNotificationSubscriptions(NotificationSubscriptionRepository):
+    """The notification_subscriptions table in memory, oldest row first."""
+
+    def __init__(self) -> None:
+        self.rows: list[NotificationSubscription] = []
+
+    async def find_owner_by_telegram_chat_id(self, chat_id: str) -> str | None:
+        for row in self.rows:
+            if row.channel == "telegram" and row.enabled and row.config.get("chat_id") == chat_id:
+                return row.owner_id
+        return None
+
+    async def create(
+        self, owner_id: str, channel: str, config: dict[str, Any], *, enabled: bool
+    ) -> NotificationSubscription:
+        """Add a row as it is, of any channel (a test's own setup)."""
+        row = NotificationSubscription(
+            id=uuid4(),
+            owner_id=owner_id,
+            channel=channel,
+            config=dict(config),
+            enabled=enabled,
+            created_at=datetime.now(UTC),
+        )
+        self.rows.append(row)
+        return row
+
+    async def list_for_owner(
+        self, owner_id: str, *, channel: str | None = None, enabled_only: bool = False
+    ) -> list[NotificationSubscription]:
+        return [
+            row
+            for row in self.rows
+            if row.owner_id == owner_id
+            and (channel is None or row.channel == channel)
+            and (row.enabled or not enabled_only)
+        ]
+
+    def _webhook_for(self, owner_id: str, url: Any) -> NotificationSubscription | None:
+        return next(
+            (
+                row
+                for row in self.rows
+                if row.owner_id == owner_id
+                and row.channel == "webhook"
+                and row.config.get("url") == url
+            ),
+            None,
+        )
+
+    def _replace(self, row: NotificationSubscription, **changes: Any) -> NotificationSubscription:
+        updated = replace(row, **changes)
+        self.rows[self.rows.index(row)] = updated
+        return updated
+
+    async def upsert_webhook(
+        self, owner_id: str, config: dict[str, Any], *, enabled: bool
+    ) -> tuple[NotificationSubscription, bool]:
+        existing = self._webhook_for(owner_id, config["url"])
+        if existing is None:
+            return await self.create(owner_id, "webhook", config, enabled=enabled), True
+        return self._replace(existing, config=dict(config), enabled=enabled), False
+
+    async def get_webhook(
+        self, owner_id: str, subscription_id: UUID
+    ) -> NotificationSubscription | None:
+        return next(
+            (
+                row
+                for row in self.rows
+                if row.id == subscription_id
+                and row.owner_id == owner_id
+                and row.channel == "webhook"
+            ),
+            None,
+        )
+
+    async def update_webhook(
+        self, owner_id: str, subscription_id: UUID, *, config: dict[str, Any], enabled: bool
+    ) -> NotificationSubscription | None:
+        row = await self.get_webhook(owner_id, subscription_id)
+        if row is None:
+            return None
+        same_url = self._webhook_for(owner_id, config["url"])
+        if same_url is not None and same_url.id != subscription_id:
+            raise SubscriptionConflictError(
+                "you already have a webhook subscription for that url; update or delete it"
+            )
+        return self._replace(row, config=dict(config), enabled=enabled)
+
+    async def delete_webhook(self, owner_id: str, subscription_id: UUID) -> bool:
+        row = await self.get_webhook(owner_id, subscription_id)
+        if row is None:
+            return False
+        self.rows.remove(row)
+        return True

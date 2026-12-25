@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -37,7 +38,12 @@ from volundr.domain.compute import (
 from volundr.domain.guest_access import GuestCommandResult
 from volundr.domain.models import GitSource, PodSpecAdditions, Session, SessionSpec
 from volundr.domain.services.host_access_key import generate_host_access_key
-from volundr.domain.vm_runtime import VmRuntimeStageError, VmRuntimeUnavailableError
+from volundr.domain.vm_runtime import (
+    ARCHIVE_SPACE_PREFIX,
+    ArchiveSpaceError,
+    VmRuntimeStageError,
+    VmRuntimeUnavailableError,
+)
 
 
 def _archive_bytes(*members: tarfile.TarInfo) -> bytes:
@@ -559,6 +565,41 @@ def test_numeric_container_uid_gets_nss_identity(setup, tmp_path, monkeypatch):
     assert group.stat().st_mode & 0o777 == 0o600
 
 
+def _discarded(lease):
+    return lease.model_copy(update={"binding": lease.binding.model_copy(update={"discard": True})})
+
+
+async def test_a_deleted_sessions_stop_archives_nothing(setup):
+    runtime, session, _, bootstrap, lease = setup
+    runtime._ssh(lease, bootstrap)
+    commands = []
+
+    async def execute(lease, supplied_bootstrap, command, **kwargs):
+        assert "stdout" not in kwargs
+        commands.append(command)
+        return GuestCommandResult(0)
+
+    runtime._guest_access.execute = execute
+    await runtime.stop(_discarded(lease), bootstrap)
+
+    assert commands
+    assert not (runtime._data / str(session.id)).exists()
+
+
+async def test_what_stops_preserved_of_a_session_is_deleted_and_no_other_sessions(setup):
+    runtime, session, *_ = setup
+    other = runtime._data / str(uuid4()) / "session.tar"
+    for archive in (runtime._data / str(session.id) / "session.tar", other):
+        archive.parent.mkdir(mode=0o700, parents=True)
+        archive.write_bytes(b"previous")
+
+    await runtime.delete_preserved(session.id)
+    await runtime.delete_preserved(session.id)
+
+    assert not (runtime._data / str(session.id)).exists()
+    assert other.read_bytes() == b"previous"
+
+
 async def test_archive_is_atomic_and_failure_keeps_previous_copy(setup):
     runtime, session, _, bootstrap, lease = setup
     runtime._ssh(lease, bootstrap)
@@ -590,6 +631,7 @@ async def test_archive_is_atomic_and_failure_keeps_previous_copy(setup):
     await runtime.stop(lease, bootstrap)
     assert archive.read_bytes() == b"complete"
     assert "--exclude=./home/.codex/tmp" in commands[-1]
+    assert "--exclude=./home/.cache/niuu/programs" in commands[-1]
 
 
 async def test_command_failure_is_sanitized_and_timeout_kills_process(setup, monkeypatch):
@@ -1187,3 +1229,59 @@ def test_a_tunnel_that_never_answers_fails_the_start_naming_the_port():
     assert result.returncode == 1
     assert f"{vm_slot_supervisor.STAGE_PREFIX}callbacks" in result.stderr
     assert f"127.0.0.1:{port}" in result.stderr and "connect_timeout_seconds" in result.stderr
+
+
+@pytest.mark.parametrize("full", [True, False])
+async def test_an_archive_that_fails_says_when_forges_data_directory_is_full(
+    setup, monkeypatch, full
+):
+    runtime, session, spec, bootstrap, lease = setup
+
+    async def write(_lease, _bootstrap, _command, **kwargs):
+        # The SSH client writes to the file's descriptor directly.
+        os.write(kwargs["stdout"].fileno(), b"x" * 10)
+        raise RuntimeError("VM SSH command failed with exit code 1; inspect the guest")
+
+    runtime._guest_access.execute = AsyncMock(side_effect=write)
+    real = os.statvfs
+    monkeypatch.setattr(
+        module.os,
+        "statvfs",
+        lambda path: (
+            os.statvfs_result((4096, 4096, 10, 0, 0, 10, 0, 0, 0, 255)) if full else real(path)
+        ),
+    )
+    hits = []
+    monkeypatch.setattr(module, "record_cap_hit", lambda knob, message: hits.append(knob))
+
+    if full:
+        with pytest.raises(ArchiveSpaceError) as raised:
+            await runtime._archive_data(lease, bootstrap)
+        message = str(raised.value)
+        assert message.startswith(ARCHIVE_SPACE_PREFIX + " has 0 bytes free")
+        assert "stopped after 10 bytes when the volume filled" in message
+        assert "raise the chart's storage.sessions.size" in message
+        assert hits == ["storage.sessions.size"]
+    else:
+        with pytest.raises(RuntimeError, match="exit code 1"):
+            await runtime._archive_data(lease, bootstrap)
+        assert hits == []
+    assert list((runtime._data / str(session.id)).iterdir()) == []
+
+
+async def test_an_archive_the_volume_cannot_hold_is_refused_before_it_starts(setup, monkeypatch):
+    runtime, session, spec, bootstrap, lease = setup
+    runtime._guest_access.execute = AsyncMock()
+    free = os.statvfs(runtime._data).f_bavail * os.statvfs(runtime._data).f_frsize
+    monkeypatch.setattr(
+        runtime, "_archive_size", AsyncMock(return_value=free + 3 * 2**30), raising=False
+    )
+    hits = []
+    monkeypatch.setattr(module, "record_cap_hit", lambda knob, message: hits.append(knob))
+
+    with pytest.raises(ArchiveSpaceError, match="needs at least") as raised:
+        await runtime._archive_data(lease, bootstrap)
+
+    assert "needs at least" in str(raised.value)
+    runtime._guest_access.execute.assert_not_awaited()
+    assert hits == ["storage.sessions.size"]

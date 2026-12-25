@@ -394,3 +394,17 @@ def test_registry_rebuild_with_a_missing_home_logs_the_reason_as_an_error(
         record.levelname == "ERROR" and "does not exist" in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_present_file_has_no_size_cap_unless_one_is_set(client, tmp_path, monkeypatch):
+    from skuld import broker as bmod
+    from skuld.config import SkuldSettings
+
+    assert SkuldSettings().max_presented_file_bytes == 0
+    monkeypatch.setattr(bmod.broker._settings, "max_presented_file_bytes", 0)
+    big = tmp_path / "big.bin"
+    with big.open("wb") as handle:
+        handle.truncate(60 * 1024 * 1024)  # sparse: past the old 50 MiB cap
+    response = client.post("/api/present-file", json={"path": str(big)})
+    assert response.status_code == 200, response.text
+    assert response.json()["size"] == 60 * 1024 * 1024

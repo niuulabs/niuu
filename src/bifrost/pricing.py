@@ -27,7 +27,8 @@ class ModelPricing:
 
 # ---------------------------------------------------------------------------
 # Built-in pricing snapshot — USD/million tokens as of 2026-04, with the
-# Claude Fable 5.1 / Opus 5.5 and GPT-6 rows added 2026-09, Claude Fable 5.2 2026-11-09.
+# Claude Fable 5.1 / Opus 5.5 and GPT-6 rows added 2026-09, Claude Fable 5.2 2026-11-09,
+# and Claude Opus 5.6 / Sonnet 5.6 2026-12.
 # These can be overridden or extended through BifrostConfig.pricing.
 # ---------------------------------------------------------------------------
 BUILTIN_PRICING: dict[str, ModelPricing] = {
@@ -43,6 +44,18 @@ BUILTIN_PRICING: dict[str, ModelPricing] = {
         output_per_million=50.00,
         cache_creation_per_million=12.50,
         cache_read_per_million=0.25,
+    ),
+    "claude-opus-5-6": ModelPricing(
+        input_per_million=4.00,
+        output_per_million=20.00,
+        cache_creation_per_million=5.00,
+        cache_read_per_million=0.20,
+    ),
+    "claude-sonnet-5-6": ModelPricing(
+        input_per_million=2.00,
+        output_per_million=10.00,
+        cache_creation_per_million=2.50,
+        cache_read_per_million=0.10,
     ),
     "claude-opus-5-5": ModelPricing(
         input_per_million=4.00,
@@ -70,8 +83,17 @@ BUILTIN_PRICING: dict[str, ModelPricing] = {
     ),
     # OpenAI ─────────────────────────────────────────────────────────────────
     # OpenAI bills no cache writes; cached input reads are 90% off.
+    "gpt-6.3-astra": ModelPricing(
+        input_per_million=8.00, output_per_million=40.00, cache_read_per_million=0.80
+    ),
+    "gpt-6.2-astra": ModelPricing(
+        input_per_million=8.00, output_per_million=40.00, cache_read_per_million=0.40
+    ),
     "gpt-6-astra": ModelPricing(
         input_per_million=10.00, output_per_million=50.00, cache_read_per_million=1.00
+    ),
+    "gpt-6.2-sol": ModelPricing(
+        input_per_million=2.00, output_per_million=10.00, cache_read_per_million=0.20
     ),
     "gpt-6-sol": ModelPricing(
         input_per_million=2.00, output_per_million=10.00, cache_read_per_million=0.20

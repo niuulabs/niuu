@@ -122,6 +122,10 @@ NON_BROADCAST_KINDS: frozenset[str] = frozenset(
 # like any broker frame, so live, replay and cold reads carry it alike (INV-5).
 TURN_INTERRUPTED_KIND = "turn_interrupted"
 
+# The frame that settles a question card; one that dismissed it closes the question in the
+# conversation record too (``apply_question_closure``, LEX-1979).
+QUESTION_RESOLVED_KIND = "ask_user_resolved"
+
 # Per-connect handshake/preamble frames: addressed to ONE freshly-connecting
 # socket, NOT the canonical shared stream (SRD FR-7 / INV-5). On every browser
 # connect the broker emits a ``system`` "Connected to session …" welcome and a
@@ -268,7 +272,7 @@ def assistant_turn_id(session_id: str, seq: int, role: str = "assistant") -> str
 # frames) and the rebuild (below) call ``steering_state_from_frame`` so they cannot diverge.
 
 # Frame kinds that carry a user-turn delivery-state transition, keyed by the user-turn id.
-_STEERING_FRAME_KINDS = frozenset({"user_confirmed", "user_active", "user_delivery_failed"})
+STEERING_FRAME_KINDS = frozenset({"user_confirmed", "user_active", "user_delivery_failed"})
 
 
 def steering_state_from_frame(kind: str, payload: dict) -> str | None:
@@ -829,6 +833,9 @@ def _result_error_text(payload: dict) -> str:
 # --------------------------------------------------------------------------- batch driver
 
 
+# Markers of a hole or a collision in the log: not content, but they veto text repair.
+GAP_KINDS = frozenset({"log_gap", "log_conflict"})
+
 # Frame kinds that are session chrome / control, never conversational content.
 _IGNORED_KINDS = frozenset(
     {
@@ -849,7 +856,7 @@ _IGNORED_KINDS = frozenset(
     }
 )
 
-_CONVERSATIONAL_KINDS = frozenset(
+CONVERSATIONAL_KINDS = frozenset(
     {
         "user",
         "user_confirmed",
@@ -954,13 +961,13 @@ def reduce_frames(
         # Raw DB reads carry the boundary marker; public replay filters it out,
         # so native provenance supplies the SAME boundary at the next live frame.
         if imported_prefix_open and (
-            k == "history_import" or (not is_imported and k in _CONVERSATIONAL_KINDS)
+            k == "history_import" or (not is_imported and k in CONVERSATIONAL_KINDS)
         ):
             flush(status="interrupted")
             imported_prefix_open = False
         if is_imported:
             imported_prefix_open = True
-        if k == "ask_user_resolved":
+        if k == QUESTION_RESOLVED_KIND:
             # The live broker closes a dismissed question as this frame arrives (LEX-1979).
             apply_question_closure(acc.parts, turns, p, _stamp_iso(_ts_of(r)))
             continue
@@ -981,7 +988,7 @@ def reduce_frames(
             pending_error = None
             continue
 
-        if k in _STEERING_FRAME_KINDS:
+        if k in STEERING_FRAME_KINDS:
             _record_steering(steering, k, p, seq)
             # user_confirmed also seeds/dedups the user turn (handled below); user_active /
             # user_delivery_failed carry no content, so they are pure state transitions.
@@ -1342,7 +1349,7 @@ def apply_question_closures(turns: list[dict], frames: list[Frame]) -> list[dict
     rows = [
         row
         for row in sorted(frames, key=lambda frame: frame.seq)
-        if row.kind == "ask_user_resolved"
+        if row.kind == QUESTION_RESOLVED_KIND
         and isinstance(row.payload, dict)
         and question_closure(row.payload) is not None
     ]

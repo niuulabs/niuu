@@ -7,11 +7,14 @@ to the broker the way Forge's WebSocket frame, the mesh and a room relay hand it
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from niuu import cap_telemetry
 from niuu.domain.message_author import MessageAuthor
@@ -37,8 +40,11 @@ from skuld.peer_inbox import (
     PeerMessageRefusedError,
     peer_channel,
     peer_turn_id,
+    peer_turn_sender,
     render_peer_turn,
 )
+from tests.test_adapters.test_rest_session_log import InMemoryLog, allow_log_access
+from volundr.adapters.inbound.rest_session_log import create_session_log_router
 
 SESSION_ID = "6f1f0b52-7f4e-4a53-9b0b-3f4a2f2b9a11"
 SENDER_ID = "0c2d9b7e-1a4f-4c60-8f35-2b9d7e1a5c43"
@@ -121,7 +127,7 @@ def _sent_texts(broker: Broker) -> list[str]:
 def _restart_frames(broker: Broker) -> list[SimpleNamespace]:
     """The broker's durable log as hydration hands it back after a restart."""
     return [
-        SimpleNamespace(kind=e["kind"], payload=e["payload"])
+        SimpleNamespace(seq=e["seq"], kind=e["kind"], payload=e["payload"])
         for e in broker._event_log_buffer
         if e["kind"] == PEER_MESSAGE_FRAME
     ]
@@ -351,6 +357,12 @@ class TestTheTurnBoundary:
         assert turn.content == render_for_harness(envelope)
         assert turn.id == peer_turn_id(SESSION_ID, ["msg-1"])
         assert turn.metadata["peer_messages"] == ["msg-1"]
+        assert turn.metadata["sender"] == {
+            "kind": "agent",
+            "sub_kind": "session",
+            "name": "planner",
+            "id": SENDER_ID,
+        }
         broker._complete_trace_span.assert_awaited()
         assert broker._complete_trace_span.await_args.kwargs["attributes"] == {
             "source": "peer_message"
@@ -374,6 +386,11 @@ class TestTheTurnBoundary:
         assert text.startswith("[3 messages arrived while you were working, oldest first]")
         assert text.index("first") < text.index("second") < text.index("third")
         assert broker._conversation_turns[0].metadata["peer_messages"] == ["m-1", "m-2", "m-3"]
+        # Several senders: no one of them is named as the author.
+        assert broker._conversation_turns[0].metadata["sender"] == {
+            "kind": "agent",
+            "sub_kind": "session",
+        }
         assert [f["injected"] for f in _peer_frames(broker)[-3:]] == [True, True, True]
 
     async def test_a_delivered_message_is_not_handed_over_a_second_time(self, tmp_path) -> None:
@@ -505,6 +522,13 @@ class TestWorkflowStepsGoFirst:
         assert _sent_texts(broker) == [render_for_harness(_message())]
 
 
+def _serve_restart_reads(monkeypatch, fetch_state) -> None:
+    """A restart's two reads: *fetch_state* answers the broker's kind-filtered state read."""
+    monkeypatch.setattr("skuld.broker.read_durable_head", AsyncMock(return_value=1))
+    monkeypatch.setattr("skuld.broker.fetch_durable_state_frames", fetch_state)
+    monkeypatch.setattr("skuld.broker.fetch_durable_history", AsyncMock(return_value=[]))
+
+
 class TestRestart:
     async def test_a_fresh_start_restores_the_inbox_even_without_a_resume(
         self, tmp_path, monkeypatch
@@ -513,11 +537,8 @@ class TestRestart:
         await _accept(before, _message())
         frames = _restart_frames(before)
 
-        async def fetch(*_args, on_frames, **_kwargs):
-            on_frames(frames)
-            return []
-
-        monkeypatch.setattr("skuld.broker.fetch_durable_history", fetch)
+        # The whole state read holds the inbox; the projected author/turn-end reads none.
+        _serve_restart_reads(monkeypatch, AsyncMock(side_effect=[frames, [], []]))
         after = _inbox_broker(tmp_path)
         after._rejoin_room_members = AsyncMock()
         assert not after._settings.session.resume_session_id
@@ -526,15 +547,118 @@ class TestRestart:
 
         assert after._peer_messages_waiting() is True
 
+    async def test_terminal_frames_past_the_budget_cost_neither_inbox_nor_conversation(
+        self, tmp_path
+    ) -> None:
+        """An interactive coordinator restarts over Forge's real log route.
+
+        Its log is mostly terminal frames (sneid-coordinator's was ~1 GB of them). The inbox
+        is read with Forge's kind filter, and the conversation with it too, its pane repaints
+        collapsed, so neither read reaches a budget far below the log's size.
+        """
+        cap_telemetry.reset_cap_hits()
+        before = _inbox_broker(tmp_path, activity="active")
+        await _accept(before, _message())
+        held = [e for e in before._event_log_buffer if e["kind"] == PEER_MESSAGE_FRAME]
+        screen = {"type": "terminal_frame", "rows": ["x" * 400] * 20}
+        terminal = [
+            {"seq": held[-1]["seq"] + n, "kind": "terminal_frame", "payload": screen}
+            for n in range(1, 40)
+        ]
+        app = FastAPI()
+        repo = InMemoryLog()
+        app.include_router(create_session_log_router(repo, session_service=allow_log_access(app)))
+        async with httpx.AsyncClient(
+            base_url="http://forge.test", transport=httpx.ASGITransport(app=app)
+        ) as client:
+            stored = await client.post(
+                f"/api/v1/forge/sessions/{SESSION_ID}/log",
+                json={"entries": [*held, *terminal]},
+            )
+            assert stored.status_code == 201
+            after = _inbox_broker(tmp_path, history_hydration_max_bytes=64 * 1024)
+            after._http_client = client
+            after._rejoin_room_members = AsyncMock()
+
+            await after._hydrate_conversation_history()
+
+        assert sum(len(json.dumps(frame)) for frame in terminal) > 64 * 1024
+        assert after._peer_inbox_restore_failure is None
+        assert after._peer_messages_waiting() is True
+        assert cap_telemetry.cap_hit_counts() == {}
+        assert cap_telemetry.degraded_counts() == {}
+        assert after._history_incomplete is False
+        acceptance = await _accept(after, _message("msg-2"))
+        assert acceptance.duplicate is False
+
+    async def test_tool_output_past_the_budget_costs_no_broker_state(self, tmp_path) -> None:
+        """A long session restarts over Forge's real log route.
+
+        Its ``user`` frames are mostly tool output (paint-locomotive-shed-and-shop held 94
+        MiB of them on 2026-12-07, past the 64 MiB budget). The broker reads them only for
+        their authors, projected by Forge, so the inbox, the authors and the open-question
+        fold restore however much output the session produced. The conversation fold,
+        which needs that output, still hits the budget loudly and on its own.
+        """
+        cap_telemetry.reset_cap_hits()
+        before = _inbox_broker(tmp_path, activity="active")
+        await _accept(before, _message())
+        held = [e for e in before._event_log_buffer if e["kind"] == PEER_MESSAGE_FRAME]
+        seq = held[-1]["seq"]
+        humans = [
+            {
+                "seq": seq + n,
+                "kind": "user",
+                "payload": {
+                    "type": "user",
+                    "content": f"hello from {name}",
+                    "author": MessageAuthor(f"u-{name}", name).to_dict(),
+                },
+            }
+            for n, name in ((1, "ada"), (2, "bob"))
+        ]
+        output = {"type": "tool_result", "tool_use_id": "t", "content": "x" * 8000}
+        tool_results = [
+            {
+                "seq": seq + 2 + n,
+                "kind": "user",
+                "payload": {"type": "user", "message": {"content": [output]}, "content": [output]},
+            }
+            for n in range(1, 20)
+        ]
+        turn_end = {"seq": seq + 22, "kind": "result", "payload": {"type": "result", "result": ""}}
+        app = FastAPI()
+        repo = InMemoryLog()
+        app.include_router(create_session_log_router(repo, session_service=allow_log_access(app)))
+        async with httpx.AsyncClient(
+            base_url="http://forge.test", transport=httpx.ASGITransport(app=app)
+        ) as client:
+            stored = await client.post(
+                f"/api/v1/forge/sessions/{SESSION_ID}/log",
+                json={"entries": [*held, *humans, *tool_results, turn_end]},
+            )
+            assert stored.status_code == 201
+            after = _inbox_broker(tmp_path, history_hydration_max_bytes=64 * 1024)
+            after._http_client = client
+            after._rejoin_room_members = AsyncMock()
+
+            await after._hydrate_conversation_history()
+
+        assert sum(len(json.dumps(frame)) for frame in tool_results) > 64 * 1024
+        assert after._peer_inbox_restore_failure is None
+        assert after._peer_messages_waiting() is True
+        assert after._human_author_ids == {"u-ada", "u-bob"}
+        assert cap_telemetry.degraded_counts() == {"skuld.history.conversation": 1}
+        assert cap_telemetry.cap_hit_counts() == {"history_hydration_max_bytes": 1}
+
     async def test_an_inbox_that_could_not_be_restored_refuses_peers_loudly(
         self, tmp_path, monkeypatch
     ) -> None:
         cap_telemetry.reset_cap_hits()
 
-        async def fetch(*_args, **_kwargs):
-            raise RuntimeError("forge log unreachable")
-
-        monkeypatch.setattr("skuld.broker.fetch_durable_history", fetch)
+        _serve_restart_reads(
+            monkeypatch, AsyncMock(side_effect=RuntimeError("forge log unreachable"))
+        )
         broker = _inbox_broker(tmp_path)
 
         await broker._hydrate_conversation_history()
@@ -1490,3 +1614,23 @@ class TestATeamAgentKeepsItsTeammateTurnsOutOfTheRoom:
         agent._turn_kept_from_room = False
         await agent._handle_cli_event({"type": "assistant", "message": {"content": []}})
         agent._work_sharer.cli_event.assert_awaited_once()
+
+
+def test_a_mesh_peer_on_another_node_is_named_with_its_host() -> None:
+    envelope = _message(
+        sender=PeerAddress(PeerKind.MESH_PEER, "peer-7", name="stokk-cad-demo", node="valhalla")
+    )
+
+    assert peer_turn_sender([PeerInboxEntry(envelope, "t")]) == {
+        "kind": "agent",
+        "sub_kind": "session",
+        "name": "stokk-cad-demo",
+        "id": "peer-7",
+        "host": "valhalla",
+    }
+
+
+def test_one_sender_in_a_batch_is_still_named() -> None:
+    entries = [PeerInboxEntry(_message(f"m-{n}"), "t") for n in range(2)]
+
+    assert peer_turn_sender(entries)["name"] == "planner"

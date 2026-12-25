@@ -14,6 +14,11 @@ once deploy it once (the second create is a 409 and reads the first). Beside it:
   (a 409 reads the winner's), never owned by the HelmRelease, so deleting the release
   keeps it.
 
+The gateway upgrades what it provisioned when it starts (``upgrade_memory_systems``):
+each release's chart version, chart source and values are set to what this target is
+configured with, so hand edits to them are replaced. A release suspended in Flux is left
+as it is.
+
 gbrain is initialised database-only (the chart's ``--db-only``) on its own PostgreSQL
 (CloudNativePG, ``postgres.enabled``) unless ``memory_values`` says otherwise.
 """
@@ -22,6 +27,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import logging
 import secrets
 from typing import Any
 
@@ -41,6 +47,8 @@ from niuu.adapters.flux import (
     FluxHelmReleases,
     create_flux_api_client,
 )
+
+logger = logging.getLogger(__name__)
 
 #: The only knowledge backend this target deploys.
 GBRAIN = "gbrain"
@@ -481,28 +489,88 @@ class FluxKnowledgeDeploymentAdapter(FluxHelmReleases, KnowledgeDeploymentPort):
 
     async def memory_systems(self) -> list[MemorySystemRecord]:
         try:
-            api = await self._get_api()
-            listed = await api.list_namespaced_custom_object(
-                HELMRELEASE_GROUP,
-                HELMRELEASE_VERSION,
-                self.namespace,
-                HELMRELEASE_PLURAL,
-                label_selector=f"niuu.world/managed-by={MEMORY_MANAGED_BY}",
-            )
-            records = []
-            for release in listed["items"]:
-                tenant_id = release["metadata"].get("annotations", {}).get(_TENANT_ANNOTATION)
-                if not tenant_id:
-                    raise MemoryProvisioningError(
-                        f"memory system {release['metadata']['name']} has no "
-                        f"{_TENANT_ANNOTATION} annotation; it was not made by the gateway"
-                    )
-                records.append(await self._memory_record(release, tenant_id))
-            return records
+            return [
+                await self._memory_record(release, tenant_id)
+                for release, tenant_id in await self._memory_releases()
+            ]
         except self._provisioning_errors() as exc:
             raise MemoryProvisioningError(
                 f"cannot list memory systems in namespace {self.namespace}: {exc}"
             ) from exc
+
+    async def upgrade_memory_systems(self) -> list[str]:
+        try:
+            upgraded = []
+            for release, tenant_id in await self._memory_releases():
+                if await self._upgrade_memory_release(release, tenant_id):
+                    upgraded.append(release["metadata"]["name"])
+            return upgraded
+        except self._provisioning_errors() as exc:
+            raise MemoryProvisioningError(
+                f"cannot upgrade memory systems in namespace {self.namespace}: {exc}"
+            ) from exc
+
+    async def _memory_releases(self) -> list[tuple[dict[str, Any], str]]:
+        """Every memory system's HelmRelease with the org it belongs to."""
+        api = await self._get_api()
+        listed = await api.list_namespaced_custom_object(
+            HELMRELEASE_GROUP,
+            HELMRELEASE_VERSION,
+            self.namespace,
+            HELMRELEASE_PLURAL,
+            label_selector=f"niuu.world/managed-by={MEMORY_MANAGED_BY}",
+        )
+        releases = []
+        for release in listed["items"]:
+            tenant_id = self._owner(release)
+            if not tenant_id:
+                raise MemoryProvisioningError(
+                    f"memory system {release['metadata']['name']} has no "
+                    f"{_TENANT_ANNOTATION} annotation; it was not made by the gateway"
+                )
+            releases.append((release, tenant_id))
+        return releases
+
+    async def _upgrade_memory_release(self, release: dict[str, Any], tenant_id: str) -> bool:
+        """Set *release* to what this target deploys now; False when nothing was changed."""
+        name = release["metadata"]["name"]
+        desired = self._memory_release(name, tenant_id)["spec"]
+        chart = desired["chart"]["spec"]
+        current = release["spec"]
+        running = current["chart"]["spec"]
+        if current.get("values") == desired["values"] and all(
+            running.get(key) == chart[key] for key in ("version", "sourceRef")
+        ):
+            return False
+        if current.get("suspend"):
+            logger.warning(
+                "memory: HelmRelease %s is suspended, so it stays on gbrain chart %s "
+                "(configured: %s); resume it and restart the gateway to upgrade it",
+                name,
+                running.get("version"),
+                chart["version"],
+            )
+            return False
+        await self._json_patch_helmrelease(
+            name,
+            [
+                {"op": "replace", "path": "/spec/chart/spec/version", "value": chart["version"]},
+                {
+                    "op": "replace",
+                    "path": "/spec/chart/spec/sourceRef",
+                    "value": chart["sourceRef"],
+                },
+                {"op": "add", "path": "/spec/values", "value": desired["values"]},
+            ],
+        )
+        logger.info(
+            "memory: upgrading HelmRelease %s of org %r from gbrain chart %s to %s",
+            name,
+            tenant_id,
+            running.get("version"),
+            chart["version"],
+        )
+        return True
 
     def _memory_values(self, name: str, tenant_id: str) -> dict[str, Any]:
         if not self._configured(GBRAIN):
@@ -524,12 +592,13 @@ class FluxKnowledgeDeploymentAdapter(FluxHelmReleases, KnowledgeDeploymentPort):
         values["niuu"] = {"cluster": self.cluster, "instanceId": name, "tenantId": tenant_id}
         return values
 
-    async def _create_memory_release(self, name: str, tenant_id: str) -> tuple[dict, bool]:
-        from kubernetes_asyncio.client.exceptions import ApiException
-
-        body = self._build_helmrelease(
+    def _memory_release(self, name: str, tenant_id: str) -> dict[str, Any]:
+        """The HelmRelease this target deploys for *tenant_id* now."""
+        # First: it names the missing setting when no chart or image is configured.
+        values = self._memory_values(name, tenant_id)
+        return self._build_helmrelease(
             name,
-            self._memory_values(name, tenant_id),
+            values,
             chart_name=GBRAIN,
             chart_version=self.versions[GBRAIN],
             labels={
@@ -539,6 +608,11 @@ class FluxKnowledgeDeploymentAdapter(FluxHelmReleases, KnowledgeDeploymentPort):
             },
             annotations={_TENANT_ANNOTATION: tenant_id, "niuu.world/instance-name": name},
         )
+
+    async def _create_memory_release(self, name: str, tenant_id: str) -> tuple[dict, bool]:
+        from kubernetes_asyncio.client.exceptions import ApiException
+
+        body = self._memory_release(name, tenant_id)
         api = await self._get_api()
         try:
             created = await api.create_namespaced_custom_object(

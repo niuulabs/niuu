@@ -85,6 +85,7 @@ nav:
       - Workflows:
           - Overview: architecture/workflows/index.md
           - Runs, gates and reviews: architecture/workflows/runs.md
+          - Run progress webhooks: architecture/workflows/progress-webhooks.md
           - Trackers and projects: architecture/workflows/trackers-and-projects.md
           - Personas: architecture/workflows/personas.md
       - Security:

@@ -7,15 +7,21 @@ import logging
 import socket
 import typing
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from niuu.adapters.forge_request_signature import ForgeRequestSigner, ForgeRequestVerifier
+from niuu.adapters.outbound.forge_peering_http import GuildPeerClient
+from niuu.adapters.routed_integrations import RoutedIntegrationRepository
 from niuu.adapters.workload_identity.key_file import (
     SigningKeyFileError,
     load_or_create_rsa_key_pem,
 )
 from niuu.config_models import WorkloadIdentityConfig
+from niuu.domain.forge_peering import FORGE_REQUEST_PATH
+from niuu.domain.guild_membership import GuildMembership
 from niuu.domain.services.forge_session_token import ForgeSessionTokenService
 from niuu.domain.services.mesh_certificate import MeshCertificateIssuer
 from niuu.domain.services.workload_identity import WorkloadIdentityService
@@ -24,6 +30,7 @@ from niuu.mesh.config import MeshAttestationConfig
 from niuu.mesh.platform_events import SigningBus
 from niuu.mesh.platform_identity import start_platform_signer
 from niuu.ports.credentials import CredentialRefreshLockPort
+from niuu.ports.forge_peering import ForgeRequestNonces
 from niuu.ports.http_auth import HttpAuthPort
 from niuu.ports.workload_identity import WorkloadTokenIssuer
 from niuu.utils import import_class, resolve_secret_kwargs
@@ -39,6 +46,7 @@ from volundr.adapters.outbound.mesh_revocation import MeshRevocationPublisher
 from volundr.adapters.outbound.mesh_settings import parse_mesh_settings
 from volundr.config import ALLOW_ALL_IDENTITY_ADAPTERS, Settings
 from volundr.domain.mesh_peer_claims import MeshPeerClaims
+from volundr.domain.notification_ports import NotificationRuleRepository
 from volundr.domain.ports import (
     ArchiveStorePort,
     AuthorizationPort,
@@ -61,7 +69,9 @@ from volundr.domain.project_memory import (
     ProjectMemoryRepository,
     ProjectMemoryResolver,
 )
+from volundr.domain.project_ports import ProjectMemberRepository
 from volundr.domain.services.client_credentials import ClientCredentialsMinter
+from volundr.domain.services.forge_peer_key import ForgePeerKeyService
 from volundr.domain.services.integration_registry import IntegrationRegistry
 from volundr.domain.services.mesh_identity import ForgeMeshCertificateSource
 from volundr.domain.services.oauth_clients import (
@@ -73,6 +83,8 @@ from volundr.domain.services.oauth_token_refresh import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     OAuthTokenRefreshService,
 )
+from volundr.domain.services.project_teams import ProjectTeamService
+from volundr.domain.services.projects import ProjectService
 from volundr.domain.services.session_voice import (
     SessionVoiceCredentialService,
     VoiceProviderBinding,
@@ -189,6 +201,8 @@ def _create_forge_session_tokens(
 def create_session_voice_service(
     settings: Settings,
     credential_store: CredentialStorePort,
+    integrations: IntegrationRepository | None = None,
+    integration_vendors: Mapping[str, str] | None = None,
 ) -> SessionVoiceCredentialService | None:
     """The minter of session voice credentials, or ``None`` when voice is disabled.
 
@@ -224,7 +238,12 @@ def create_session_voice_service(
             credential_key=provider.credential_key,
         )
     logger.info("Session voice: minting credentials for %s", ", ".join(sorted(providers)))
-    return SessionVoiceCredentialService(credential_store, providers)
+    return SessionVoiceCredentialService(
+        credential_store,
+        providers,
+        integrations=integrations,
+        integration_vendors=integration_vendors,
+    )
 
 
 def _create_mesh_certificate_issuer(
@@ -541,6 +560,80 @@ async def integration_database_pool(settings: Settings, service_pool):
 
     async with database_pool(settings.database.model_copy(update={"name": name})) as pool:
         yield pool
+
+
+def create_integration_repository(settings: Settings, integration_pool, own_pool):
+    """The integration connections this Forge reads: its database, or the configured store.
+
+    A store that answers only for the calling person cannot hold a connection a project
+    owns, so those are kept in this Forge's own database, beside the project.
+    """
+    from volundr.adapters.outbound.postgres_integrations import PostgresIntegrationRepository
+
+    config = settings.integrations.repository
+    if config is None:
+        return PostgresIntegrationRepository(integration_pool)
+    repository = import_class(config.adapter)(
+        **resolve_secret_kwargs(config.kwargs, config.secret_kwargs_env)
+    )
+    if repository.holds_project_connections:
+        return repository
+    return RoutedIntegrationRepository(repository, PostgresIntegrationRepository(own_pool))
+
+
+def create_project_team_service(
+    settings: Settings,
+    projects: ProjectService,
+    *,
+    members: ProjectMemberRepository,
+    integrations: IntegrationRepository,
+    rules: NotificationRuleRepository,
+    pool,
+    guild_membership: GuildMembership | None,
+) -> ProjectTeamService:
+    """Share project teams through the Guild this Forge belongs to, when it belongs to one."""
+    from volundr.adapters.outbound.http_team_guild import HttpTeamGuild
+    from volundr.adapters.outbound.postgres_project_team_sync import (
+        PostgresProjectTeamSyncRepository,
+    )
+
+    instance = guild_membership.instance if guild_membership is not None else None
+    guild = None
+    if guild_membership is not None and instance is not None:
+        guild = HttpTeamGuild(
+            guild_membership.guild_url,
+            timeout_seconds=settings.projects.team_guild_timeout_seconds,
+        )
+    teams = ProjectTeamService(
+        projects,
+        members=members,
+        integrations=integrations,
+        rules=rules,
+        sync=PostgresProjectTeamSyncRepository(pool),
+        guild=guild,
+        instance_id=instance.id if instance is not None else "",
+        # Its connections are the integrations service's own database, the shared store.
+        keeps_shared_connections=bool(settings.integrations.database_name)
+        and settings.integrations.repository is None,
+        refresh_after_seconds=settings.projects.team_refresh_after_seconds,
+    )
+    if guild is not None:
+        projects.team_changed = teams.changed
+        projects.team_is_copy = teams.is_copy
+    return teams
+
+
+def project_identity(settings: Settings, guild_membership: GuildMembership | None) -> str:
+    """The name this Forge is configured to use in project links.
+
+    ``projects.instance_id``, else its instance id in its Guild (the id its sessions are
+    already stamped with); empty when neither is configured.
+    """
+    if settings.projects.instance_id:
+        return settings.projects.instance_id
+    if guild_membership is None or guild_membership.instance is None:
+        return ""
+    return guild_membership.instance.id
 
 
 def _create_codex_credential_broker(
@@ -1213,3 +1306,51 @@ async def _sign_forge_platform_events(
     if signer is None:
         return bus
     return SigningBus(bus, signer)
+
+
+@dataclass(frozen=True)
+class ForgePeering:
+    """This Forge's signing identity, its way to the Guild and its check on incoming requests."""
+
+    signer: ForgeRequestSigner
+    client: GuildPeerClient
+    verifier: ForgeRequestVerifier
+
+
+async def build_forge_peering(
+    settings: Settings,
+    guild_membership: GuildMembership | None,
+    *,
+    store: CredentialStorePort,
+    lock: CredentialRefreshLockPort,
+    nonces: ForgeRequestNonces,
+) -> ForgePeering | None:
+    """Cross-Forge requests, when ``guild.peering.enabled``; ``None`` when it is off.
+
+    Enabled without the Forge's Guild identity, or with a credential store that cannot
+    keep the signing key, is fatal at startup.
+    """
+    config = settings.guild.peering
+    if not config.enabled:
+        return None
+    if guild_membership is None or guild_membership.instance is None:
+        raise ValueError(
+            "guild.peering.enabled needs guild.url, guild.instanceId, guild.instanceName and "
+            "guild.instanceSlug: this Forge signs requests as that Guild instance"
+        )
+    forge_id = guild_membership.instance.id
+    signer = ForgeRequestSigner(forge_id, await ForgePeerKeyService(store, lock).ensure(forge_id))
+    client = GuildPeerClient(
+        guild_membership.guild_url,
+        signer,
+        timeout_seconds=config.request_timeout_seconds,
+    )
+    verifier = ForgeRequestVerifier(
+        directory=client,
+        nonces=nonces,
+        path=FORGE_REQUEST_PATH,
+        audience=forge_id,
+        target=forge_id,
+        max_age_seconds=config.signature_max_age_seconds,
+    )
+    return ForgePeering(signer=signer, client=client, verifier=verifier)

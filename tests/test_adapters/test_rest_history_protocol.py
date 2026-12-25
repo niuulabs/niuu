@@ -39,6 +39,9 @@ async def setup_api(
     source = source if source is not None else rows(50)
     archive = AsyncMock()
     archive.get_transcript.side_effect = lambda sid: {"turns": copy.deepcopy(source)}
+    archive.get_shallow_transcript.side_effect = lambda sid, *, elide_turn: {
+        "turns": [elide_turn(turn) for turn in copy.deepcopy(source)]
+    }
     archive.latest_event_seq.return_value = 0
     app = FastAPI()
     app.include_router(
@@ -127,6 +130,7 @@ async def test_actual_http_pages_survive_appends_and_refresh_without_duplicates(
             }
             assert captures[1]["cursor"] == first["older_cursor"]
             archive.get_transcript.assert_not_awaited()
+            archive.get_shallow_transcript.assert_not_awaited()
 
 
 @pytest.mark.parametrize("mode", ["archive", "legacy_gateway"])
@@ -155,6 +159,7 @@ async def test_new_gateway_gap_or_busy_cannot_switch_to_stale_archive(monkeypatc
         )
     assert response.status_code == upstream_status
     archive.get_transcript.assert_not_awaited()
+    archive.get_shallow_transcript.assert_not_awaited()
 
 
 @pytest.mark.parametrize("mode", ["archive", "legacy_gateway", "gateway"])
@@ -219,6 +224,7 @@ async def test_history_and_expansion_use_existing_authorization_adapter(monkeypa
         assert client.get(url + "/turns/0").status_code == 403
     assert captures == []
     archive.get_transcript.assert_not_awaited()
+    archive.get_shallow_transcript.assert_not_awaited()
 
 
 @pytest.mark.parametrize("mode", ["archive", "legacy_gateway", "gateway"])
@@ -258,7 +264,7 @@ async def test_a_first_page_while_the_broker_is_not_serving_comes_from_the_log(m
     body = response.json()
     assert body["history_protocol"] == 2 and body["total_turns"] == 50
     assert [t["id"] for t in body["turns"]] == list(map(str, range(45, 50)))
-    archive.get_transcript.assert_awaited()
+    archive.get_shallow_transcript.assert_awaited()
 
 
 async def test_a_cursor_page_while_the_broker_is_not_serving_is_a_typed_retry(monkeypatch):

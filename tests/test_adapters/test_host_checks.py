@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import re
 import shutil
+import signal
 import subprocess
+import sys
+import time
 from uuid import uuid4
 
 import pytest
@@ -11,6 +16,7 @@ import pytest
 from tests.compute_host_fakes import Connector, make_host
 from volundr.adapters.outbound.host_checks import (
     AUDIT_SH,
+    BOUND_SH,
     DARWIN_AUDIT_SH,
     DARWIN_FACTS_SH,
     FACTS_SH,
@@ -81,8 +87,8 @@ class TestInspector:
         facts = await _inspector(access).facts(host)
         assert facts == {"cpus": 8, "memory_mib": 16384}
         [(lease, command, kwargs)] = access.calls
-        assert command == "sudo -n sh -s --"
-        assert kwargs["data"] == FACTS_SH.encode()
+        assert command == "sudo -n sh -s -- 30"
+        assert kwargs["data"] == (BOUND_SH + FACTS_SH).encode()
         assert kwargs["timeout_seconds"] == 30
         assert lease.id == host.id
         assert lease.machine.addresses == ("192.168.90.31",)
@@ -93,8 +99,8 @@ class TestInspector:
         findings = await _inspector(access).audit(host, live_slots=[3, 1], clean=False)
         assert findings == ("/tmp/x is owned by uid 61002",)
         [(_, command, kwargs)] = access.calls
-        assert command == "sudo -n sh -s -- 61000 4 1,3 2048 check"
-        assert kwargs["data"] == AUDIT_SH.encode()
+        assert command == "sudo -n sh -s -- 30 61000 4 1,3 2048 check"
+        assert kwargs["data"] == (BOUND_SH + AUDIT_SH).encode()
 
     async def test_clean_audit_of_an_empty_host(self):
         access = Access()
@@ -108,7 +114,7 @@ class TestInspector:
     async def test_a_runtime_without_slots_audits_no_slot_uids(self):
         access = Access()
         await _inspector(access, uid_base=None).audit(make_host(), live_slots=(), clean=False)
-        assert access.calls[0][1] == "sudo -n sh -s -- 0 0 '' 2048 check"
+        assert access.calls[0][1] == "sudo -n sh -s -- 30 0 0 '' 2048 check"
 
     async def test_a_mac_gets_the_macos_programs(self):
         access = Access(b"fact platform darwin\nfact cpus 10\n")
@@ -117,13 +123,23 @@ class TestInspector:
         assert await inspector.facts(host) == {"platform": "darwin", "cpus": 10}
         await inspector.audit(host, live_slots=(), clean=False)
         assert [kwargs["data"] for _, _, kwargs in access.calls] == [
-            DARWIN_FACTS_SH.encode(),
-            DARWIN_AUDIT_SH.encode(),
+            (BOUND_SH + DARWIN_FACTS_SH).encode(),
+            (BOUND_SH + DARWIN_AUDIT_SH).encode(),
         ]
-        assert access.calls[1][1] == "sudo -n sh -s -- 61000 1 '' 2048 check"
+        assert access.calls[1][1] == "sudo -n sh -s -- 30 61000 1 '' 2048 check"
 
     def test_the_linux_facts_name_the_platform(self):
         assert "fact platform $(uname -s" in FACTS_SH
+
+    async def test_a_check_out_of_time_names_the_bound_and_its_setting(self):
+        class Slow(Access):
+            async def execute(self, *args, **kwargs):
+                raise TimeoutError
+
+        with pytest.raises(
+            TimeoutError, match=r"within 30 s \(compute\.hosts\.command_timeout_seconds\)"
+        ):
+            await _inspector(Slow()).audit(make_host(), live_slots=(), clean=False)
 
     async def test_leave_runs_the_hosts_own_script(self):
         access = Access()
@@ -158,9 +174,65 @@ class TestInspector:
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX sh")
-@pytest.mark.parametrize("program", [FACTS_SH, AUDIT_SH, DARWIN_FACTS_SH, DARWIN_AUDIT_SH])
+@pytest.mark.parametrize(
+    "program", [FACTS_SH, AUDIT_SH, DARWIN_FACTS_SH, DARWIN_AUDIT_SH, BOUND_SH + DARWIN_AUDIT_SH]
+)
 def test_programs_are_valid_posix_sh(program):
     subprocess.run(["sh", "-n"], input=program.encode(), check=True)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX sh")
+class TestBound:
+    """The host ends a check itself: Forge's ssh client going away ends nothing there."""
+
+    def _run(self, program, *args, bound=BOUND_SH):
+        """Run in a process group of its own, as sshd starts a command."""
+        process = subprocess.Popen(
+            ["sh", "-s", "--", *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        stdout, stderr = process.communicate((bound + program).encode(), timeout=60)
+        return process, stdout.decode(), stderr.decode()
+
+    def _wait_until_nothing_runs(self, group):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(group, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass  # macOS: only processes nobody has reaped yet are left
+            time.sleep(0.05)
+        os.killpg(group, signal.SIGKILL)
+        pytest.fail("the check left processes running")
+
+    def test_a_check_out_of_time_is_ended_with_everything_it_started(self):
+        process, stdout, _ = self._run("echo started\nsleep 600 | cat\necho finished\n", "1")
+
+        assert stdout == "started\n"
+        assert process.returncode != 0
+        self._wait_until_nothing_runs(process.pid)
+
+    def test_a_check_in_time_gets_its_own_arguments_and_leaves_no_timer(self):
+        process, stdout, stderr = self._run('set -u\necho "$#:$1:$2:$3"\n', "600", "61000", "", "x")
+
+        assert (process.returncode, stdout, stderr) == (0, "3:61000::x\n", "")
+        self._wait_until_nothing_runs(process.pid)
+
+    def test_a_check_that_ends_while_its_timer_starts_leaves_no_timer(self):
+        started = 'sleep "$bound" &\n'
+        assert BOUND_SH.count(started) == 1
+        busy = "x=0; while [ $x -lt 60000 ]; do x=$((x+1)); done\n"
+        slow_start = BOUND_SH.replace(started, started + busy)
+
+        process, stdout, _ = self._run("sleep 0.05\necho done\n", "600", bound=slow_start)
+
+        assert (process.returncode, stdout) == (0, "done\n")
+        self._wait_until_nothing_runs(process.pid)
 
 
 class TestDirectSsh:
@@ -421,6 +493,96 @@ class TestMacAudit:
         # Slot 0's user, process and jobs are a running session's while slot 1 is audited.
         findings = self._run(tmp_path, _LEFTOVERS, "61000", "2", "", "2048", "check", "1")
         assert findings == ("niuu-slot-0 is in group admin",)
+
+    def _walk(self, tmp_path, *args):
+        """The audit's own find over folders of this test, and the folders it walked."""
+        folders = (
+            "/private/tmp",
+            "/private/var/tmp",
+            "/private/var/folders",
+            "/Users/Shared",
+            "/var/lib/niuu/slots",
+            "/var/run/niuu/slots",
+        )
+        for folder in folders:
+            (tmp_path / folder[1:]).mkdir(parents=True, exist_ok=True)
+        # In one pass: this test's folder may itself be below one of them.
+        program = re.sub(
+            rf'(?<=[ "])(?={"|".join(folders)})', lambda _: str(tmp_path), DARWIN_AUDIT_SH
+        )
+        if sys.platform != "darwin":
+            program = program.replace("! -flags +sunlnk", "")
+        log = tmp_path / "walks"
+        clean = {
+            **_LEFTOVERS,
+            "dscl": "true",
+            "ps": "true",
+            "launchctl": "exit 113",
+            "ipcs": "true",
+            "dseditgroup": "exit 67",
+            # The folders themselves are root's on a Mac and this user's here.
+            "find": f'printf \'%s\\n\' "$*" >> "{log}"\nfolder=$1; shift\n'
+            f'exec {shutil.which("find")} "$folder" -mindepth 1 "$@"',
+        }
+        shims = _shims(tmp_path / "bin", clean)
+        result = subprocess.run(
+            ["sh", "-s", "--", *args],
+            input=program.encode(),
+            capture_output=True,
+            env={"PATH": f"{shims}:/usr/bin:/bin"},
+            check=True,
+        )
+        walks = log.read_text().splitlines() if log.exists() else []
+        return parse_check_output(result.stdout.decode()).findings, walks
+
+    def test_files_are_found_in_one_walk_of_each_folder_for_every_free_slot(self, tmp_path):
+        uid = os.getuid()
+        shared = tmp_path / "Users/Shared"
+        (shared / "left behind").mkdir(parents=True)
+        (shared / "left behind" / "inside").write_text("")
+        (tmp_path / "private/tmp").mkdir(parents=True)
+        (tmp_path / "private/tmp/100%s").write_text("")
+
+        # Slot 1 of four free slots has this user's uid.
+        findings, walks = self._walk(tmp_path, str(uid - 1), "4", "", "0", "check")
+
+        # The topmost path only, whatever its name.
+        assert sorted(findings) == [
+            f"{tmp_path}/Users/Shared/left behind is owned by uid {uid}",
+            f"{tmp_path}/private/tmp/100%s is owned by uid {uid}",
+        ]
+        assert len(walks) == 6
+        for walk in walks:
+            assert [f"-uid {uid - 1 + slot} " in walk for slot in range(4)] == [True] * 4
+
+    def test_the_storage_of_live_slots_is_not_walked(self, tmp_path):
+        uid = os.getuid()
+        slots = tmp_path / "var/lib/niuu/slots"
+        for name in ("0", "1", "2", "10"):
+            (slots / name / "session").mkdir(parents=True)
+
+        # Slot 1 has this user's uid; 0 and 10 run sessions.
+        findings, _ = self._walk(tmp_path, str(uid - 1), "11", "0,10", "0", "check")
+
+        assert set(findings) == {
+            f"{slots}/1 is owned by uid {uid}",
+            f"{slots}/2 is owned by uid {uid}",
+            f"{slots}/1 still exists",
+            f"{slots}/2 still exists",
+        }
+
+    def test_one_slot_alone_walks_past_every_other_slots_storage(self, tmp_path):
+        uid = os.getuid()
+        slots = tmp_path / "var/lib/niuu/slots"
+        for name in ("0", "1", "2"):
+            (slots / name / "session").mkdir(parents=True)
+
+        findings, _ = self._walk(tmp_path, *slot_audit_arguments(uid_base=uid - 1, slot=1))
+
+        assert findings == (f"{slots}/1 still exists", f"{slots}/1 is owned by uid {uid}")
+
+    def test_with_every_slot_live_nothing_is_walked(self, tmp_path):
+        assert self._walk(tmp_path, "61000", "2", "0,1", "0", "check") == ((), [])
 
     def test_the_folder_skeleton_macos_keeps_for_a_user_is_not_a_leftover(self):
         # The skeleton is flagged sunlnk (not even root may remove it); BSD find skips it.

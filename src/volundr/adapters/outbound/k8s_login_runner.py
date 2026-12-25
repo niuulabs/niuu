@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from importlib.resources import files
 
 from volundr.domain.models import (
+    CODE_ENTRY_ENROLLMENT_METHODS,
     CredentialEnrollment,
     CredentialEnrollmentPoll,
     CredentialEnrollmentState,
@@ -28,6 +29,7 @@ class KubernetesLoginRunner(CredentialEnrollmentRunnerPort):
         codex_executable: str = "/usr/local/bin/codex",
         claude_executable: str = "/usr/local/bin/claude",
         grok_executable: str = "/usr/local/bin/grok",
+        agy_executable: str = "/usr/local/bin/agy",
         worker_interval: float = 0.1,
         cpu_request: str = "100m",
         request_timeout: float = 15,
@@ -40,9 +42,14 @@ class KubernetesLoginRunner(CredentialEnrollmentRunnerPort):
     ) -> None:
         self._image = image
         self._namespace = namespace
-        self._codex_executable = codex_executable
-        self._claude_executable = claude_executable
-        self._grok_executable = grok_executable
+        # One CLI per method; a method not listed here is not supported, never
+        # silently run with another provider's CLI.
+        self._executables = {
+            "codex_device": codex_executable,
+            "claude_setup": claude_executable,
+            "grok_device": grok_executable,
+            "antigravity_login": agy_executable,
+        }
         self._worker_interval = worker_interval
         self._cpu_request = cpu_request
         self._timeout = request_timeout
@@ -56,14 +63,10 @@ class KubernetesLoginRunner(CredentialEnrollmentRunnerPort):
         )
 
     def supports_enrollment(self, method: str) -> bool:
-        return method in {"codex_device", "claude_setup", "grok_device"}
+        return method in self._executables
 
     def _executable(self, method: str) -> str:
-        if method == "codex_device":
-            return self._codex_executable
-        if method == "grok_device":
-            return self._grok_executable
-        return self._claude_executable
+        return self._executables[method]
 
     async def _configure(self) -> None:
         from kubernetes_asyncio import config
@@ -267,7 +270,7 @@ class KubernetesLoginRunner(CredentialEnrollmentRunnerPort):
         from kubernetes_asyncio import client
         from kubernetes_asyncio.stream import WsApiClient
 
-        if enrollment.method != "claude_setup":
+        if enrollment.method not in CODE_ENTRY_ENROLLMENT_METHODS:
             raise ValueError("This login does not accept an authorization code")
         await self._configure()
         async with client.ApiClient() as api:

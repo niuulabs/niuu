@@ -43,7 +43,7 @@ from niuu.adapters.cli.runtime import (
 )
 from niuu.domain.reasoning import MODEL_EFFORTS, normalize_effort, validate_effort
 from niuu.domain.transcript_reducer import TOOL_ENDED_AT
-from niuu.ports.cli import CLITransport, TransportCapabilities
+from niuu.ports.cli import CLITransport, McpServerOutcome, TransportCapabilities
 from skuld.codex_auth import CodexAuthProviderError, CodexAuthProviderPort, HostCodexAuthProvider
 from skuld.tool_images import image_payloads
 from skuld.transports.codex import (
@@ -268,8 +268,8 @@ def _mcp_tool_name(server: object, tool: object) -> str:
 def _codex_effort_for_model(model: str) -> str:
     """Default reasoning effort to push a new Codex session to, by model.
 
-    Models whose Codex catalog lists ``ultra`` (GPT-6.x Astra and Sol, GPT-5.6 Sol
-    and Terra) default to it; every other Codex model keeps the ``high`` default.
+    Models whose Codex catalog lists ``ultra`` (GPT-6.x Astra and Sol, GPT-6.1 and
+    GPT-5.6 Terra, GPT-5.6 Sol) default to it; every other Codex model keeps ``high``.
     """
     if _model_supports_ultra(model):
         return "ultra"
@@ -375,7 +375,6 @@ class CodexWebSocketTransport(CLITransport):
         multi_agent_enabled: bool | None = None,
         read_only_mcp_only: bool = False,
         system_prompt: str = "",
-        initial_prompt: str = "",
         codex_port: int = 0,
         codex_receive_max_bytes: int = _DEFAULT_MAX_WS_MESSAGE_BYTES,
         live_frame_max_bytes: int = 900 * 1024,
@@ -423,7 +422,6 @@ class CodexWebSocketTransport(CLITransport):
         self._multi_agent_enabled = multi_agent_enabled
         self._read_only_mcp_only = read_only_mcp_only
         self._system_prompt = system_prompt
-        self._initial_prompt = initial_prompt
         self._codex_port = codex_port or _pick_free_port()
         # Preserve the earlier constructor keyword while routing both names to
         # the actual native socket receive bound.
@@ -605,11 +603,6 @@ class CodexWebSocketTransport(CLITransport):
             ) from exc
 
         self._process_watch = asyncio.create_task(self._watch_app_server(self._process))
-
-        # On resume the prior thread's history is reloaded, so don't replay
-        # the initial prompt (it was already part of that conversation).
-        if self._initial_prompt and not self._resume_session_id:
-            await self.send_message(self._initial_prompt)
 
     async def _watch_app_server(self, process: asyncio.subprocess.Process | None) -> None:
         """Report an app-server that exits while serving (LEX-1699 for Codex).
@@ -3367,7 +3360,22 @@ class CodexWebSocketTransport(CLITransport):
             mcp_set_servers=False,
             permission_requests=True,
             slash_commands=True,
+            mcp_reconnect=True,
         )
+
+    async def reconnect_mcp_servers(self, names: list[str]) -> list[McpServerOutcome]:
+        """Ask the app-server to reload its MCP servers (``config/mcpServer/reload``).
+
+        Codex applies the reload to a loaded thread when that thread's next turn starts, so
+        each server is reported ``queued`` with exactly that, never ``connected``.
+        """
+        if not self._ws:
+            raise RuntimeError("Codex is not running in this session")
+        await self._send_rpc("config/mcpServer/reload", {})
+        return [
+            McpServerOutcome(name, "queued", "Codex reconnects it when the next turn starts")
+            for name in names
+        ]
 
     async def _emit_user_consumed(
         self,

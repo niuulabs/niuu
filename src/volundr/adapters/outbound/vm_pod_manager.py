@@ -17,6 +17,7 @@ from volundr.adapters.outbound.mesh_settings import (
     parse_mesh_settings,
     require_unit_mesh,
 )
+from volundr.adapters.outbound.profiled_vm_runtime import ProfiledVmRuntime
 from volundr.adapters.outbound.vm_hosted_unit import (
     HOSTED_MEMBERS_KEY,
     UNIT_MESH_REGISTRY,
@@ -45,6 +46,7 @@ from volundr.domain.execution_catalog import (
     ExecutionCatalogError,
     ExecutionPlanMismatchError,
     ExecutionSelectionError,
+    HostPlacementError,
     ResolvedExecutionPlan,
 )
 from volundr.domain.host_preparation import HostPreparation
@@ -66,20 +68,25 @@ from volundr.domain.session_runtimes import (
     requested_grants,
     requested_host_selector,
 )
+from volundr.domain.session_size import SlotSize
 from volundr.domain.session_startup import SessionStartup, StartupStage, StartupStageState
 from volundr.domain.vm_runtime import (
+    ArchiveSpaceError,
     ForgeSessionVmRuntime,
     ProfileAwareVmRuntime,
     StartupReportingVmRuntime,
     VmRuntime,
     VmRuntimeStageError,
     VmRuntimeUnavailableError,
+    waits_for_space,
 )
 
 logger = logging.getLogger(__name__)
 
 
 class VmPodManager(PodManager):
+    places_on_hosts = True
+
     @property
     def runtime_backend(self) -> str:
         return "vm"
@@ -150,6 +157,7 @@ class VmPodManager(PodManager):
         self._default_plan: ResolvedExecutionPlan | None = None
         self._defaults = MachineBootstrap()
         self._pool_service = None
+        self._hosts = None
         self._owns_runtime = True
         self._locks: dict[UUID, asyncio.Lock] = {}
         self._recoveries: dict[tuple[UUID, UUID], asyncio.Task] = {}
@@ -202,6 +210,37 @@ class VmPodManager(PodManager):
 
     def configure_pool(self, service) -> None:
         self._pool_service = service
+
+    def configure_hosts(self, hosts) -> None:
+        """The registered machines, on a Forge whose sessions run on them."""
+        self._hosts = hosts
+
+    async def slot_sizes(self, session: Session | None = None) -> list[SlotSize]:
+        _, _, runtime = self._configured()
+        plan = None
+        if self._execution_resolver is not None:
+            # The plan a start would use: the launch's choice, the session's pin, or the
+            # successor of a revision a release retired.
+            plan = (
+                await self.resolve_execution(session) if session is not None else self._default_plan
+            )
+        if self._hosts is not None:
+            if session is None:
+                return await self._hosts.slot_sizes()
+            try:
+                selector = requested_host_selector(session.workload_config)
+            except ValueError as exc:
+                raise HostPlacementError(str(exc)) from exc
+            profile = plan.provider_profile if plan else await self._requested_profile(session)
+            return await self._hosts.slot_sizes(profile=profile, selector=selector)
+        if plan is not None:
+            runtime = self._execution_runtimes[plan.plan_digest]
+        if session is not None and isinstance(runtime, ProfiledVmRuntime):
+            runtime = runtime.runtime_for(session)
+        limits = runtime.slot_limits
+        if limits is None:
+            return []
+        return [SlotSize("a machine of this pool", cpu=limits.cpu, memory_mib=limits.memory_mib)]
 
     def configure_execution(
         self,
@@ -792,6 +831,18 @@ class VmPodManager(PodManager):
                     if isinstance(runtime, ForgeSessionVmRuntime):
                         runtime.stage_forge_session(session.id, spec.forge_session)
             lease = await repository.active_for_session(self._pool_id, session.id)
+            if lease is not None and lease.binding.stop_requested:
+                # An earlier stop did not finish (its archive or cleanup failed). Its slot is
+                # refused credentials and hides its machine, so finish that stop first; a
+                # failure raises with its reason. The archive it takes is restored below; a
+                # delete that did not finish is withdrawn, so what is left is archived too.
+                await self._stop_slot(session, lease, discard=False)
+                lease = await repository.active_for_session(self._pool_id, session.id)
+                if lease is not None:
+                    raise RuntimeError(
+                        f"The earlier stop of session {session.id} did not end its slot "
+                        f"{lease.binding.slot} of allocation {lease.id}; stop the session again"
+                    )
             if (
                 self._execution_resolver is not None
                 and "_compute_execution" not in session.workload_config
@@ -1305,7 +1356,9 @@ class VmPodManager(PodManager):
             runtime = await self._runtime_for_lease(lease)
             try:
                 remaining = self._provisioning_timeout
-                if binding.start_deadline is not None:
+                # The deadline is the first start's: a slot that has served its session
+                # since (its machine restarted, say) has the whole timeout to start again.
+                if binding.state is SlotState.STARTING and binding.start_deadline is not None:
                     remaining = (binding.start_deadline - datetime.now(UTC)).total_seconds()
                 session_id = binding.session_id
                 async with asyncio.timeout(max(0, remaining)):
@@ -1471,6 +1524,15 @@ class VmPodManager(PodManager):
             return SessionStatus.PROVISIONING
         bootstrap = await service.bootstrap_for(lease)
         runtime = await self._runtime_for_lease(lease)
+        ready = binding.runtime_started and await runtime.ready(lease, bootstrap)
+        if binding.runtime_started and not ready:
+            if binding.stop_requested or not await runtime.launch_lost(lease, bootstrap):
+                return SessionStatus.PROVISIONING
+            try:
+                binding = await self._reopen_lost_launch(lease)
+            except ComputeLeaseBusyError:
+                # Another operation holds the allocation; the next status check asks again.
+                return SessionStatus.PROVISIONING
         if not binding.runtime_started:
             # A controller can die after allocation or any guest startup step.
             # Replay the persisted bootstrap under the same claim lock; start is
@@ -1481,8 +1543,6 @@ class VmPodManager(PodManager):
                     self._recover_runtime(machine.id, binding.id, bootstrap)
                 )
             return SessionStatus.PROVISIONING
-        if not await runtime.ready(lease, bootstrap):
-            return SessionStatus.PROVISIONING
         self._set_stage(session_id, "broker", "Waiting for the broker", StartupStageState.DONE)
         if binding.state is not SlotState.BUSY:
             try:
@@ -1492,6 +1552,30 @@ class VmPodManager(PodManager):
                 # so a read must not fail; the next status check records BUSY.
                 pass
         return SessionStatus.RUNNING
+
+    async def _reopen_lost_launch(self, lease: SlotLease) -> ComputeSlot:
+        """Mark a session its machine no longer runs to be started again, in place.
+
+        The replayed start keeps the session's storage: nothing is archived or restored.
+        """
+        _, repository, _ = self._configured()
+        async with repository.operation(lease.id):
+            binding = await repository.get_slot(lease.binding.id)
+            if binding != lease.binding:
+                raise ComputeLeaseBusyError("The slot changed while its launch was checked")
+            binding = binding.model_copy(update={"runtime_started": False})
+            await repository.save_slot(binding)
+        get_observability().count(
+            "volundr.compute.launches_lost", attributes={"pool": self._pool_id}
+        )
+        logger.warning(
+            "Session %s: slot %d of allocation %s lost its launch (its machine restarted); "
+            "starting it again in place",
+            binding.session_id,
+            binding.slot,
+            lease.id,
+        )
+        return binding
 
     async def _member_status(self, member: Session) -> SessionStatus:
         """A member's status: its unit's until the unit runs, then its own Skuld's.
@@ -1576,7 +1660,26 @@ class VmPodManager(PodManager):
                         return status
                     await asyncio.sleep(self._poll)
         except TimeoutError:
+            if await self._still_starting(session):
+                return SessionStatus.PROVISIONING
             return SessionStatus.FAILED
+
+    async def _still_starting(self, session: Session) -> bool:
+        """Whether a session that is not ready yet is being, or waits to be, started again.
+
+        A failed verdict has the sweep stop the session. The sessions of a machine that
+        restarted start one after another, each under its own timeout, so one of them may
+        wait longer than its readiness is polled: the reconcile sweep settles it instead.
+        """
+        service, repository, _ = self._configured()
+        view = await repository.active_for_session(self._pool_id, session.hosted_by or session.id)
+        if view is None:
+            return False
+        try:
+            await service.reconcile(view.id)
+        except ComputeLeaseBusyError:
+            return True
+        return view.binding.state is SlotState.BUSY and not view.binding.runtime_started
 
     @staticmethod
     def _slot_ended(
@@ -1612,7 +1715,38 @@ class VmPodManager(PodManager):
     async def stop(self, session: Session) -> bool:
         if session.hosted_by is not None:
             return await self._stop_member(session)
-        service, repository, _ = self._configured()
+        self._forget_launch(session)
+        _, repository, _ = self._configured()
+        async with self._locks.setdefault(session.id, asyncio.Lock()):
+            view = await repository.active_for_session(self._pool_id, session.id)
+            if view is None:
+                return True
+            if waits_for_space(view.binding):
+                # Only a larger volume can finish this stop, and the start that follows
+                # finishes it: no archive (and no allocation lock) for every sweep.
+                raise ArchiveSpaceError(view.binding.error)
+            return await self._stop_slot(session, view)
+
+    async def destroy(self, session: Session) -> bool:
+        """End a deleted session's slot without archiving it, and delete its archive.
+
+        A session that keeps files its archive never held is still refused: those are not
+        the session's own storage, so the operator decides about them.
+        """
+        if session.hosted_by is not None:
+            return await self._stop_member(session)
+        self._forget_launch(session)
+        _, repository, _ = self._configured()
+        async with self._locks.setdefault(session.id, asyncio.Lock()):
+            view = await repository.active_for_session(self._pool_id, session.id)
+            if view is not None:
+                await self._stop_slot(session, view, discard=True)
+            for runtime in self._runtimes():
+                await runtime.delete_preserved(session.id)
+            return True
+
+    def _forget_launch(self, session: Session) -> None:
+        """Drop what this process holds for the session's current or next launch."""
         self._wait_reasons.pop(session.id, None)
         self._progress.pop(session.id, None)
         for runtime in self._runtimes():
@@ -1622,63 +1756,97 @@ class VmPodManager(PodManager):
                     runtime.discard_forge_session(member_id)
         for member_id in self._unit_member_ids(session):
             self._member_launches.pop(member_id, None)
-        async with self._locks.setdefault(session.id, asyncio.Lock()):
-            view = await repository.active_for_session(self._pool_id, session.id)
-            if view is None:
-                return True
-            recovery = self._recoveries.get((view.id, view.binding.id))
-            if recovery is not None:
-                recovery.cancel()
-                await asyncio.gather(recovery, return_exceptions=True)
-            async with asyncio.timeout(self._cleanup_timeout):
-                while True:
-                    machine = await repository.get(view.id)
-                    if machine is None:
-                        raise RuntimeError("VM claim disappeared during stop")
-                    binding = await repository.get_slot(view.binding.id)
-                    if self._slot_ended(machine, binding, session):
-                        return True
-                    try:
-                        if (
-                            machine.state != LeaseState.DRAINING
-                            and binding.state != SlotState.DRAINING
-                        ):
-                            # Archive failures deliberately prevent destructive VM cleanup.
-                            async with repository.operation(machine.id):
-                                machine = await repository.get(machine.id)
-                                if machine is None:
-                                    raise RuntimeError("VM claim disappeared during stop")
-                                binding = await repository.get_slot(binding.id)
-                                if self._slot_ended(machine, binding, session):
+
+    async def _stop_slot(
+        self, session: Session, view: SlotLease, *, discard: bool | None = None
+    ) -> bool:
+        """Archive and end ``session``'s slot ``view``; the caller holds the session's lock.
+
+        ``discard`` says whether the session's data is thrown away instead of archived. It
+        is kept on the binding, so a restarted Forge finishes the stop the same way; None
+        leaves what an earlier attempt decided.
+        """
+        service, repository, _ = self._configured()
+        if (
+            view.binding.runtime_data_started
+            and not view.binding.stop_requested
+            and view.allocation.state is not LeaseState.DRAINING
+            and view.binding.state is not SlotState.DRAINING
+        ):
+            await self._require_stoppable(view)
+        recovery = self._recoveries.get((view.id, view.binding.id))
+        if recovery is not None:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
+        async with asyncio.timeout(self._cleanup_timeout):
+            while True:
+                machine = await repository.get(view.id)
+                if machine is None:
+                    raise RuntimeError("VM claim disappeared during stop")
+                binding = await repository.get_slot(view.binding.id)
+                if self._slot_ended(machine, binding, session):
+                    return True
+                try:
+                    if machine.state != LeaseState.DRAINING and binding.state != SlotState.DRAINING:
+                        # Archive failures deliberately prevent destructive VM cleanup.
+                        async with repository.operation(machine.id):
+                            machine = await repository.get(machine.id)
+                            if machine is None:
+                                raise RuntimeError("VM claim disappeared during stop")
+                            binding = await repository.get_slot(binding.id)
+                            if self._slot_ended(machine, binding, session):
+                                return True
+                            if (
+                                machine.state != LeaseState.DRAINING
+                                and binding.state != SlotState.DRAINING
+                            ):
+                                update: dict = {"stop_requested": True}
+                                if discard is not None:
+                                    update["discard"] = discard
+                                if discard:
+                                    # Nothing is archived, so nothing waits for space.
+                                    update["error"] = None
+                                binding = binding.model_copy(update=update)
+                                await repository.save_slot(binding)
+                                machine, binding = await self._finish_stop(machine, binding)
+                                if binding.state in {SlotState.RETIRED, SlotState.RELEASED}:
                                     return True
-                                if (
-                                    machine.state != LeaseState.DRAINING
-                                    and binding.state != SlotState.DRAINING
-                                ):
-                                    binding = binding.model_copy(update={"stop_requested": True})
-                                    await repository.save_slot(binding)
-                                    machine, binding = await self._finish_stop(machine, binding)
-                                    if binding.state in {SlotState.RETIRED, SlotState.RELEASED}:
-                                        return True
-                        if machine.state != LeaseState.DRAINING:
-                            machine = await service.release(machine.id)
-                        machine = await service.reconcile(machine.id)
-                    except ComputeLeaseBusyError:
-                        # Maintenance contention retains the claim. Retry within the
-                        # existing cleanup deadline; capacity remains reserved.
-                        pass
-                    except MachineProviderError:
-                        # Only a provider failure after archive and the durable DRAINING
-                        # transition is retryable here. Bootstrap, configuration and
-                        # runtime failures must remain visible immediately.
-                        current = await repository.get(view.id)
-                        if (
-                            current is None
-                            or current.state != LeaseState.DRAINING
-                            or not service.provider_compatible(current)
-                        ):
-                            raise
-                    await asyncio.sleep(self._poll)
+                    if machine.state != LeaseState.DRAINING:
+                        machine = await service.release(machine.id)
+                    machine = await service.reconcile(machine.id)
+                except ComputeLeaseBusyError:
+                    # Maintenance contention retains the claim. Retry within the
+                    # existing cleanup deadline; capacity remains reserved.
+                    pass
+                except MachineProviderError:
+                    # Only a provider failure after archive and the durable DRAINING
+                    # transition is retryable here. Bootstrap, configuration and
+                    # runtime failures must remain visible immediately.
+                    current = await repository.get(view.id)
+                    if (
+                        current is None
+                        or current.state != LeaseState.DRAINING
+                        or not service.provider_compatible(current)
+                    ):
+                        raise
+                await asyncio.sleep(self._poll)
+
+    async def _require_stoppable(self, view: SlotLease) -> None:
+        """Refuse a stop that would lose files, before anything of the session ends."""
+        try:
+            if self._pool_service:
+                await self._pool_service.require_stoppable(view)
+                return
+            service, _, _ = self._configured()
+            runtime = await self._runtime_for_lease(view)
+            await runtime.require_stoppable(view, await service.bootstrap_for(view))
+        except VmRuntimeUnavailableError:
+            # The machine cannot be asked now. The stop is recorded, and the runtime asks
+            # again before it ends anything.
+            logger.warning(
+                "Session %s: its machine is unreachable, so its stop waits for it",
+                view.session_id,
+            )
 
     async def _finish_stop(
         self, machine: ComputeLease, binding: ComputeSlot

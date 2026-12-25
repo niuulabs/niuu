@@ -119,6 +119,8 @@ ROUTE_POLICIES: tuple[RoutePolicy, ...] = (
     # Lifecycle needs the `lifecycle` grant: create, start/resume and stop. No
     # delete or archive, and a session cannot start or stop itself.
     RoutePolicy("POST", f"{FORGE_PREFIX}/sessions", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.NONE),
+    # The machines, tags and MCP servers a launch can ask for (``list_machines``).
+    RoutePolicy("GET", f"{FORGE_PREFIX}/machines", _READ, Binding.NONE),
     # Creating a session in a project first reads that project on the node (the Guild
     # facade checks it is known there). Volundr still enforces the owner's access; listing,
     # creating and changing projects stay denied.
@@ -131,6 +133,13 @@ ROUTE_POLICIES: tuple[RoutePolicy, ...] = (
     RoutePolicy("POST", f"{_S}/start", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
     RoutePolicy("POST", f"{_S}/resume", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
     RoutePolicy("POST", f"{_S}/stop", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.PEER),
+    # Raise or lower a running session's CPU and memory in place: any session of the same
+    # owner, its own included (the container is resized without a restart).
+    RoutePolicy("PATCH", f"{_S}/resources", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.OWNED),
+    # Reconnect a running session's MCP servers in place (sign-ins renewed first), and read
+    # the state each reconnect found: any session of the same owner, its own included.
+    RoutePolicy("POST", f"{_S}/mcp/reconnect", FORGE_SESSION_LIFECYCLE_SCOPE, Binding.OWNED),
+    RoutePolicy("GET", f"{_S}/mcp", _READ, Binding.OWNED),
     # Session-bound writes: the session's own record only.
     RoutePolicy("POST", f"{_S}/log", FORGE_NOTIFY_SCOPE, Binding.OWN),
     RoutePolicy("POST", f"{_S}/activity", FORGE_NOTIFY_SCOPE, Binding.OWN),
@@ -204,6 +213,34 @@ def match_policy(method: str, path: str) -> tuple[RoutePolicy, dict[str, str]] |
     return None
 
 
+#: The routes of :data:`ROUTE_POLICIES` a session on **another** Forge may call, through a
+#: request its own Forge signed (``niuu.domain.forge_peering``). Deny by default: a route
+#: absent here is closed across Forges. No route bound to the session itself (``OWN``) can
+#: be here, since that session is not on the receiving Forge.
+PEER_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", f"{FORGE_PREFIX}/sessions"),
+        ("GET", _S),
+        ("GET", f"{_S}/status"),
+        ("GET", f"{_S}/log"),
+        ("GET", f"{_S}/log/head"),
+        ("GET", f"{_S}/transcript"),
+        ("GET", f"{_S}/message-deliveries/{{request_id}}"),
+        ("GET", f"{_S}/conversation"),
+        ("GET", f"{_S}/conversation/turns/{{turn_id}}"),
+        ("POST", f"{_S}/messages"),
+        ("GET", f"{FORGE_PREFIX}/machines"),
+        ("POST", f"{FORGE_PREFIX}/sessions"),
+        ("POST", f"{_S}/start"),
+        ("POST", f"{_S}/resume"),
+        ("POST", f"{_S}/stop"),
+        ("PATCH", f"{_S}/resources"),
+        ("GET", f"{_S}/notifications"),
+        ("GET", f"{_S}/transcript/download"),
+    }
+)
+
+
 class SessionPolicyRefusedError(Exception):
     """A session credential may not make this call (route or scope)."""
 
@@ -223,6 +260,22 @@ def admitted_route(
     if policy.scope is not None and policy.scope not in scopes:
         raise SessionPolicyRefusedError(f"Token is missing the required scope: {policy.scope}")
     return matched
+
+
+def admitted_peer_route(
+    method: str, path: str, scopes: tuple[str, ...]
+) -> tuple[RoutePolicy, dict[str, str]]:
+    """:func:`admitted_route` for a session on another Forge: also in :data:`PEER_ROUTES`.
+
+    A path with ``.`` or ``..`` segments is refused: it would be judged as one route and
+    served as another.
+    """
+    if any(segment in (".", "..") for segment in path.split("/")):
+        raise SessionPolicyRefusedError(f"Not a canonical path: {path}")
+    policy, params = admitted_route(method, path, scopes)
+    if (policy.method, policy.template) not in PEER_ROUTES:
+        raise SessionPolicyRefusedError(f"A session on another Forge may not call {method} {path}")
+    return policy, params
 
 
 def policy_refusal(method: str, path: str, scopes: tuple[str, ...]) -> str | None:

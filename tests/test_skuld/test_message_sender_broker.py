@@ -209,9 +209,7 @@ async def test_a_session_created_by_another_session_records_and_heads_its_first_
 
     assert b._conversation_turns[0].sender == sender
     assert b._conversation_turns[0].content == "Build LEX-1910"
-    assert b._build_transport_kwargs()["initial_prompt"] == (
-        "[Message from session ios-coordinator (s-0)]\n\nBuild LEX-1910"
-    )
+    assert _delivered(b) == "[Message from session ios-coordinator (s-0)]\n\nBuild LEX-1910"
 
 
 async def test_a_first_prompt_with_no_named_sender_stays_unlabelled_and_unheaded(tmp_path):
@@ -220,7 +218,7 @@ async def test_a_first_prompt_with_no_named_sender_stays_unlabelled_and_unheaded
     await b._auto_start_transport()
 
     assert b._conversation_turns[0].sender is None
-    assert b._build_transport_kwargs()["initial_prompt"] == "Build LEX-1910"
+    assert _delivered(b) == "Build LEX-1910"
 
 
 def test_a_malformed_first_prompt_sender_fails_at_startup(tmp_path):

@@ -7,7 +7,8 @@ import json
 import logging
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -55,6 +56,7 @@ from niuu.adapters.inbound.remote_urls import (
 from niuu.adapters.inbound.remote_urls import (
     forward_websocket_identity_headers as _forward_websocket_headers,
 )
+from niuu.adapters.inbound.rest_project_teams import add_project_team_routes
 from niuu.adapters.inbound.source_health import (
     SOURCE_FAILURES_HEADER,
     SourceFailure,
@@ -64,6 +66,7 @@ from niuu.adapters.inbound.source_health import (
     source_failure,
     source_failures_header_value,
 )
+from niuu.adapters.inbound.streaming_asgi import StreamingASGITransport
 from niuu.adapters.inbound.ws_forge_replay import forward_replay
 from niuu.adapters.outbound.guild_transport import (
     GuildTransportError,
@@ -95,6 +98,7 @@ from niuu.domain.session_owners import SessionOwners
 from niuu.domain.tags import matches_tags, residual_selector, satisfiable, validate_match
 from niuu.forge_mcp.credentials import token_scopes
 from niuu.ports.instances import InvalidInstanceIdError
+from niuu.ports.project_teams import ProjectTeamRecords
 
 logger = logging.getLogger(__name__)
 
@@ -436,6 +440,29 @@ def _answer_code(response: httpx.Response) -> str | None:
     return code if isinstance(code, str) else None
 
 
+#: A cap exists only when the operator set one on purpose; the refusal names it.
+_PRESENTED_TOO_LARGE = (
+    "file exceeds presented_files.max_bytes: raise it, or set it to 0 for no limit"
+)
+
+
+#: Seconds past the caller's wait_seconds that the facade waits for the node's answer.
+_RESIZE_ANSWER_MARGIN_SECONDS = 20.0
+
+
+def _resize_timeout(body: bytes) -> float:
+    """How long to wait for a node's resize answer: the caller's wait, plus the margin."""
+    try:
+        wait = float(json.loads(body or b"{}").get("wait_seconds", 10.0))
+    except (ValueError, TypeError, AttributeError):
+        wait = 10.0
+    return max(wait, 0.0) + _RESIZE_ANSWER_MARGIN_SECONDS
+
+
+#: How long the facade waits for a node's MCP reconnect: Forge's own mcp_broker_timeout.
+_MCP_RECONNECT_ANSWER_SECONDS = 600.0
+
+
 def _ensure_remote_success(response: httpx.Response) -> None:
     if response.status_code < 400:
         return
@@ -492,6 +519,28 @@ def _ensure_history_success(response: httpx.Response) -> None:
         headers = {"Retry-After": "1"} if detail["code"] == "history_busy" else None
         raise HTTPException(response.status_code, detail, headers=headers)
     _ensure_remote_success(response)
+
+
+def _passthrough_json(
+    response: httpx.Response, *, headers: Mapping[str, str] | None = None
+) -> Response:
+    """The owner's JSON body, relayed byte for byte (no parse, no re-encode).
+
+    Transcript reads can be tens of MB; holding them once as bytes keeps Guild's
+    memory flat where a parsed copy plus its re-encoding multiplied it.
+    """
+    media_type = response.headers.get("content-type", "")
+    if not media_type.startswith("application/json"):
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"Forge node answered {media_type or 'no content type'}, not JSON",
+        )
+    return Response(
+        content=response.content,
+        status_code=response.status_code,
+        media_type=media_type,
+        headers=dict(headers or {}),
+    )
 
 
 def _event_visible(name: str, data: Any, principal: Principal) -> bool:
@@ -703,6 +752,7 @@ async def _request_remote(
     base_url: str | None = None,
     json_body: Any | None = None,
     content_body: bytes | None = None,
+    content_stream: AsyncIterator[bytes] | None = None,
     params: list[tuple[str, str]] | None = None,
     extra_headers: dict[str, str] | None = None,
     embedded_app: ASGIApp | None = None,
@@ -736,6 +786,10 @@ async def _request_remote(
     }
     if content_body is not None:
         request_kwargs["content"] = content_body
+    elif content_stream is not None:
+        # Sent as it is read (a large file never sits in memory here); a caller that knows
+        # the length passes it as ``content-length`` in ``extra_headers``.
+        request_kwargs["content"] = content_stream
     elif json_body is not None:
         request_kwargs["json"] = json_body
     if embedded:
@@ -775,6 +829,59 @@ async def _request_remote(
             **request_kwargs,
         )
     return response
+
+
+@asynccontextmanager
+async def _stream_remote(
+    instance: RegisteredInstance,
+    request: Request,
+    *,
+    method: str,
+    path: str,
+    remote_prefix: str = "/api/v1/forge",
+    params: list[tuple[str, str]] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    embedded_app: ASGIApp | None = None,
+    timeout: float = 30.0,
+) -> AsyncIterator[httpx.Response]:
+    """Like :func:`_request_remote`, but the response is not read: the caller streams its
+    body, and the connection closes when the block ends. For a large file."""
+    embedded = _uses_embedded_transport(instance)
+    if not embedded and presented_session_claims(request) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=LOCAL_NODE_ONLY_DETAIL.format(instance_id=instance.id),
+        )
+    headers = _forward_local_headers(request) if embedded else _forward_headers(request)
+    if extra_headers:
+        headers.update(extra_headers)
+    if embedded:
+        if embedded_app is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Embedded Forge target is not available in this process",
+            )
+        remote_url = build_remote_url("http://embedded.local", remote_prefix, path)
+        client = httpx.AsyncClient(
+            transport=StreamingASGITransport(embedded_app), base_url="http://embedded.local"
+        )
+    else:
+        try:
+            remote_url = build_remote_url(instance.base_url, remote_prefix, path)
+            client = await build_guild_httpx_client(
+                instance, dial_url=instance.base_url, timeout_seconds=timeout
+            )
+        except (ValueError, GuildTransportError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+    async with client:
+        upstream = await client.send(
+            client.build_request(method, remote_url, headers=headers, params=params),
+            stream=True,
+        )
+        try:
+            yield upstream
+        finally:
+            await upstream.aclose()
 
 
 async def _sync_persona_to_instance(
@@ -1273,8 +1380,12 @@ async def _instances_serving_tags(
     *,
     tags: list[str],
     match: str,
+    own_tags: bool = True,
 ) -> tuple[list[RegisteredInstance], dict[str, str]]:
     """Instances that can serve the selector, and the ones whose hosts could not be read.
+
+    With ``own_tags=False`` only a host's tags count, as for a launch's own
+    ``workload_config.host_selector``.
 
     An instance serves it when its own tags match, or when its own tags together with
     ONE of its host tag sets do (``niuu.domain.tags.satisfiable``). Only an instance
@@ -1282,7 +1393,7 @@ async def _instances_serving_tags(
     an unreadable instance's name to the reason: it is neither eligible nor dropped
     without a trace.
     """
-    to_read = [i for i in instances if not matches_tags(i.tags, tags, match)]
+    to_read = [i for i in instances if not (own_tags and matches_tags(i.tags, tags, match))]
     unreadable: dict[str, str] = {}
     serving = {i.id for i in instances} - {i.id for i in to_read}
 
@@ -1292,7 +1403,7 @@ async def _instances_serving_tags(
         except _HostTagSetsUnreadableError as exc:
             unreadable[instance.name] = str(exc)
             return
-        if satisfiable(instance.tags, tag_sets, tags, match):
+        if satisfiable(instance.tags if own_tags else [], tag_sets, tags, match):
             serving.add(instance.id)
 
     await asyncio.gather(*(read_one(i) for i in to_read))
@@ -1434,6 +1545,56 @@ async def _resolve_target_instance(
     return default_instance or instances[0]
 
 
+def _host_selector_tags(body: dict[str, Any]) -> tuple[list[str], str] | None:
+    """The tags a launch's own host selector asks of a machine, when it is well formed.
+
+    A malformed one is left for the Forge that takes the launch to refuse.
+    """
+    workload_config = body.get("workload_config")
+    selector = workload_config.get(HOST_SELECTOR_KEY) if isinstance(workload_config, dict) else None
+    if not isinstance(selector, dict):
+        return None
+    tags, match = selector.get("tags"), selector.get("match") or "all"
+    if not tags or not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        return None
+    return (tags, match) if match in ("all", "any") else None
+
+
+async def _instance_for_host_selector(
+    service: InstanceService,
+    principal: Principal,
+    tags: list[str],
+    match: str,
+    *,
+    request: Request,
+    embedded_app: ASGIApp | None,
+) -> RegisteredInstance:
+    """A Forge with a host carrying ``tags``, for a launch that names no Forge.
+
+    Sending such a launch to the default Forge would ignore the selector when its
+    machines lack those tags, or when it has no machines at all.
+    """
+    instances = await service.list_visible(principal, kind=InstanceKind.VOLUNDR, enabled_only=True)
+    if _is_session_principal(principal):
+        instances = _local_only(instances)
+    serving, unreadable = await _instances_serving_tags(
+        instances, request, embedded_app, tags=tags, match=match, own_tags=False
+    )
+    if serving:
+        return next((i for i in serving if i.is_default), serving[0])
+    detail = (
+        f"No enabled Volundr instance has a host for workload_config.{HOST_SELECTOR_KEY} "
+        f"tags {sorted(tags)} (match={match})"
+    )
+    if not unreadable:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+    named = "; ".join(f"{name} ({reason})" for name, reason in sorted(unreadable.items()))
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f"{detail}, and these instances' hosts could not be read: {named}",
+    )
+
+
 async def _session_route_guard(connection: HTTPConnection) -> None:
     """Apply the session-credential allow-list at the edge (Forge enforces it too)."""
     claims = presented_session_claims(connection)
@@ -1459,6 +1620,7 @@ def create_volundr_router(
     forge_stream_keepalive_seconds: float = 15.0,
     forge_stream_queue_maxsize: int = 256,
     guild_membership: GuildMembership | None = None,
+    project_teams: ProjectTeamRecords | None = None,
     presented_file_max_bytes: int = PRESENTED_FILE_DEFAULT_MAX_BYTES,
     feedless_recheck_seconds: float | None = None,
     session_owner_ttl_seconds: float | None = None,
@@ -1913,8 +2075,14 @@ def create_volundr_router(
             return None
         return value if isinstance(value, str) and value else None
 
-    async def _normalize_parent(request: Request, principal: Principal, parent: Any) -> Any:
-        """Clients name hosts by Guild id or slug; project links use the host's project id."""
+    async def _normalize_parent(
+        request: Request, principal: Principal, parent: Any, target: RegisteredInstance
+    ) -> Any:
+        """Clients name hosts by Guild id or slug; project links use the host's project id.
+
+        *target* is the Forge that stores the link, and it reads a parent under its own name
+        as one of its own sessions. A parent on another Forge with that same name is refused.
+        """
         if not isinstance(parent, dict):
             return parent
         value = parent.get("instance_id")
@@ -1925,7 +2093,18 @@ def create_volundr_router(
         if match is None:
             return parent
         project_instance = await _host_project_instance_id(match, request)
-        return {**parent, "instance_id": project_instance} if project_instance else parent
+        if not project_instance:
+            return parent
+        if match.id != target.id:
+            if project_instance == await _host_project_instance_id(target, request):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    f"Forges '{match.name}' (the parent's) and '{target.name}' both call "
+                    f"themselves '{project_instance}' in projects, so a link between them "
+                    "would read as local. Give each its own name: set guild.instanceId "
+                    "(its id in this Guild) or projects.instance_id on each.",
+                )
+        return {**parent, "instance_id": project_instance}
 
     async def _locate_project(
         request: Request,
@@ -2061,6 +2240,18 @@ def create_volundr_router(
             )
         if registered.status_code != 409:
             _ensure_remote_success(registered)
+        # Its people and team integrations too, so whoever launched here is not left as the
+        # copy's only owner, and someone on the team sees a copy another person made. A host
+        # from before project teams has no such route.
+        team = await _request_remote(
+            target,
+            request,
+            method="POST",
+            path=f"{path}/team/refresh",
+            embedded_app=embedded_forge_app,
+        )
+        if not _route_missing(team):
+            _ensure_remote_success(team)
         # A simultaneous registration may have won; validate the actual record.
         existing = await _request_remote(
             target, request, method="GET", path=path, embedded_app=embedded_forge_app
@@ -2170,6 +2361,26 @@ def create_volundr_router(
     ) -> dict[str, Any]:
         return await _project_checkout_request(request, body, principal, "/projects/connect")
 
+    if project_teams is not None:
+
+        async def _resolve_forge(principal: Principal, instance_id: str) -> RegisteredInstance:
+            return await _resolve_target_instance(service, principal, instance_id)
+
+        async def _call_forge(
+            instance: RegisteredInstance, request: Request, method: str, path: str
+        ) -> httpx.Response:
+            return await _request_remote(
+                instance, request, method=method, path=path, embedded_app=embedded_forge_app
+            )
+
+        add_project_team_routes(
+            router,
+            project_teams,
+            resolve=_resolve_forge,
+            visible=lambda principal: _visible_instances(service, principal),
+            call=_call_forge,
+        )
+
     @router.get("/projects/{project_id}")
     @router.patch("/projects/{project_id}")
     @router.get("/projects/{project_id}/{operation:path}")
@@ -2194,6 +2405,8 @@ def create_volundr_router(
             ("POST", "members"),
             ("GET", "member-candidates"),
             ("GET", "role"),
+            ("GET", "team"),
+            ("POST", "team/refresh"),
         }
         pieces = operation.split("/")
         is_ack = len(pieces) == 3 and pieces[0] == "receipts" and pieces[2] == "ack"
@@ -2238,7 +2451,9 @@ def create_volundr_router(
         if response.status_code == status.HTTP_204_NO_CONTENT:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         payload = response.json()
-        return _with_instance(payload, instance) if not operation else payload
+        if not operation:
+            return _with_instance(payload, instance)
+        return JSONResponse(payload, status_code=response.status_code)
 
     @router.get("/sessions")
     async def list_sessions(
@@ -2568,6 +2783,15 @@ def create_volundr_router(
         tags = list(target_tags) if target_tags else None
         if tags:
             _refuse_caller_host_selector(body)
+        elif not requested_instance_id and (selector := _host_selector_tags(body)):
+            instance = await _instance_for_host_selector(
+                service,
+                principal,
+                *selector,
+                request=request,
+                embedded_app=embedded_forge_app,
+            )
+            return instance, body
         instance = await _resolve_target_instance(
             service,
             principal,
@@ -2605,7 +2829,7 @@ def create_volundr_router(
                     **(
                         {
                             "parent": await _normalize_parent(
-                                request, principal, coordination["parent"]
+                                request, principal, coordination["parent"], instance
                             )
                         }
                         if coordination.get("parent")
@@ -3110,7 +3334,7 @@ def create_volundr_router(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=(
                     "Team installs run on the Forge that holds the project; this node has "
-                    "no Forge of its own, so install from the project's home node"
+                    "no Forge of its own; name the project's Forge with instance_id"
                 ),
             )
         transport = httpx.ASGITransport(app=embedded_forge_app)
@@ -3143,8 +3367,27 @@ def create_volundr_router(
     ) -> Response:
         """Start a project team's app install (project owners only, checked by Forge).
 
-        The integration travels in the body, so the forwarded path is a constant.
+        The integration travels in the body, so the forwarded path is a constant. With
+        ``instance_id`` it starts on that Forge, where the provider then comes back to, at
+        the Forge's own ``oauth.redirect_base_url``.
         """
+        instance_id = request.query_params.get("instance_id")
+        if instance_id:
+            instance = await _resolve_target_instance(service, principal, instance_id)
+            if not _uses_embedded_transport(instance):
+                response = await _request_remote(
+                    instance,
+                    request,
+                    method="POST",
+                    path="/integrations/oauth/authorize-team",
+                    content_body=await request.body(),
+                    extra_headers={"content-type": "application/json"},
+                )
+                return Response(
+                    content=response.content,
+                    status_code=response.status_code,
+                    media_type=response.headers.get("content-type"),
+                )
         return await _team_oauth_on_this_node(
             request, "POST", "/integrations/oauth/authorize-team", _forward_local_headers(request)
         )
@@ -4484,6 +4727,78 @@ def create_volundr_router(
         payload = response.json()
         return _with_instance(payload, instance) if isinstance(payload, dict) else {}
 
+    @router.patch("/sessions/{session_id}/resources")
+    async def resize_session(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """Resize a session's CPU and memory on the node that runs it (see Forge's route)."""
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        body = await request.body()
+        response = await _request_remote(
+            instance,
+            request,
+            method="PATCH",
+            path=f"/sessions/{session_id}/resources",
+            content_body=body,
+            extra_headers={"content-type": "application/json"},
+            # The kubelet may take as long as the caller's wait_seconds asks for.
+            timeout=_resize_timeout(body),
+            embedded_app=embedded_forge_app,
+        )
+        _ensure_remote_success(response)
+        payload = response.json()
+        return _with_instance(payload, instance) if isinstance(payload, dict) else {}
+
+    @router.post("/sessions/{session_id}/mcp/reconnect")
+    async def reconnect_session_mcp(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """Reconnect a session's MCP servers in place (see Forge's route)."""
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        response = await _request_remote(
+            instance,
+            request,
+            method="POST",
+            path=f"/sessions/{session_id}/mcp/reconnect",
+            content_body=await request.body(),
+            extra_headers={"content-type": "application/json"},
+            # The engine dials each server in turn (Skuld's mcp_reconnect_timeout_s each).
+            timeout=_MCP_RECONNECT_ANSWER_SECONDS,
+            embedded_app=embedded_forge_app,
+        )
+        _ensure_remote_success(response)
+        payload = response.json()
+        return _with_instance(payload, instance) if isinstance(payload, dict) else {}
+
+    @router.get("/sessions/{session_id}/mcp")
+    async def get_session_mcp(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """The state of a session's MCP servers as last found (see Forge's route)."""
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        response = await _request_remote(
+            instance,
+            request,
+            method="GET",
+            path=f"/sessions/{session_id}/mcp",
+            embedded_app=embedded_forge_app,
+        )
+        _ensure_remote_success(response)
+        payload = response.json()
+        return _with_instance(payload, instance) if isinstance(payload, dict) else {}
+
     @router.get("/sessions/{session_id}/status")
     async def get_session_status(
         request: Request,
@@ -4889,7 +5204,7 @@ def create_volundr_router(
         if data.role is not None:
             forwarded["role"] = data.role
         if "parent" in data.model_fields_set:
-            forwarded["parent"] = await _normalize_parent(request, principal, data.parent)
+            forwarded["parent"] = await _normalize_parent(request, principal, data.parent, owner)
         response = await _request_remote(
             owner,
             request,
@@ -5084,13 +5399,13 @@ def create_volundr_router(
     @router.get("/sessions/{session_id}/conversation")
     async def get_conversation(
         request: Request,
-        response_out: Response,
         session_id: str = Path(description="Volundr session identifier"),
         principal: Principal = Depends(extract_principal),
-    ) -> dict[str, Any]:
-        # PERF PROFILE (aggregate layer): the broker prepares the shallow payload in ~200ms, but
-        # the client-observed open is multiple seconds — time THIS layer's three steps (owner
-        # resolve, remote proxy fetch, JSON re-parse) to localize the gap. Merged into `_prep`.
+    ) -> Response:
+        # The owner's page goes out as the bytes it sent, never parsed here: a full
+        # transcript with inline images runs to tens of MB, and parsing and re-encoding
+        # it took Guild past its memory limit, so every Forge route failed while it
+        # restarted (36 MB conversation, 2026-12-06).
         t0 = time.perf_counter()
         instance, _ = await _find_session_owner(
             service,
@@ -5100,7 +5415,6 @@ def create_volundr_router(
             embedded_app=embedded_forge_app,
             transcript=True,
         )
-        t_owner = time.perf_counter()
         response = await _request_remote(
             instance,
             request,
@@ -5109,28 +5423,8 @@ def create_volundr_router(
             params=_query_params(request),
             embedded_app=embedded_forge_app,
         )
-        t_remote = time.perf_counter()
         _ensure_history_success(response)
-        payload = response.json()
-        response_out.headers[FORGE_READ_MS_HEADER] = _read_ms(t0)
-        if isinstance(payload, dict) and payload.get("detail") == "voice":
-            # A voice page stays text-only: no aggregate timings in the body.
-            return payload
-        if isinstance(payload, dict) and payload.get("history_protocol") == 2:
-            # The owner fitted the WHOLE page envelope to the requested byte
-            # limit. Adding aggregate timings afterwards can exceed that limit.
-            return payload
-        t_json = time.perf_counter()
-        if isinstance(payload, dict):
-            prep = dict(payload.get("_prep") or {})
-            prep["agg_find_owner_ms"] = round((t_owner - t0) * 1000, 1)
-            prep["agg_request_remote_ms"] = round((t_remote - t_owner) * 1000, 1)
-            prep["agg_json_parse_ms"] = round((t_json - t_remote) * 1000, 1)
-            # Total server-side time the client subtracts from its round-trip to isolate network
-            # TRANSIT (the dominant phone cost): transit = client_fetch_ms - server_total_ms.
-            prep["server_total_ms"] = round((t_json - t0) * 1000, 1)
-            payload["_prep"] = prep
-        return payload if isinstance(payload, dict) else {"turns": []}
+        return _passthrough_json(response, headers={FORGE_READ_MS_HEADER: _read_ms(t0)})
 
     @router.get("/sessions/{session_id}/attachments")
     async def get_session_attachments(
@@ -5165,7 +5459,7 @@ def create_volundr_router(
         session_id: str = Path(description="Volundr session identifier"),
         turn_id: str = Path(description="Stable conversation row identity"),
         principal: Principal = Depends(extract_principal),
-    ) -> dict[str, Any]:
+    ) -> Response:
         instance, _ = await _find_session_owner(
             service,
             principal,
@@ -5182,8 +5476,8 @@ def create_volundr_router(
             embedded_app=embedded_forge_app,
         )
         _ensure_history_success(response)
-        payload = response.json()
-        return payload if isinstance(payload, dict) else {}
+        # One full row can hold MBs of inline images: relay it unparsed, like a page.
+        return _passthrough_json(response)
 
     @router.get("/sessions/{session_id}/tool-result/{tool_use_id}")
     async def get_tool_result(
@@ -5343,6 +5637,22 @@ def create_volundr_router(
     projects_id_refreshing: set[str] = set()
     projects_id_failing: set[str] = set()
 
+    projects_ids_shared: set[tuple[str, str, str]] = set()
+
+    def _report_shared_projects_id(projects_id: str, first: str, second: str) -> None:
+        """Said once per pair: these Forges cannot be told apart by their parent links."""
+        if (projects_id, first, second) in projects_ids_shared:
+            return
+        projects_ids_shared.add((projects_id, first, second))
+        logger.error(
+            "Forge instances %s and %s both call themselves %r in projects, so parents under "
+            "that name carry no guild_instance_id. Set guild.instanceId or "
+            "projects.instance_id on each.",
+            first,
+            second,
+            projects_id,
+        )
+
     async def _refresh_projects_id(request: Request, instance: RegisteredInstance) -> None:
         embedded = _uses_embedded_transport(instance)
         try:
@@ -5388,6 +5698,7 @@ def create_volundr_router(
             return {}
         now = time.monotonic()
         mapping: dict[str, str] = {}
+        shared: set[str] = set()
         for instance in instances:
             projects_id, expires = projects_ids.get(instance.id, (None, 0.0))
             if expires <= now and instance.id not in projects_id_refreshing:
@@ -5396,9 +5707,12 @@ def create_volundr_router(
                     task := asyncio.create_task(_refresh_projects_id(request, instance))
                 )
                 task.add_done_callback(_refresh_done)
-            if projects_id is not None:
-                mapping[projects_id] = instance.id
-        return mapping
+            if projects_id is None:
+                continue
+            if mapping.setdefault(projects_id, instance.id) != instance.id:
+                shared.add(projects_id)
+                _report_shared_projects_id(projects_id, mapping[projects_id], instance.id)
+        return {name: guild_id for name, guild_id in mapping.items() if name not in shared}
 
     def _with_parent_guild_ids(
         request: Request, instances: list[RegisteredInstance], items: list[dict[str, Any]]
@@ -6412,18 +6726,36 @@ def create_volundr_router(
         file_id: str = Path(description="Opaque presented-file id (present-file command)"),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
-        response = await _proxy_session_file_api(
-            request,
-            principal,
-            session_id,
-            method="GET",
-            path=f"/sessions/{session_id}/files/presented/{file_id}",
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
         )
-        _ensure_remote_success(response)
+        # Streamed to the client as the node sends it, never held whole: a presented file
+        # has no size cap by default.
+        stack = AsyncExitStack()
+        try:
+            upstream = await stack.enter_async_context(
+                _stream_remote(
+                    instance,
+                    request,
+                    method="GET",
+                    path=f"/sessions/{session_id}/files/presented/{file_id}",
+                    params=_query_params(request),
+                    extra_headers={
+                        name: value for name in ("accept",) if (value := request.headers.get(name))
+                    },
+                    embedded_app=embedded_forge_app,
+                )
+            )
+            if upstream.status_code >= 400:
+                await upstream.aread()
+                _ensure_remote_success(upstream)
+        except BaseException:
+            await stack.aclose()
+            raise
         # Agent-supplied content (judge R16-1): the safety policy is enforced here too, whatever
         # the node sent, and the node's cache policy is kept (never cached when it sent none).
-        cache = response.headers.get("cache-control")
-        media_type = response.headers.get("content-type", "application/octet-stream")
+        cache = upstream.headers.get("cache-control")
+        media_type = upstream.headers.get("content-type", "application/octet-stream")
         headers: dict[str, str] = {
             # Only the two known policies pass; anything else (an old or wrong node) isn't cached.
             "cache-control": (
@@ -6431,14 +6763,21 @@ def create_volundr_router(
             ),
             **presented_file_safety_headers(media_type),
         }
-        disposition = response.headers.get("content-disposition")
+        disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
-            media_type=response.headers.get("content-type", "application/octet-stream"),
-            headers=headers,
-        )
+        length = upstream.headers.get("content-length")
+        if length and "content-encoding" not in upstream.headers:
+            headers["content-length"] = length
+
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+            finally:
+                await stack.aclose()
+
+        return StreamingResponse(body(), media_type=media_type, headers=headers)
 
     @router.put("/sessions/{session_id}/files/presented/{file_id}")
     async def store_presented_file(
@@ -6454,23 +6793,32 @@ def create_volundr_router(
         a final refusal from a retryable one. The session credential stays local
         (``_request_remote`` refuses to forward it to another node).
         """
-        # Bounded before it is buffered: Forge's own cap, refused at the edge.
+        # Bounded as it streams: Forge's own cap, if the operator set one (0: no limit),
+        # refused at the edge. The body is forwarded as it arrives, never held whole.
+        cap = presented_file_max_bytes
         declared = request.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > presented_file_max_bytes:
-            raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "file exceeds max_bytes")
-        chunks: list[bytes] = []
-        received = 0
-        async for chunk in request.stream():
-            received += len(chunk)
-            if received > presented_file_max_bytes:
-                raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "file exceeds max_bytes")
-            chunks.append(chunk)
+        if cap and declared and declared.isdigit() and int(declared) > cap:
+            raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, _PRESENTED_TOO_LARGE)
         instance, _ = await _find_session_owner(
             service, principal, request, session_id, embedded_app=embedded_forge_app
         )
+
+        async def body() -> AsyncIterator[bytes]:
+            received = 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if cap and received > cap:
+                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, _PRESENTED_TOO_LARGE)
+                yield chunk
+
         passthrough = {
             name: value
-            for name in ("content-type", PRESENTED_FILE_NAME_HEADER, "retry-after")
+            for name in (
+                "content-type",
+                "content-length",
+                PRESENTED_FILE_NAME_HEADER,
+                "retry-after",
+            )
             if (value := request.headers.get(name)) is not None
         }
         upstream = await _request_remote(
@@ -6478,7 +6826,7 @@ def create_volundr_router(
             request,
             method="PUT",
             path=f"/sessions/{session_id}/files/presented/{file_id}",
-            content_body=b"".join(chunks),
+            content_stream=body(),
             extra_headers=passthrough,
             embedded_app=embedded_forge_app,
         )

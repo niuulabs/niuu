@@ -9,6 +9,7 @@ frames.
 
 from __future__ import annotations
 
+import copy
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
@@ -135,6 +136,24 @@ class _SessionRef(_Args):
     @classmethod
     def _session_uuid(cls, value: str) -> str:
         return _uuid_text(value)
+
+
+class _ResizeSessionArgs(_SessionRef):
+    memory: str | None = Field(default=None, min_length=1)
+    cpu: str | None = Field(default=None, min_length=1)
+    allow_decrease: bool = False
+    allow_restart: bool = False
+    wait_seconds: float = Field(default=10.0, ge=0)
+
+    @model_validator(mode="after")
+    def _names_something(self) -> _ResizeSessionArgs:
+        if self.memory is None and self.cpu is None:
+            raise ValueError("name a memory or cpu to change")
+        return self
+
+
+class _ReconnectMcpArgs(_SessionRef):
+    servers: list[str] | None = Field(default=None, min_length=1)
 
 
 class _NoArgs(_Args):
@@ -368,12 +387,19 @@ class _MessageStatusArgs(_SessionRef):
     request_id: str = Field(pattern=_REQUEST_ID_PATTERN)
 
 
+def _sets_project_choice(args: _CreateSessionArgs) -> bool:
+    return bool(args.project_id or args.role or args.parent_session_id or args.objective)
+
+
 class _CreateSessionArgs(_Args):
     name: str = Field(min_length=1)
     initial_prompt: str = ""
     model: str = ""
     definition: str | None = None
     launch_spec: str | None = None
+    mcp_servers: list[str] = Field(default_factory=list)
+    target_tags: list[str] = Field(default_factory=list)
+    instance_id: str | None = Field(default=None, pattern=_INSTANCE_ID_PATTERN)
     repo: str | None = None
     branch: str | None = None
     local_path: str | None = None
@@ -384,6 +410,10 @@ class _CreateSessionArgs(_Args):
     parent_instance_id: str | None = None
     objective: str = Field(default="", max_length=4000)
     standalone: bool = False
+    #: The full create body, as ``POST /sessions`` takes it. Forge validates it with that
+    #: route's own model and applies its own rules (grant cap, project checks); nothing
+    #: here re-describes it, so it cannot drift from the REST shape.
+    spec: dict[str, Any] | None = None
 
     @field_validator("local_path")
     @classmethod
@@ -1158,6 +1188,19 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         args_model=_ListSessionsArgs,
     ),
     ToolSpec(
+        name="list_machines",
+        description=(
+            "What a new session can run on, across every Guild host: each Forge's tags, its "
+            "machines (tags, OS, CPU, memory, GPUs, free slots), the MCP servers it offers "
+            "(host_tags: the machine must carry them) and its free session slots. A machine's "
+            "cpus and memory_mib are its totals; session_limits is what ONE session gets "
+            "there, and a launch asking for more is refused. Use it to choose target_tags "
+            "and mcp_servers for create_session."
+        ),
+        input_schema=_object({}),
+        args_model=_NoArgs,
+    ),
+    ToolSpec(
         name="get_session",
         description="Get one Forge session's state: status, activity, model, source, project.",
         input_schema=_object(
@@ -1561,7 +1604,16 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             "not completion; follow it with get_session and session_transcript. Give "
             "either repo (+branch) or an absolute local_path as the workspace. When you "
             "belong to a Forge project, the new session joins it as your worker (you are "
-            "its parent) unless you pass standalone, another project_id or a parent."
+            "its parent) unless you pass standalone, another project_id or a parent. It "
+            "may run on any Forge of your owner: name the kind of machine with target_tags "
+            "and the tools with mcp_servers (see list_machines) and Forge picks one that has "
+            "both, or says what is missing. For "
+            "anything beyond these fields (mcp_servers, forge_mcp grants, workload_config "
+            "such as reasoningEffort or host_selector, resource_config, source, …) pass "
+            "spec: the same body POST /sessions takes. Forge validates it exactly as that "
+            "route does, and refuses grants you do not hold yourself. The named fields "
+            "override the same field in spec; project, role, parent and objective override "
+            "spec.coordination key by key."
         ),
         input_schema=_object(
             {
@@ -1576,6 +1628,21 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
                     "description": "Session definition, e.g. skuldClaude or skuldCodex.",
                 },
                 "launch_spec": {"type": "string"},
+                "mcp_servers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "MCP servers to give it, by catalogue name, e.g. the ones "
+                    "you have yourself. An unknown name is refused and the error lists them.",
+                },
+                "target_tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Tags the machine must carry, all of them; see list_machines.",
+                },
+                "instance_id": {
+                    "type": "string",
+                    "description": "Forge to run on, when you want a particular one.",
+                },
                 "repo": {"type": "string"},
                 "branch": {"type": "string"},
                 "local_path": {"type": "string"},
@@ -1602,10 +1669,93 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
                     "default": False,
                     "description": "Create an independent session outside any project.",
                 },
+                "spec": {
+                    "type": "object",
+                    "description": (
+                        "The full create body, the same shape as the REST POST /sessions "
+                        "request (SessionCreate): e.g. mcp_servers, forge_mcp {grants}, "
+                        "workload_config {reasoningEffort, host_selector, …}, "
+                        "resource_config, source, credential_names, coordination. The new "
+                        "session is still yours: it belongs to your owner whatever the spec "
+                        "says. name and the explicit fields above win over the spec."
+                    ),
+                    "additionalProperties": True,
+                },
             },
             required=("name",),
         ),
         args_model=_CreateSessionArgs,
+        grant=ForgeMcpGrant.LIFECYCLE,
+    ),
+    ToolSpec(
+        name="resize_session",
+        description=(
+            "Change a running session's memory (and optionally CPU) in place, without "
+            "restarting it: use it when a session runs out of memory. Works on any of your "
+            "sessions, your own included. Give the size with its unit (memory 8Gi, cpu 2 or "
+            "500m); the session keeps it when started again. Returns the pod's own state: "
+            "applied, or in_progress when the kubelet had not finished (read the session "
+            "again). A node that cannot fit the size, a decrease without allow_decrease, a "
+            "restart you did not allow and a runtime with no pod (a Mac-host session) are "
+            "refused with the reason; the session is left as it was."
+        ),
+        input_schema=_object(
+            {
+                "session_id": _SESSION_ID_SCHEMA,
+                "instance_id": _INSTANCE_ID_SCHEMA,
+                "memory": {
+                    "type": "string",
+                    "description": "New memory for the session's container, e.g. 8Gi.",
+                },
+                "cpu": {"type": "string", "description": "New CPU, e.g. 2, 1.5 or 500m."},
+                "allow_decrease": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow a size below the current one (memory: only when "
+                    "its measured use fits the new size).",
+                },
+                "allow_restart": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow a resize that restarts the container.",
+                },
+                "wait_seconds": {
+                    "type": "number",
+                    "default": 10,
+                    "description": "How long to wait for the kubelet; 0 answers at once.",
+                },
+            },
+            required=("session_id",),
+        ),
+        args_model=_ResizeSessionArgs,
+        grant=ForgeMcpGrant.LIFECYCLE,
+    ),
+    ToolSpec(
+        name="reconnect_mcp",
+        description=(
+            "Reconnect a running session's MCP servers in place, without restarting it or "
+            "losing its conversation: use it when a session's MCP tools stop working. Works on "
+            "any of your sessions, your own included. Each integration's sign-in is renewed "
+            "first. Returns one row per server: name, status (connected, failed, needs_auth, "
+            "disabled, not_found, pending, or queued when the engine reconnects it at the "
+            "next turn) and a short reason. A sign-in the provider refused is failed with "
+            "'credential expired: sign in to <integration> again'; tell the owner. A session "
+            "in a turn (Claude Code in a terminal) is refused: try again after its turn."
+        ),
+        input_schema=_object(
+            {
+                "session_id": _SESSION_ID_SCHEMA,
+                "instance_id": _INSTANCE_ID_SCHEMA,
+                "servers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "Servers to reconnect by name; every server when omitted.",
+                },
+            },
+            required=("session_id",),
+        ),
+        args_model=_ReconnectMcpArgs,
         grant=ForgeMcpGrant.LIFECYCLE,
     ),
     ToolSpec(
@@ -1923,6 +2073,7 @@ class ForgeMcpToolbox:
             WORKFLOW_STEP_CLOSE_TOOL: self._workflow_step_close,
             "list_notifications": self._list_notifications,
             "list_sessions": self._list_sessions,
+            "list_machines": self._list_machines,
             "get_session": self._get_session,
             "session_transcript": self._session_transcript,
             "send_message": self._send_message,
@@ -1939,6 +2090,8 @@ class ForgeMcpToolbox:
             "create_session": self._create_session,
             "start_session": self._start_session,
             "stop_session": self._stop_session,
+            "resize_session": self._resize_session,
+            "reconnect_mcp": self._reconnect_mcp,
         }
 
     @property
@@ -2151,15 +2304,29 @@ class ForgeMcpToolbox:
             params["parent_session_id"] = args.parent_session_id
         if args.include_archived:
             params["include_archived"] = "true"
-        sessions = await self._client.list_sessions(params)
-        summaries = [_session_summary(s) for s in sessions if isinstance(s, dict)]
-        return self._ok(
-            {
-                "total": len(summaries),
-                "returned": min(len(summaries), limit),
-                "sessions": summaries[:limit],
-            }
-        )
+        listing = await self._client.list_sessions_listing(params)
+        summaries = [_session_summary(s) for s in listing.sessions if isinstance(s, dict)]
+        payload: dict[str, Any] = {
+            "total": len(summaries),
+            "returned": min(len(summaries), limit),
+            "sessions": summaries[:limit],
+        }
+        if listing.unavailable:
+            payload["unavailable_instances"] = list(listing.unavailable)
+            payload["note"] = (
+                "This list is incomplete: the sessions on unavailable_instances are missing."
+            )
+        return self._ok(payload)
+
+    async def _list_machines(self, args: _NoArgs) -> ToolResult:
+        listing = await self._client.list_machines()
+        payload: dict[str, Any] = {"forges": listing.forges}
+        if listing.unavailable:
+            payload["unavailable_instances"] = list(listing.unavailable)
+            payload["note"] = (
+                "This list is incomplete: the machines of unavailable_instances are missing."
+            )
+        return self._ok(payload)
 
     async def _get_session(self, args: _SessionRef) -> ToolResult:
         session = await self._client.get_session(args.session_id, instance_id=args.instance_id)
@@ -2263,19 +2430,24 @@ class ForgeMcpToolbox:
         """
         if args.session_id is not None:
             return args.session_id, args.instance_id
-        sessions = await self._client.list_sessions({"scope": "guild"})
+        listing = await self._client.list_sessions_listing({"scope": "guild"})
         matches = [
             session
-            for session in sessions
+            for session in listing.sessions
             if isinstance(session, dict)
             and session.get("name") == args.to
             and (args.instance_id is None or session.get("instance_id") == args.instance_id)
         ]
         if not matches:
+            missing = (
+                f" These nodes could not be asked: {'; '.join(listing.unavailable)}."
+                if listing.unavailable
+                else ""
+            )
             return ToolResult.error(
                 f"send_message: no session named {args.to!r} among your owner's sessions on "
-                "any node of your Guild. list_sessions shows the names; an archived session "
-                "is not listed."
+                "the nodes of your Guild. list_sessions shows the names; an archived session "
+                f"is not listed.{missing}"
             )
         if len(matches) > 1:
             candidates = "; ".join(
@@ -2719,8 +2891,26 @@ class ForgeMcpToolbox:
     async def _create_session(self, args: _CreateSessionArgs) -> ToolResult:
         if args.repo and args.local_path:
             return ToolResult.error("create_session takes repo or local_path, not both.")
-        body: dict[str, Any] = {"name": args.name}
-        for key in ("initial_prompt", "model", "system_prompt", "definition", "launch_spec"):
+        spec = copy.deepcopy(args.spec) if args.spec else {}
+        spec_coordination = spec.pop("coordination", None)
+        if spec_coordination is not None and not isinstance(spec_coordination, dict):
+            return ToolResult.error("spec.coordination must be an object.")
+        if args.standalone and spec_coordination:
+            return ToolResult.error(
+                "create_session: standalone contradicts spec.coordination; send one of them."
+            )
+        # The spec is the base; each explicit field the caller set replaces its own.
+        body: dict[str, Any] = {**spec, "name": args.name}
+        for key in (
+            "initial_prompt",
+            "model",
+            "system_prompt",
+            "definition",
+            "launch_spec",
+            "mcp_servers",
+            "target_tags",
+            "instance_id",
+        ):
             value = getattr(args, key)
             if value:
                 body[key] = value
@@ -2731,6 +2921,27 @@ class ForgeMcpToolbox:
         if args.local_path:
             body["source"] = {"type": "local_mount", "local_path": args.local_path}
         coordination = await self._launch_coordination(args)
+        if args.parent_session_id and not (coordination or {}).get("parent"):
+            return ToolResult.error(
+                "create_session: parent_session_id cannot be recorded. It needs a project "
+                "(project_id, or your own) and, where this Forge does not say which instance "
+                "your session is on, parent_instance_id. standalone takes no parent."
+            )
+        if spec_coordination and not _sets_project_choice(args):
+            # The spec named its own project wiring and the caller named none: keep it.
+            coordination = spec_coordination
+        elif spec_coordination:
+            # Only what the caller named replaces the spec's key; the caller's own project
+            # is the default for a launch with no wiring, never over a spec that has some.
+            named = {
+                key: value
+                for key, value in (coordination or {}).items()
+                if (key == "project_id" and args.project_id)
+                or (key == "role" and args.role)
+                or (key == "objective" and args.objective)
+                or (key == "parent" and args.parent_session_id)
+            }
+            coordination = {**spec_coordination, **named}
         if coordination is not None:
             body["coordination"] = coordination
         created = await self._client.create_session(body)
@@ -2779,6 +2990,36 @@ class ForgeMcpToolbox:
     async def _start_session(self, args: _SessionRef) -> ToolResult:
         started = await self._client.start_session(args.session_id, instance_id=args.instance_id)
         return self._ok({"session": _session_summary(started)})
+
+    async def _resize_session(self, args: _ResizeSessionArgs) -> ToolResult:
+        body: dict[str, Any] = {
+            "allow_decrease": args.allow_decrease,
+            "allow_restart": args.allow_restart,
+            "wait_seconds": args.wait_seconds,
+        }
+        for key in ("memory", "cpu"):
+            value = getattr(args, key)
+            if value is not None:
+                body[key] = value
+        resized = await self._client.resize_session(
+            args.session_id, body, instance_id=args.instance_id
+        )
+        return self._ok({"resize": resized})
+
+    async def _reconnect_mcp(self, args: _ReconnectMcpArgs) -> ToolResult:
+        answer = await self._client.reconnect_mcp(
+            args.session_id, args.servers, instance_id=args.instance_id
+        )
+        servers = answer.get("servers") if isinstance(answer, dict) else None
+        return self._ok(
+            {
+                "servers": [
+                    {key: row.get(key) for key in ("name", "status", "reason", "checked_at")}
+                    for row in servers or []
+                    if isinstance(row, dict)
+                ]
+            }
+        )
 
     async def _stop_session(self, args: _SessionRef) -> ToolResult:
         refused = self._refuse_self(args.session_id, "stop_session")

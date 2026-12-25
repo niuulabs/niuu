@@ -13,16 +13,19 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from niuu.domain.credential_names import CredentialName
+from niuu.domain.guild_membership import GuildMembership
 from niuu.domain.services.token_scope import FORGE_SESSION_LIFECYCLE_SCOPE, require_scope
 from niuu.ports.identity import UserProvisioningError
 from volundr.adapters.inbound.auth import extract_principal
+from volundr.adapters.inbound.launch_target import LaunchTarget, require_own_target
 from volundr.adapters.inbound.rest import (
     ErrorResponse,
     SessionCreate,
     SessionResponse,
     _execution_catalog_http_error,
 )
-from volundr.adapters.inbound.rest_projects import project_result
+from volundr.adapters.inbound.rest_project_results import project_result
 from volundr.domain.execution_catalog import ExecutionCatalogError, ExecutionSelectionError
 from volundr.domain.models import (
     GitSource,
@@ -31,6 +34,7 @@ from volundr.domain.models import (
     SessionSource,
 )
 from volundr.domain.services import (
+    LaunchSpecNotFoundError,
     RepoValidationError,
     SessionCapacityError,
     SessionStateError,
@@ -97,7 +101,7 @@ class TeamMemberCreate(BaseModel):
         return {key: voice.strip() for key, voice in value.items()}
 
 
-class TeamCreate(BaseModel):
+class TeamCreate(LaunchTarget):
     """Request model for starting a team.
 
     Unknown fields are refused, never dropped: a field this route does not know would
@@ -131,7 +135,7 @@ class TeamCreate(BaseModel):
         description="User ids invited to the team's room with the viewer role (read and speak)",
     )
     launch_spec: str | None = Field(default=None, max_length=255)
-    credential_names: list[str] = Field(default_factory=list)
+    credential_names: list[CredentialName] = Field(default_factory=list)
     integration_ids: list[str] = Field(default_factory=list)
     resource_config: dict = Field(default_factory=dict)
     terminal_restricted: bool = False
@@ -197,10 +201,15 @@ def create_teams_router(
     participants: SessionParticipantService,
     *,
     server_public_host: str,
-    instance_fields: dict[str, str] | None = None,
+    guild_membership: GuildMembership | None = None,
     prefix: str = "/api/v1/forge",
 ) -> APIRouter:
     router = APIRouter(prefix=prefix, tags=["Teams"])
+    instance_fields = (
+        guild_membership.instance.fields()
+        if guild_membership is not None and guild_membership.instance is not None
+        else {}
+    )
 
     async def _principal(request: Request) -> Principal:
         principal = await extract_principal(request)
@@ -235,6 +244,7 @@ def create_teams_router(
         status_code=status.HTTP_201_CREATED,
         responses={
             403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
             409: {"model": ErrorResponse},
             422: {"model": ErrorResponse},
             503: {"model": ErrorResponse},
@@ -254,6 +264,7 @@ def create_teams_router(
         left behind when any step fails before the team has started.
         """
         principal = await _principal(request)
+        require_own_target(guild_membership, data)
         # project_result answers the errors every launch shares: a refused request (a
         # ValueError: TeamError, an unplayable persona, a removed workload type, project
         # memory) is 422, access denied is 403, an unavailable memory directory is 503.
@@ -263,7 +274,7 @@ def create_teams_router(
             raise HTTPException(status.HTTP_403_FORBIDDEN, str(e)) from e
         except HostedUnitNotFoundError as e:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(e)) from e
-        except RepoValidationError as e:
+        except (RepoValidationError, LaunchSpecNotFoundError) as e:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
         except (TeamRuntimeError, SessionCapacityError, SessionStateError) as e:
             raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e

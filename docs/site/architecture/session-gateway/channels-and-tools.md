@@ -140,7 +140,7 @@ A quota refusal is logged as an error.
 | `room.presence_sweep_interval_s` | `30` | Away detection (0 turns it off) | Session gateway config |
 | `mesh.enabled` / `mesh.transport` | `false` / `nng` | Be a mesh peer | Forge, per session kind |
 | `telegram.enabled` / `telegram.topic_mode` | `false` / `topic_per_session` | Telegram channel | Session gateway config |
-| `max_presented_file_bytes` | `52428800` (50 MiB) | Largest presented file | Session gateway config |
+| `max_presented_file_bytes` | `0` (no limit) | Largest presented file; a cap is set only on purpose | Session gateway config |
 | `presented_durable.retry_attempts` | `6` | Background upload retries | Session gateway config |
 
 ## Tradeoffs

@@ -97,7 +97,9 @@ def runner(client: _Client) -> DockerLoginRunner:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["codex_device", "claude_setup", "grok_device"])
+@pytest.mark.parametrize(
+    "method", ["codex_device", "claude_setup", "grok_device", "antigravity_login"]
+)
 async def test_start_runs_sealed_worker_container(
     runner: DockerLoginRunner, client: _Client, method: str
 ) -> None:
@@ -119,6 +121,7 @@ async def test_start_runs_sealed_worker_container(
         "codex_device": "/usr/local/bin/codex",
         "claude_setup": "/usr/local/bin/claude",
         "grok_device": "/usr/local/bin/grok",
+        "antigravity_login": "/usr/local/bin/agy",
     }[method]
     assert command[command.index("--executable") + 1] == expected_exe
     assert command[command.index("--method") + 1] == method

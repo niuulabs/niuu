@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -39,6 +39,7 @@ from niuu.ports.identity import (
 from niuu.ports.integrations import IntegrationRepository  # noqa: F401
 from niuu.ports.session_proxy import SessionProxyTarget
 from tracker.ports import IssueTrackerProvider, ProjectMappingRepository  # noqa: F401
+from volundr.domain.log_projection import project_payload
 from volundr.domain.models import (  # noqa: F401
     HOSTED_MEMBERS_KEY,
     Chronicle,
@@ -106,8 +107,11 @@ from volundr.domain.session_participants import (
     SessionParticipant,
 )
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
+from volundr.domain.session_resize import ResizeNotSupportedError, ResizeRequest, ResizeResult
 from volundr.domain.session_runtimes import SessionRuntimeOffer
+from volundr.domain.session_size import SessionSize, SlotSize, require_size
 from volundr.domain.session_startup import SessionStartup, StartupStage
+from volundr.domain.tool_frames import names_tool
 
 __all__ = [
     "AuthorizationPort",
@@ -695,6 +699,8 @@ class PodManager(ABC):
 
     #: What resolves a unit root's members; set by ``configure_hosted_members``.
     _hosted_members: HostedMemberSource | None = None
+    #: Whether this manager chooses a machine by its tags (``workload_config.host_selector``).
+    places_on_hosts: bool = False
 
     def configure_hosted_members(self, source: HostedMemberSource) -> None:
         """Attach what resolves a unit root's members (their sessions and own specs).
@@ -842,6 +848,18 @@ class PodManager(ABC):
         """
         return None
 
+    async def server_broker_target(self, session: Session) -> SessionProxyTarget | None:
+        """Where Forge's own background work reads the session's broker.
+
+        Forge work with no caller (the notification image worker) carries no user
+        credential, so it cannot go back out through a chat endpoint that sits behind
+        the identity gateway. A manager whose chat endpoint is such a public address
+        returns the broker's in-cluster target here, and raises ``ValueError`` while
+        the session has none. Otherwise this is ``broker_target``: None means the chat
+        endpoint, which then has to be reachable as it is.
+        """
+        return await self.broker_target(session)
+
     def initial_code_endpoint(self, session: Session) -> str | None:
         """Return the deterministic code endpoint before pods are ready, if known."""
         return None
@@ -861,6 +879,36 @@ class PodManager(ABC):
         Returns:
             PodStartResult containing chat_endpoint, code_endpoint, and pod_name.
         """
+
+    async def slot_sizes(self, session: Session | None = None) -> list[SlotSize]:
+        """What one session gets on each machine ``session`` may be placed on.
+
+        Empty for a runtime that sizes a session as its launch asks (a Kubernetes pod), or
+        does not know. ``None`` asks about the machines of a launch with no selector.
+        """
+        return []
+
+    async def ensure_size(self, session: Session, resources: Mapping[str, Any]) -> None:
+        """Refuse a CPU or memory request this runtime would not give.
+
+        Raises:
+            HostPlacementError: a machine the session may land on gives less.
+        """
+        slots = await self.slot_sizes(session)
+        if slots:
+            require_size(SessionSize.requested(resources), slots)
+
+    async def resize(self, session: Session, request: ResizeRequest) -> ResizeResult:
+        """Change a running session's CPU and memory in place, without restarting it.
+
+        Only a runtime with a pod to resize implements this; every other one answers with
+        :class:`ResizeNotSupportedError`, naming itself, so a caller is never left guessing.
+        Raises :class:`ResizeRefusedError` when the request, the cluster or the node refuses
+        it. The result reports the pod's real state."""
+        raise ResizeNotSupportedError(
+            f"{type(self).__name__} cannot resize a running session: only a session in a "
+            "Kubernetes pod can change its CPU and memory in place"
+        )
 
     @abstractmethod
     async def stop(self, session: Session) -> bool:
@@ -1181,8 +1229,8 @@ class LaunchSpecRepository(ABC):
         """Delete a user launch spec. Returns True if deleted."""
 
     @abstractmethod
-    async def clear_default(self, cli_tool: str) -> None:
-        """Clear is_default for all user launch specs with the given cli_tool."""
+    async def clear_default(self, cli_tool: str, owner_id: str, tenant_id: str) -> None:
+        """Clear is_default on one owner's user launch specs for the given cli_tool."""
 
 
 class ResidentDeploymentProfileProvider(ABC):
@@ -1590,6 +1638,65 @@ class SessionEventLogRepository(ABC):
             if len(page) < limit:
                 break
         return kept[:limit]
+
+    async def read_after_kinds(
+        self,
+        session_id: UUID,
+        after_seq: int = 0,
+        limit: int = 1000,
+        kinds: frozenset[str] = frozenset(),
+        payload_keys: frozenset[str] = frozenset(),
+    ) -> list[SessionLogEntry]:
+        """Like :meth:`read_after`, keeping only rows whose ``kind`` is in ``kinds``.
+
+        Up to ``limit`` kept rows; an empty list means the log holds no more rows of
+        those kinds. With ``payload_keys``, each row's payload is reduced to those
+        top-level keys (null ones left out) and a row carrying none of them is left out,
+        so a reader that needs one small field of a bulky kind (the author of a ``user``
+        frame, whose payload is mostly tool output) never receives the bulk. This
+        concrete default filters :meth:`read_after` pages so in-memory fakes inherit it;
+        SQL adapters override it to filter and project in the query.
+        """
+        kept: list[SessionLogEntry] = []
+        while len(kept) < limit:
+            page = await self.read_after(session_id, after_seq=after_seq, limit=limit)
+            if not page:
+                break
+            after_seq = page[-1].seq
+            for row in page:
+                if row.kind not in kinds:
+                    continue
+                if not payload_keys:
+                    kept.append(row)
+                    continue
+                projected = project_payload(row.payload, payload_keys)
+                if projected is not None:
+                    kept.append(replace(row, payload=projected))
+            if len(page) < limit:
+                break
+        return kept[:limit]
+
+    async def read_tool_frames(
+        self, session_id: UUID, tool_use_id: str, page_size: int = 1000
+    ) -> list[SessionLogEntry]:
+        """The rows whose tool blocks name ``tool_use_id``, ordered by seq.
+
+        A ``conversation.turn`` whose ``parts`` hold the tool_use (``id``) or its
+        tool_result (``tool_use_id``), and any raw frame whose ``message.content`` does.
+        One tool lookup reads only these rows, never the whole transcript. This concrete
+        default pages :meth:`read_after` so in-memory fakes inherit it; SQL adapters
+        override it to filter in the query.
+        """
+        found: list[SessionLogEntry] = []
+        after_seq = 0
+        while True:
+            page = await self.read_after(session_id, after_seq=after_seq, limit=page_size)
+            if not page:
+                return found
+            after_seq = page[-1].seq
+            found.extend(row for row in page if names_tool(row.payload, tool_use_id))
+            if len(page) < page_size:
+                return found
 
     async def import_history(
         self, session_id: UUID, source_id: str, entries: list[SessionLogEntry]

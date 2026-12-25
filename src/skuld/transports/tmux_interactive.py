@@ -21,6 +21,7 @@ import shutil
 import signal
 import tempfile
 import time
+import unicodedata
 import uuid
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
@@ -32,8 +33,9 @@ from stat import S_ISREG
 from typing import Any
 
 from niuu.build_info import build_info
+from niuu.cap_telemetry import record_cap_hit, record_degraded
 from niuu.domain.reasoning import MODEL_EFFORTS, preferred_effort, validate_effort
-from niuu.ports.cli import CLITransport, TransportCapabilities
+from niuu.ports.cli import CLITransport, McpServerOutcome, TransportCapabilities
 from skuld.agent_usage import AgentUsageTracker
 from skuld.claude_auth import ClaudeAuthMode
 from skuld.claude_permission import (
@@ -48,6 +50,7 @@ from skuld.delivery_errors import (
 )
 from skuld.session_runtime import write_private_file
 from skuld.transports.claude_env import claude_spawn_env
+from skuld.transports.claude_mcp_answers import answers_in, last_outcome
 from skuld.transports.claude_policy import ClaudeToolPolicy
 from skuld.transports.claude_text_order import preceding_tool_text
 from skuld.transports.mcp_config import build_claude_mcp_config, build_claude_mcp_payload
@@ -72,6 +75,10 @@ workflow."""
 # Default capability text for a transport built without broker SessionTools (harnesses).
 _PRESENT_FILE_INSTRUCTION = PRESENT_FILE_INSTRUCTION
 _HOOK_SETTINGS_FILE = "claude-hooks.settings.json"
+# The main pane's conversation (native id + transcript), saved beside the per-session
+# runtime dirs so a Claude started again after a crash resumes it (see
+# ``_save_conversation``).
+_CONVERSATION_STATE_SUFFIX = ".conversation.json"
 
 _BUILT_IN_SLASH_COMMANDS = [
     {"name": "/agents", "description": "Manage agent teams and subagents"},
@@ -161,11 +168,20 @@ MENU_LIVE = "live"
 MENU_GONE = "gone"
 MENU_UNKNOWN = "unknown"
 
-#: The env knob (and constructor kwarg ``turn_max_seconds``) bounding how long a turn
-#: may run without a completion signal before Forge stops waiting for it.
-TURN_MAX_SECONDS_ENV = "SKULD__TMUX_TURN_MAX_SECONDS"
-#: ``system`` frame subtype recording that a turn reached that bound.
-TURN_CAP_SUBTYPE = "turn_cap_reached"
+#: The env knob (and constructor kwarg ``stop_grace_s``): how long the terminal must show
+#: Claude idle, with no completion signal, before the turn is ended without one. It is
+#: never how long a turn may work: while Claude shows it is working, the turn stays open.
+STOP_GRACE_SECONDS_ENV = "SKULD__TMUX_STOP_GRACE_SECONDS"
+#: ``system`` frame subtype recording that a turn ended without its completion signal.
+STOP_MISSING_SUBTYPE = "turn_stop_missing"
+#: ``stop_reason`` of a turn ended that way.
+STOP_MISSING_REASON = "stop_missing"
+#: The degraded-path name such a turn is counted under (``niuu.cap_telemetry``).
+STOP_MISSING_PATH = "skuld.tmux.stop_missing"
+#: Claude Code's footer while a turn is in progress (thinking, a tool, a shell, compaction).
+_WORKING_FOOTER = "esc to interrupt"
+#: Bottom rows that hold the spinner, the composer box and the status footer.
+_FOOTER_ROWS = 8
 #: tmux session option recording which broker binding (hook URL + secret) its Claude uses.
 HOOK_BINDING_OPTION = "@skuld_hook_binding"
 #: ``system`` frame subtype recording that a stale tmux session was replaced at start.
@@ -211,9 +227,9 @@ _OPTIONAL_HIGH_VOLUME_HOOK_EVENTS = [
 
 _SLASH_COMMAND_ROW_RE = re.compile(r"^(/\S+)\s{2,}(.+?)\s*$")
 # A numbered selection row in an interactive Claude menu, e.g. " 1. Allow" or
-# "❯ 2. Yes, and don't ask again for …". The single source of truth for menu parsing —
-# the tmux test harness (tests/support/forge/tmux_page.py) imports this so it
-# parses menus exactly the way the shipped transport does.
+# "❯ 2. Yes, and don't ask again for …". Whether such a line is a row of the menu is
+# decided by _menu_row_lines; the tmux test harness (tests/support/forge/tmux_page.py)
+# parses through it too, so it reads menus exactly the way the shipped transport does.
 _MENU_ROW_RE = re.compile(r"^\s*[❯>\s]*([1-9])[.)]\s+(.+?)\s*$")
 # The highlighted row of a live Claude selection menu, e.g. "❯ 1. Yes".
 _SELECTED_MENU_ROW_RE = re.compile(r"^\s*❯\s*[1-9][.)]\s+\S")
@@ -228,12 +244,11 @@ _QUESTION_MENU_FOOTER_RE = re.compile(r"^\s*Enter to select\b.*\bEsc to cancel\s
 _GENERIC_PERMISSION_ANSWERS = frozenset({"allow", "allow & don't ask again", "deny"})
 # Rows that grant a one-time Allow in Claude's permission menu.
 _ONE_TIME_ALLOW_ROWS = frozenset({"yes", "allow", "yes, allow this time", "allow once"})
-# A second affirmative row that keeps allowing this kind of request, as Claude Code
-# 2.1.319 words it: "Yes, and don't ask again for …", "Yes, and always allow access to
-# <dir> from this project", "Yes, and switch to accept edits (…) for this session".
-_PERSISTENT_ALLOW_RE = re.compile(
-    r"don't ask again|always allow|allow all|accept edits|(for|during) this session"
-)
+# The row that keeps allowing this one kind of request: "Yes, and don't ask again for …".
+# A row with a wider scope ("always allow access to <dir> from this project", "switch to
+# accept edits (…) for this session") is chosen only by its own label, never by the
+# generic persistent Allow.
+_PERSISTENT_ALLOW_RE = re.compile(r"don't ask")
 # "Yes, and switch to auto mode" lets Claude approve every later prompt by itself: a
 # change of the whole session's mode, never the persistent Allow for this request.
 _AUTO_MODE_ROW_RE = re.compile(r"\bauto mode\b")
@@ -241,11 +256,120 @@ _AUTO_MODE_ROW_RE = re.compile(r"\bauto mode\b")
 _MENU_QUOTES = str.maketrans(
     {"\u2018": "'", "\u2019": "'", "\u02bc": "'", "\u201c": '"', "\u201d": '"'}
 )
+
+
+def _menu_row_lines(lines: list[str]) -> list[tuple[int, int, str]]:
+    """The last numbered menu in ``lines``, as (line index, digit, text) per row.
+
+    Claude writes what belongs to a row (an option's description, a wrapped
+    label or typed answer) on the lines directly under it, indented to the
+    column where the row's text starts, past its digit; the next row starts its
+    digit at the menu's left edge again. So a line under a row that reaches its
+    text column is that row's, even when it reads like a row: a description
+    "1. Dry-fit every joint…" is option 1's text, not option 1. The first line
+    that does not reach the column (a blank, the next row, anything else) ends
+    the row. A digit that does not follow the last one starts a newer menu:
+    when two are on screen, the last one owns input, and an old first row is
+    never combined with a newer menu's later rows.
+    """
+    rows: list[tuple[int, int, str]] = []
+    text_column: int | None = None  # Of the row whose lines are being read.
+    for index, line in enumerate(lines):
+        match = _MENU_ROW_RE.match(line)
+        start = match.start(1) if match else len(line) - len(line.lstrip())
+        if text_column is not None and line.strip() and start >= text_column:
+            continue
+        text_column = None
+        if match is None:
+            continue
+        digit = int(match.group(1))
+        if rows and digit <= rows[-1][1]:
+            rows.clear()
+        rows.append((index, digit, match.group(2).strip()))
+        text_column = match.start(2)
+    return rows
+
+
+def _display_columns(line: str) -> list[int]:
+    """The terminal column each character of ``line`` starts at (wide glyphs take two)."""
+    columns: list[int] = []
+    column = 0
+    for char in line:
+        columns.append(column)
+        column += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return columns
+
+
+def _without_side_panel(screen: str) -> str:
+    """Claude's own column of a captured pane, without a side panel drawn beside it.
+
+    Claude Code can open a full-height panel to the right of the conversation (its
+    diff view: "50 files changed", the file list), separated by a "│" in the same
+    terminal column on every row. tmux captures both as one line per row, so a
+    question's text and every menu label end in the panel's text and no longer
+    match the question they belong to. A divider is a column past the first that
+    holds "│" on every row; a screen with any row that does not (a blank row, a
+    row without the border) has no panel and is returned unchanged.
+    """
+    lines = screen.splitlines()
+    if not lines:
+        return screen
+    shared: set[int] | None = None
+    for line in lines:
+        columns = _display_columns(line)
+        bars = {columns[i] for i, char in enumerate(line) if char == "│" and columns[i] > 0}
+        shared = bars if shared is None else shared & bars
+        if not shared:
+            return screen
+    divider = min(shared)
+    cropped = []
+    for line in lines:
+        columns = _display_columns(line)
+        cut = next(i for i, column in enumerate(columns) if column == divider)
+        cropped.append(line[:cut].rstrip())
+    return "\n".join(cropped)
+
+
+# Box-drawing characters Claude draws around and beside a question's own text:
+# its "│" gutter, a preview's frame, a side panel's border, separators.
+_BOX_CHARS = frozenset("│┃┌┐└┘├┤┬┴┼─━╭╮╰╯")
+
+
+def _own_text(line: str) -> str:
+    """A question line's own text, its indentation and focus marker kept.
+
+    A leading "│" is the question's gutter; from the next box-drawing character
+    on, the line holds what Claude draws beside the question (a preview box, a
+    panel), which is not part of it.
+    """
+    body = line.lstrip(" ")
+    indent = line[: len(line) - len(body)]
+    if body.startswith("│"):
+        body = body[1:]
+        indent += " "
+    cut = next((i for i, char in enumerate(body) if char in _BOX_CHARS), len(body))
+    return (indent + body[:cut]).rstrip()
+
+
+def _same_words(shown: str | None, text: str) -> bool:
+    """Whether a screen shows ``text``, word for word.
+
+    Claude wraps long text at spaces, so the screen cannot tell one space from
+    several. The exact text is proven afterwards by Claude's own tool result.
+    """
+    return shown is not None and shown.split() == text.split()
+
+
 # Claude Code fills an empty composer with a dimmed suggestion, e.g.
 # `❯ Try "how does work?"` (v2.1.x). It is not input: the composer is empty.
 _COMPOSER_SUGGESTION_RE = re.compile(r'Try "[^"\n]*"')
 _WORKSPACE_TRUST_ROW_RE = re.compile(
     r"^\s*([❯>])?\s*(?:[1-9][.)]\s+)?(No, exit|Yes, I trust this folder)\s*$"
+)
+# The trust menu's title, then the folder it asks about. Claude Code v2.1.357 says
+# "Trust this folder?"; earlier versions said "Accessing workspace:".
+_WORKSPACE_TRUST_TITLE_RE = re.compile(
+    r"(?m)^\s*(?:Accessing workspace:|Trust this folder\?)\s*\n\s*(/[^\n]+)"
 )
 # Claude Code v2.1.282 wraps a long/multi-line pasted message in a
 # `<pasted_content id="...">...</pasted_content id="...">` reference chip before
@@ -384,13 +508,12 @@ class TmuxInteractiveTransport(CLITransport):
         claude_permission_mode: str = DEFAULT_CLAUDE_PERMISSION_MODE,
         agent_teams: bool = False,
         system_prompt: str = "",
-        initial_prompt: str = "",
         mcp_servers: list[dict] | None = None,
         sdk_port: int | None = None,
         resume_session_id: str = "",
         turn_idle_timeout_s: float | None = None,
         turn_no_output_timeout_s: float | None = None,
-        turn_max_seconds: float | None = None,
+        stop_grace_s: float | None = None,
         pane_poll_interval_s: float | None = None,
         frame_interval_s: float | None = None,
         model_gateway_url: str = "",
@@ -406,6 +529,7 @@ class TmuxInteractiveTransport(CLITransport):
         reasoning_effort: str = "",
         effort_control_timeout_s: float = 15.0,
         effort_confirm_settle_s: float = 1.0,
+        mcp_reconnect_timeout_s: float = 120.0,
         session_tools: SessionTools | None = None,
         workspace_trust_stable_s: float = 0.5,
         workspace_trust_settle_s: float = 1.0,
@@ -430,6 +554,7 @@ class TmuxInteractiveTransport(CLITransport):
         )
         self._effort_control_timeout = effort_control_timeout_s
         self._effort_confirm_settle = effort_confirm_settle_s
+        self._mcp_reconnect_timeout = mcp_reconnect_timeout_s
         self._forge_session_id = session_id or "skuld-interactive"
         self._tool_policy = claude_tool_policy
         # A policy is a boundary the node's own mode and agent teams must not widen.
@@ -439,7 +564,6 @@ class TmuxInteractiveTransport(CLITransport):
         self._agent_teams = agent_teams and not bounded
         self._prompt_suggestions = prompt_suggestions
         self._system_prompt = system_prompt
-        self._initial_prompt = initial_prompt
         self._raw_mcp_servers = list(mcp_servers or [])
         self._mcp_config = build_claude_mcp_config(mcp_servers or [])
         self._sdk_port = sdk_port
@@ -484,7 +608,9 @@ class TmuxInteractiveTransport(CLITransport):
         self._turn_no_output_timeout_s = self._float_env(
             "SKULD__TMUX_TURN_NO_OUTPUT_TIMEOUT_SECONDS", turn_no_output_timeout_s, 30.0
         )
-        self._turn_max_seconds = self._float_env(TURN_MAX_SECONDS_ENV, turn_max_seconds, 3600.0)
+        # Claude sends its own idle_prompt notification after a minute at the prompt; the
+        # grace leaves it room to end the turn first, from native evidence.
+        self._stop_grace_s = self._float_env(STOP_GRACE_SECONDS_ENV, stop_grace_s, 120.0)
         self._pane_poll_interval_s = self._float_env(
             "SKULD__TMUX_PANE_POLL_INTERVAL_SECONDS", pane_poll_interval_s, 1.0
         )
@@ -583,6 +709,18 @@ class TmuxInteractiveTransport(CLITransport):
         )
         self._socket_dir = base_socket_dir
         self._runtime_root = Path(self.workspace_dir) / ".skuld" / "tmux-interactive"
+        # Outside the runtime dir on purpose: stop() and the socket sweep remove that dir,
+        # and the saved conversation must outlive both. A container killed for memory, a
+        # broker restart or a session restart then resumes the conversation instead of
+        # opening an empty Claude (atlas engine, 2026-11-24: four OOM kills, four lost
+        # conversations). A resume id from the launch (an imported session) wins.
+        self._conversation_state_path = (
+            self._runtime_root / f"{self._session_name}{_CONVERSATION_STATE_SUFFIX}"
+        )
+        self._conversation_transcript_path: str | None = None
+        self._saved_conversation: tuple[str, str | None] | None = None
+        if self._resume_session_id is None:
+            self._restore_saved_conversation()
         self._sweep_task: asyncio.Task[None] | None = None
         self._emit_raw_terminal_output = self._bool_env("SKULD__TMUX_EMIT_RAW_OUTPUT", False)
         self._hook_events_enabled = self._bool_env(
@@ -616,7 +754,6 @@ class TmuxInteractiveTransport(CLITransport):
         self._alive = False
         self._startup_ready = False
         self._reset_workspace_trust_state()
-        self._initial_prompt_sent = False
         self._lifecycle_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         # In-flight post-Enter submit-confirm loops (fire-and-forget; cancelled on stop()).
@@ -708,6 +845,10 @@ class TmuxInteractiveTransport(CLITransport):
 
         self._turn_active = False
         self._turn_started_at = 0.0
+        # What the main pane's footer last said (see _observe_footer): when it first
+        # showed Claude idle, and when the pane was last read at all.
+        self._pane_idle_since: float | None = None
+        self._pane_seen_at = 0.0
         self._turn_last_output_at: float | None = None
         self._turn_stream_started = False
         self._turn_buffer: list[str] = []
@@ -739,6 +880,7 @@ class TmuxInteractiveTransport(CLITransport):
             # Behind a model gateway the CLI's models are the gateway's, not this catalog.
             set_model=not self._model_gateway_url,
             runtime_options=not self._model_gateway_url,
+            mcp_reconnect=True,
         )
 
     @property
@@ -762,23 +904,13 @@ class TmuxInteractiveTransport(CLITransport):
 
     async def start(self) -> None:
         await self._ensure_started()
-        # Monitor the first page even when the session has no seed prompt.
+        # Monitor the first page before any message is sent.
         # Share the input lock with chat/discovery so startup keys cannot interleave.
         async with self._send_lock:
             if not self._startup_ready:
-                ready = await self._wait_for_repl_ready(allow_pending_question=True)
-                if not ready:
-                    # Let the client finish attaching so it can answer the existing
-                    # hook-backed question. A seed remains unsent until startup retries.
-                    return
-
-        if self._initial_prompt and not self._initial_prompt_sent:
-            self._initial_prompt_sent = True
-            try:
-                await self.send_message(self._initial_prompt)
-            except Exception:
-                self._initial_prompt_sent = False
-                raise
+                # A pending question is not a failure: the client finishes attaching so it
+                # can answer the existing hook-backed question.
+                await self._wait_for_repl_ready(allow_pending_question=True)
 
     async def _capture_pane_text(self, pane_id: str | None = None) -> str:
         target = self._target_pane(pane_id)
@@ -786,7 +918,7 @@ class TmuxInteractiveTransport(CLITransport):
             result = await self._run_tmux("capture-pane", "-t", target, "-p")
         except Exception:  # pragma: no cover - capture is best-effort
             return ""
-        return result.stdout or ""
+        return _without_side_panel(result.stdout or "")
 
     def _repl_looks_ready(self, text: str) -> bool:
         if self._workspace_trust_pending(text):
@@ -802,7 +934,9 @@ class TmuxInteractiveTransport(CLITransport):
 
     @staticmethod
     def _workspace_trust_pending(text: str) -> bool:
-        return "Yes, I trust this folder" in text and "Accessing workspace:" in text
+        return "Yes, I trust this folder" in text and (
+            "Accessing workspace:" in text or "Trust this folder?" in text
+        )
 
     def _reset_workspace_trust_state(self) -> None:
         """Per tmux process: key budgets, last key time and the menu stability window."""
@@ -847,7 +981,7 @@ class TmuxInteractiveTransport(CLITransport):
         and confirmation are retried, each up to ``workspace_trust_max_attempts``.
         """
         rows = self._normalize_terminal_rows(text)
-        workspace = re.search(r"(?m)^\s*Accessing workspace:\s*\n\s*(/[^\n]+)", text)
+        workspace = _WORKSPACE_TRUST_TITLE_RE.search(text)
         if workspace is None:
             return  # The startup screen may still be rendering.
         displayed_path = Path(workspace[1].strip()).resolve()
@@ -860,7 +994,7 @@ class TmuxInteractiveTransport(CLITransport):
         if (
             len(choices) != 2
             or {choice[2] for choice in choices} != {"No, exit", "Yes, I trust this folder"}
-            or "Enter to confirm" not in text
+            or "enter to confirm" not in text.lower()
         ):
             return
         selected = [index for index, choice in enumerate(choices) if choice[1]]
@@ -1433,6 +1567,7 @@ class TmuxInteractiveTransport(CLITransport):
         self._turn_done = asyncio.Event()
         self._turn_active = True
         self._turn_started_at = time.monotonic()
+        self._pane_idle_since = None
         self._turn_last_output_at = None
         self._turn_stream_started = False
         self._turn_buffer = []
@@ -1699,6 +1834,48 @@ class TmuxInteractiveTransport(CLITransport):
                 f"raise it if the CLI is slow to answer{note}"
             ) from exc
 
+    async def reconnect_mcp_servers(self, names: list[str]) -> list[McpServerOutcome]:
+        """Type ``/mcp reconnect <name>`` for each server and read Claude Code's answer.
+
+        The inline command reconnects without the ``/mcp`` menu. One server at a time, so
+        each answer belongs to its server; an answer is new when the screen shows one more
+        (or a different last one) than before the command. A server with no answer within
+        ``mcp_reconnect_timeout_s`` is reported failed, never assumed connected.
+        """
+        if self._turn_active:
+            raise ValueError("Claude is working. Reconnect MCP servers after this turn finishes.")
+        if not self.is_alive:
+            raise RuntimeError("Claude Code is not running in this session")
+        outcomes: list[McpServerOutcome] = []
+        async with self._send_lock:
+            await self._wait_for_repl_ready()
+            for name in names:
+                outcomes.append(await self._reconnect_mcp_server(name))
+        return outcomes
+
+    async def _reconnect_mcp_server(self, name: str) -> McpServerOutcome:
+        before = answers_in(name, await self._capture_pane_text())
+        await self._send_slash_command("mcp", arguments=f"reconnect {name}")
+        try:
+            async with asyncio.timeout(self._mcp_reconnect_timeout):
+                while True:
+                    screen = await self._capture_pane_text()
+                    after = answers_in(name, screen)
+                    if after and after != before:
+                        outcome = last_outcome(name, screen)
+                        if outcome is not None:
+                            return outcome
+                    await asyncio.sleep(self._pane_poll_interval_s)
+        except TimeoutError:
+            message = (
+                f"Claude Code did not answer the reconnect of {name} within "
+                f"{self._mcp_reconnect_timeout:g}s; raise mcp_reconnect_timeout_s if it is slow"
+            )
+            record_cap_hit("mcp_reconnect_timeout_s", message)
+            return McpServerOutcome(
+                name, "failed", f"no answer within {self._mcp_reconnect_timeout:g}s"
+            )
+
     async def send_control(self, subtype: str, **kwargs: object) -> None:
         if not self.is_alive:
             await self.start()
@@ -1884,6 +2061,9 @@ class TmuxInteractiveTransport(CLITransport):
                 native = payload.get("session_id")
                 if isinstance(native, str) and native.strip():
                     self._claude_native_session_id = native.strip()
+                    self._save_conversation(
+                        self._claude_native_session_id, payload.get("transcript_path")
+                    )
             self._schedule_native_usage(payload)
             event: dict[str, Any] = {
                 "type": "terminal_prompt_submitted",
@@ -1964,11 +2144,11 @@ class TmuxInteractiveTransport(CLITransport):
             last = self._last_result or {}
             if (
                 not self._turn_active
-                and last.get("stop_reason") == "timeout"
+                and last.get("stop_reason") == STOP_MISSING_REASON
                 and self._normalize_prompt(self._coerce_str(payload.get("last_assistant_message")))
                 == self._normalize_prompt(str(last.get("result") or ""))
             ):
-                # The capped turn already carried this exact text.
+                # The turn ended without its Stop already carried this exact text.
                 return True
             if (
                 not self._turn_active
@@ -3873,6 +4053,13 @@ class TmuxInteractiveTransport(CLITransport):
                     raise ValueError(
                         "The requested answer is not a declared Claude question option"
                     )
+            if custom is not None and any(
+                isinstance(option, dict) and option.get("preview") for option in options
+            ):
+                raise ValueError(
+                    "This Claude question shows previews, and Claude offers no typed answer "
+                    "beside them; choose one of its options"
+                )
             if len(set(mapped)) != len(mapped):
                 raise ValueError("Duplicate Claude option selections")
             if multi and custom in labels:
@@ -3940,7 +4127,11 @@ class TmuxInteractiveTransport(CLITransport):
         if not plan["multi"]:
             return actual == values[0]
         if isinstance(actual, str):
-            if actual == ", ".join(values):
+            # Claude writes a checkbox page's typed answer in double quotes, both on
+            # its review page and in the answer it records; a single-select one bare.
+            custom = plan.get("custom")
+            shown = [f'"{value}"' if value == custom else value for value in values]
+            if actual == ", ".join(shown):
                 return True
             if any(", " in value for value in values):
                 return False  # A lossy delimiter cannot prove a different ordering.
@@ -3954,19 +4145,11 @@ class TmuxInteractiveTransport(CLITransport):
 
     @staticmethod
     def _menu_rows(screen: str) -> list[tuple[int, str]]:
-        rows: list[tuple[int, str]] = []
-        for line in screen.splitlines():
-            match = _MENU_ROW_RE.match(line)
-            if match:
-                digit = int(match.group(1))
-                if rows and digit <= rows[-1][0]:
-                    rows.clear()
-                rows.append((digit, match.group(2).strip()))
-        return rows
+        return [(digit, text) for _, digit, text in _menu_row_lines(screen.splitlines())]
 
     async def _capture_question_screen(self, *, pane_id: str | None = None) -> str:
         capture = await self._run_tmux("capture-pane", "-t", self._target_pane(pane_id), "-p")
-        lines = _ANSI_RE.sub("", capture.stdout).splitlines()
+        lines = _without_side_panel(_ANSI_RE.sub("", capture.stdout)).splitlines()
         starts = [i for i, line in enumerate(lines) if "☐" in line or "☒" in line]
         return "\n".join(lines[starts[-1] :]) if starts else ""
 
@@ -3979,47 +4162,75 @@ class TmuxInteractiveTransport(CLITransport):
             if predicate(screen):
                 return screen
             if time.monotonic() >= deadline:
+                # The refusal reaches only the answering client; the screen it was
+                # judged on is the one thing that explains it, so it goes to the log.
+                logger.error(
+                    "Claude question menu did not match within %.1fs; screen read:\n%s",
+                    self._menu_render_wait_s,
+                    screen or "(no question header on screen)",
+                )
                 raise ValueError("The live Claude menu does not match the pending question state")
             await asyncio.sleep(self._menu_poll_step_s)
 
     @staticmethod
-    def _strip_question_border(line: str) -> str:
-        """Claude Code v2.1.x prefixes the active tab's question text with a dim
-        "│ " gutter — the left border of that question's panel in a multi-question
-        AskUserQuestion (tabs across the top, one per question, plus a Submit tab).
-        It carries no content, but it defeats the exact-text comparison in
-        `_question_page_matches` below unless it's stripped first. A no-op on the
-        older, non-tabbed single-question rendering (and on any other row)."""
-        stripped = line.strip()
-        if stripped.startswith("│"):
-            stripped = stripped[1:].strip()
-        return stripped
+    def _page_options(
+        screen: str, plan: dict[str, Any]
+    ) -> dict[str, tuple[int, bool | None]] | None:
+        """The page's declared options by label, as (digit, ticked), or None when
+        the screen is not this question's page.
+
+        Claude numbers a question's options in the order they were declared, so
+        option i is row i + 1; the position is what the digit key presses. The
+        row's text only has to begin with its label's words: beside a preview,
+        a label wraps in a narrow column ("Mill drive bay" / "(Recommended)").
+        ``ticked`` is None on a single-select page.
+        """
+        own = "\n".join(_own_text(line) for line in screen.splitlines())
+        rows = dict(TmuxInteractiveTransport._menu_rows(own))
+        found: dict[str, tuple[int, bool | None]] = {}
+        for index, label in enumerate(plan["labels"]):
+            text = rows.get(index + 1)
+            if text is None:
+                return None
+            box = re.match(r"^\[([ ✔xX])\]\s+(.*)$", text)
+            if plan["multi"] != (box is not None):
+                return None
+            shown = (box.group(2) if box else text).split()
+            if not shown or label.split()[: len(shown)] != shown:
+                return None
+            found[label] = (index + 1, box.group(1) != " " if box else None)
+        return found
 
     @staticmethod
     def _question_page_matches(screen: str, plan: dict[str, Any]) -> bool:
+        """Whether the screen is this question's page: safe to press its keys.
+
+        What it guards against is pressing a digit into another screen, where
+        the same key means something else: another question, a permission
+        prompt ("1" allows), the chat box. So the page must show this question's
+        words above its options and every declared option at its position. How
+        Claude lays that out (a gutter, wrapping, a preview box or panel beside
+        it) does not matter; exactly what Claude recorded is proven afterwards
+        from its own tool result.
+        """
         if not screen or "Review your answers" in screen:
             return False
-        # Only the active widget is inspected; matching words in scrollback or
-        # an earlier page cannot authorize another key.
-        lines = screen.splitlines()
-        first_row = next(
-            (i for i, line in enumerate(lines) if _MENU_ROW_RE.match(line)), len(lines)
-        )
-        body = " ".join(
-            TmuxInteractiveTransport._strip_question_border(line) for line in lines[1:first_row]
-        )
-        if " ".join(plan["text"].split()) != " ".join(body.split()):
+        # Only the active widget is inspected (the capture starts at its tab
+        # line); words in scrollback or on an earlier page authorize nothing.
+        lines = [_own_text(line) for line in screen.splitlines()]
+        rows = _menu_row_lines(lines)
+        first_row = rows[0][0] if rows else len(lines)
+        above = " ".join(" ".join(lines[:first_row]).split())
+        if " ".join(plan["text"].split()) not in above:
             return False
-        rows = TmuxInteractiveTransport._menu_rows(screen)
-        labels = []
-        for _, label in rows:
-            checkbox = re.match(r"^\[([ ✔xX])\]\s+(.+)$", label)
-            if plan["multi"] and checkbox:
-                label = checkbox.group(2)
-            elif plan["multi"] and label != "Chat about this":
-                return False
-            labels.append(label)
-        return all(label in labels for label in plan["labels"])
+        return TmuxInteractiveTransport._page_options(screen, plan) is not None
+
+    @staticmethod
+    def _has_previews(plan: dict[str, Any]) -> bool:
+        """Claude draws a question whose options carry previews as a list beside a
+        preview box. There a digit only moves the focus; Enter chooses."""
+        options = plan["question"].get("options") or []
+        return any(isinstance(option, dict) and option.get("preview") for option in options)
 
     @staticmethod
     def _question_review_matches(
@@ -4074,7 +4285,11 @@ class TmuxInteractiveTransport(CLITransport):
             and all(
                 TmuxInteractiveTransport._question_answer_matches(
                     observed[normalize(p["text"])],
-                    {**p, "values": [normalize(value) for value in p["values"]]},
+                    {
+                        **p,
+                        "values": [normalize(value) for value in p["values"]],
+                        "custom": None if p.get("custom") is None else normalize(p["custom"]),
+                    },
                 )
                 for p in plans
             )
@@ -4091,17 +4306,30 @@ class TmuxInteractiveTransport(CLITransport):
         screen = await self._wait_question_screen(
             lambda s: self._question_page_matches(s, plan), pane_id=pane_id
         )
-        rows = self._menu_rows(screen)
         if plan["multi"]:
             await self._drive_checkbox_page(plan, screen, pane_id=pane_id)
             return
-        target = "Type something." if plan["custom"] is not None else plan["values"][0]
-        digit = self._match_menu_digit(target, rows)
-        if digit is None:
-            raise ValueError("The requested answer does not match the live Claude menu")
-        await self._send_key(str(digit), pane_id=pane_id)
         if plan["custom"] is not None:
+            # The typed-answer row follows the declared options.
+            digit = len(plan["labels"]) + 1
+            if not _same_words(self._row_text(screen, digit), "Type something."):
+                raise ValueError("The live Claude menu has no row for a typed answer")
+            await self._send_key(str(digit), pane_id=pane_id)
             await self._enter_question_text(plan, digit, pane_id=pane_id)
+            return
+        digit = plan["labels"].index(plan["values"][0]) + 1
+        await self._send_key(str(digit), pane_id=pane_id)
+        if self._has_previews(plan):
+            # Beside a preview, the digit only moved the focus to the option (and
+            # showed its preview). Choose it once the focus is seen on it.
+            await self._wait_question_screen(
+                lambda s: (
+                    self._question_page_matches(s, plan)
+                    and self._row_text(s, digit, focused=True) is not None
+                ),
+                pane_id=pane_id,
+            )
+            await self._send_key("Enter", pane_id=pane_id)
 
     async def _enter_question_text(
         self, plan: dict[str, Any], digit: int, *, pane_id: str | None
@@ -4110,10 +4338,7 @@ class TmuxInteractiveTransport(CLITransport):
             return (
                 self._question_page_matches(screen, plan)
                 and "ctrl+g to edit" in screen
-                and any(
-                    re.match(rf"^\s*❯\s+{digit}\.\s+(?:\[[ ✔xX]\]\s+)?{re.escape(text)}\s*$", line)
-                    for line in screen.splitlines()
-                )
+                and _same_words(self._row_text(screen, digit, focused=True), text)
             )
 
         await self._wait_question_screen(
@@ -4127,33 +4352,67 @@ class TmuxInteractiveTransport(CLITransport):
             await self._send_key("Enter", pane_id=pane_id)
 
     @staticmethod
-    def _checkbox_values(screen: str) -> dict[str, tuple[int, bool]]:
-        result = {}
-        for digit, label in TmuxInteractiveTransport._menu_rows(screen):
-            match = re.match(r"^\[([ ✔xX])\]\s+(.+)$", label)
-            if match:
-                result[match.group(2)] = (digit, match.group(1) != " ")
-        return result
+    def _row_text(screen: str, digit: int, *, focused: bool = False) -> str | None:
+        """Menu row ``digit``'s text, with the lines Claude wrapped it onto joined.
+
+        A long typed answer wraps: its later lines start in the column where the
+        row's text starts (after "❯ 5. " or "❯ 5. [✔] "). The row is the live
+        menu's, the last one on screen. Use it only for a row without a description:
+        an option's description is indented to that column too.
+        """
+        lines = screen.splitlines()
+        # The row itself, not a line of another row's text that reads "3. …".
+        index = next((i for i, row, _ in _menu_row_lines(lines) if row == digit), None)
+        if index is None:
+            return None
+        marker = "❯" if focused else "[❯>]?"
+        head = re.match(rf"^\s*{marker}\s*{digit}[.)]\s+(?:\[[ ✔xX]\]\s+)?", lines[index])
+        if head is None:
+            return None
+        start = head.end()
+        parts = [lines[index][start:].strip()]
+        for line in lines[index + 1 :]:
+            indent = len(line) - len(line.lstrip(" "))
+            # Every row starts left of ``start``, so a line there that reads like
+            # one ("2. Cut supports…") is this row's own wrapped text.
+            if not line.strip() or indent != start:
+                break
+            parts.append(line.strip())
+        return " ".join(parts)
+
+    @staticmethod
+    def _ticked_answers(screen: str, plan: dict[str, Any]) -> set[str]:
+        """What a checkbox page has ticked, whitespace-normalized: its declared
+        options by position, and the typed-answer row after them read whole."""
+        options = TmuxInteractiveTransport._page_options(screen, plan) or {}
+        ticked = {" ".join(label.split()) for label, (_, on) in options.items() if on}
+        digit = len(plan["labels"]) + 1
+        row = dict(TmuxInteractiveTransport._menu_rows(screen)).get(digit, "")
+        text = TmuxInteractiveTransport._row_text(screen, digit)
+        if row.startswith(("[✔]", "[x]", "[X]")) and text:
+            ticked.add(" ".join(text.split()))
+        return ticked
 
     async def _drive_checkbox_page(
         self, plan: dict[str, Any], screen: str, *, pane_id: str | None
     ) -> None:
         expected = set(plan["values"])
         for label in plan["labels"]:
-            rows = self._checkbox_values(screen)
-            digit, checked = rows[label]
+            digit, checked = (self._page_options(screen, plan) or {})[label]
             if checked != (label in expected):
                 await self._send_key(str(digit), pane_id=pane_id)
                 screen = await self._wait_question_screen(
                     lambda s: (
                         self._question_page_matches(s, plan)
-                        and self._checkbox_values(s).get(label) == (digit, label in expected)
+                        and (self._page_options(s, plan) or {}).get(label)
+                        == (digit, label in expected)
                     ),
                     pane_id=pane_id,
                 )
         if plan["custom"] is not None:
-            digit = self._checkbox_values(screen).get("Type something", (None, False))[0]
-            if digit is None:
+            # The typed-answer row follows the declared options.
+            digit = len(plan["labels"]) + 1
+            if not _same_words(self._row_text(screen, digit), "Type something"):
                 raise ValueError("The native checkbox menu has no custom answer row")
             await self._focus_checkbox_other(plan, digit, screen, pane_id=pane_id)
             await self._enter_question_text(plan, digit, pane_id=pane_id)
@@ -4163,12 +4422,12 @@ class TmuxInteractiveTransport(CLITransport):
             screen = await self._wait_question_screen(
                 lambda s: self._question_page_matches(s, plan), pane_id=pane_id
             )
-            checked = {
-                label for label, (_, selected) in self._checkbox_values(screen).items() if selected
-            }
-            if checked != expected:
+            checked = self._ticked_answers(screen, plan)
+            if checked != {" ".join(value.split()) for value in expected}:
                 raise ValueError("The native checkbox selections differ from the requested answers")
-            if any(re.match(r"^\s*❯\s+Submit\s*$", line) for line in screen.splitlines()):
+            # The last question's page ends in "Submit"; an earlier one's in "Next".
+            # Enter on either leaves this page with its selections as they are.
+            if any(re.match(r"^\s*❯\s+(?:Submit|Next)\s*$", line) for line in screen.splitlines()):
                 await self._send_key("Enter", pane_id=pane_id)
                 return
             focus = next(
@@ -4244,17 +4503,7 @@ class TmuxInteractiveTransport(CLITransport):
             result = await self._run_tmux("capture-pane", "-t", target, "-p")
         except Exception:  # pragma: no cover - capture is best-effort
             return []
-        out: list[tuple[int, str]] = []
-        for line in result.stdout.splitlines():
-            match = _MENU_ROW_RE.match(line)
-            if match:
-                digit = int(match.group(1))
-                # If two menus are still visible, the last menu owns input.
-                # Never combine an old first row with a newer menu's later rows.
-                if out and digit <= out[-1][0]:
-                    out.clear()
-                out.append((digit, match.group(2).strip()))
-        return out
+        return self._menu_rows(_without_side_panel(result.stdout))
 
     @staticmethod
     def _match_menu_digit(chosen: str, rows: list[tuple[int, str]]) -> int | None:
@@ -5098,7 +5347,65 @@ class TmuxInteractiveTransport(CLITransport):
         except TypeError:
             return str(value)
 
+    def _restore_saved_conversation(self) -> None:
+        """Load the conversation an earlier Claude of this session was having, if any.
+
+        No file is the steady state of a session that has not talked yet. A file that
+        cannot be read as one conversation is corrupt state and raises, naming the file.
+        """
+        path = self._conversation_state_path
+        if not path.exists():
+            return
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            native = str(uuid.UUID(str(saved["session_id"])))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(
+                f"saved Claude conversation {path} cannot be read ({exc}); fix or delete it "
+                "to start this session's Claude in a new conversation"
+            ) from exc
+        transcript = saved.get("transcript_path")
+        self._claude_native_session_id = native
+        self._conversation_transcript_path = transcript if isinstance(transcript, str) else None
+        self._saved_conversation = (native, self._conversation_transcript_path)
+        logger.info("tmux: session %s resumes Claude conversation %s", self._session_name, native)
+
+    def _save_conversation(self, native: str, transcript_path: object) -> None:
+        """Remember the main pane's conversation so a later Claude can resume it."""
+        transcript = transcript_path if isinstance(transcript_path, str) else None
+        if (native, transcript) == self._saved_conversation:
+            return
+        self._conversation_state_path.parent.mkdir(parents=True, exist_ok=True)
+        write_private_file(
+            self._conversation_state_path,
+            json.dumps({"session_id": native, "transcript_path": transcript}),
+        )
+        self._conversation_transcript_path = transcript
+        self._saved_conversation = (native, transcript)
+
+    def _drop_vanished_conversation(self) -> None:
+        """Start a new conversation when the saved one's transcript no longer exists.
+
+        Claude deletes old transcripts itself (``cleanupPeriodDays``), and ``--resume``
+        of a missing one exits the pane, so the session could never start again. Starting
+        fresh loses nothing that still exists; it is counted and logged as degraded.
+        """
+        transcript = self._conversation_transcript_path
+        if transcript is None or Path(transcript).exists():
+            return
+        record_degraded(
+            "skuld.tmux.resume",
+            f"session {self._session_name}: Claude conversation "
+            f"{self._claude_native_session_id} has no transcript at {transcript}; "
+            "starting a new conversation",
+        )
+        self._claude_native_session_id = None
+        self._conversation_transcript_path = None
+        self._saved_conversation = None
+        self._conversation_state_path.unlink(missing_ok=True)
+
     async def _create_session(self) -> None:
+        self._drop_vanished_conversation()
         env = self._spawn_env()
         self._prepare_claude_config(env)
         self._write_hook_settings()
@@ -5141,11 +5448,13 @@ class TmuxInteractiveTransport(CLITransport):
             cmd.extend(["--model", self._model])
         if self._reasoning_effort:
             cmd.extend(["--effort", self._reasoning_effort])
-        if self._resume_session_id:
+        resume = self._claude_native_session_id or self._resume_session_id
+        if resume:
             # Resume-aware restart: a fresh tmux launching ``claude --resume <id>`` replays the
             # prior conversation while re-writing the CURRENT broker port into the hook settings
-            # (start() never resurrects an old tmux, so there is no stale-port baking).
-            cmd.extend(["--resume", self._resume_session_id])
+            # (start() never resurrects an old tmux, so there is no stale-port baking). The
+            # captured id comes first: it is the conversation this pane is having now.
+            cmd.extend(["--resume", resume])
         if self._skip_permissions:
             cmd.extend(["--permission-mode", self._claude_permission_mode])
         if self._tool_policy is not None:
@@ -5279,7 +5588,9 @@ class TmuxInteractiveTransport(CLITransport):
         config["hasCompletedOnboarding"] = True
         config.setdefault("theme", "dark")
         projects = config.setdefault("projects", {})
-        project = projects.setdefault(self.workspace_dir, {})
+        # The CLI looks its folder up by real path. On a Mac /var is a link to
+        # /private/var, so the path as configured is never found there.
+        project = projects.setdefault(os.path.realpath(self.workspace_dir), {})
         project["hasTrustDialogAccepted"] = True
         if json.dumps(config, sort_keys=True) != before:
             config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -5597,6 +5908,9 @@ class TmuxInteractiveTransport(CLITransport):
         if snapshot.returncode != 0:
             return None
         rows = self._normalize_terminal_rows(snapshot.stdout)
+        self._observe_footer(
+            pane.pane_id, self._normalize_terminal_rows(_without_side_panel(snapshot.stdout))
+        )
         seq = self._pane_sequences.get(pane.pane_id, 0) + 1
         self._pane_sequences[pane.pane_id] = seq
         return {
@@ -5671,42 +5985,73 @@ class TmuxInteractiveTransport(CLITransport):
             await self._emit_synthetic_delta(delta)
 
     async def _watch_turn_completion(self, done: asyncio.Event) -> None:
-        # Time a human spends on a pending question or permission is not turn time: the
-        # native CLI is blocked on its menu, and ending the turn would drop the only
-        # answerable record of that menu (and report the session idle) while it waits.
-        waited = 0.0
-        waiting_since: float | None = None
+        # A turn lasts as long as Claude works on it: there is no clock on it. What this
+        # watches for is a completion signal that never comes (a Stop the transport could
+        # not attribute, a main agent idle while background agents run): the terminal
+        # shows Claude idle, yet the turn is still open. Time a human spends on a pending
+        # question or permission is not idle time: the native CLI is blocked on its menu,
+        # and ending the turn would drop the only answerable record of that menu.
+        #
+        # The footer is read from the frames the pane already produces as it repaints;
+        # only a pane that has stayed quiet for a whole grace period is captured again.
         try:
             while not done.is_set():
                 now = time.monotonic()
                 if self._pending_tty_prompts:
-                    if waiting_since is None:
-                        waiting_since = now
+                    self._pane_idle_since = None
                     await asyncio.sleep(0.2)
                     continue
-                if waiting_since is not None:
-                    waited += now - waiting_since
-                    waiting_since = None
-                if self._hook_events_enabled:
-                    if now - self._turn_started_at - waited >= self._turn_max_seconds:
-                        await self._finish_capped_hook_turn()
+                if not self._hook_events_enabled:
+                    if self._turn_last_output_at is not None:
+                        if now - self._turn_last_output_at >= self._turn_idle_timeout_s:
+                            await self._finish_synthetic_turn(reason="terminal_idle")
+                            return
+                    elif now - self._turn_started_at >= self._turn_no_output_timeout_s:
+                        await self._finish_synthetic_turn(reason="no_terminal_output")
                         return
-                    await asyncio.sleep(0.2)
-                    continue
-                if self._turn_last_output_at is not None:
-                    if now - self._turn_last_output_at >= self._turn_idle_timeout_s:
-                        await self._finish_synthetic_turn(reason="terminal_idle")
-                        return
-                elif now - self._turn_started_at >= self._turn_no_output_timeout_s:
-                    await self._finish_synthetic_turn(reason="no_terminal_output")
+                idle_since = self._pane_idle_since
+                if idle_since is not None and now - idle_since >= self._stop_grace_s:
+                    await self._finish_unsignalled_turn(idle_for=now - idle_since)
                     return
-                if now - self._turn_started_at - waited >= self._turn_max_seconds:
-                    await self._report_turn_cap(had_text=None)
-                    await self._finish_synthetic_turn(reason="timeout")
-                    return
+                if now - max(self._turn_started_at, self._pane_seen_at) >= self._stop_grace_s:
+                    await self._read_footer()
                 await asyncio.sleep(0.2)
         except asyncio.CancelledError:
             raise
+
+    def _observe_footer(self, pane_id: str, rows: list[str]) -> None:
+        """Record whether the main pane's footer says a turn is in progress."""
+        if pane_id != self._target_pane(None):
+            return
+        now = time.monotonic()
+        self._pane_seen_at = now
+        footer = [row for row in rows if row.strip()][-_FOOTER_ROWS:]
+        if any(_WORKING_FOOTER in row.lower() for row in footer):
+            self._pane_idle_since = None
+            return
+        if self._pane_idle_since is None:
+            self._pane_idle_since = now
+
+    async def _read_footer(self) -> None:
+        """Read the main pane once, when it has produced no frame for a grace period.
+
+        A capture that fails says nothing about Claude, so it is not taken as idle: the
+        turn stays open, and a session whose tmux is gone ends through the process-exit
+        path.
+        """
+        target = self._target_pane(None)
+        self._pane_seen_at = time.monotonic()
+        result = await self._run_tmux("capture-pane", "-p", "-t", target, check=False)
+        if result.returncode != 0:
+            logger.error(
+                "tmux capture-pane failed (rc=%s) while checking whether Claude is still "
+                "working; keeping the turn open: %s",
+                result.returncode,
+                (result.stderr or "").strip(),
+            )
+            return
+        rows = self._normalize_terminal_rows(_without_side_panel(result.stdout or ""))
+        self._observe_footer(target, rows)
 
     def _estimate_model_usage(self, *, in_chars: int, out_chars: int) -> dict:
         """BUG-2: best-effort token estimate so a COMPLETED tmux turn advances
@@ -5724,28 +6069,29 @@ class TmuxInteractiveTransport(CLITransport):
             }
         }
 
-    async def _report_turn_cap(self, *, had_text: bool | None) -> None:
-        """Make a turn_max_seconds hit loud: an error log and a durable system frame.
+    async def _report_missing_stop(self, *, idle_for: float, had_text: bool) -> None:
+        """Make a turn ended without its completion signal loud: counted, logged at error
+        level and recorded as a durable system frame.
 
-        The cap only stops Forge waiting for a turn whose end it never saw; it does not
-        mean the agent failed, so the turn itself is not marked as an error.
+        Claude is idle, so the agent did not fail and the turn is not marked as an error;
+        what failed is the signal, which is why it is counted.
         """
-        logger.error(
-            "tmux turn reached turn_max_seconds (%.0f s) without a completion signal; "
-            "ending it as a timeout. Raise SKULD__TMUX_TURN_MAX_SECONDS if turns run "
-            "longer, and check the terminal: the agent may still be working.",
-            self._turn_max_seconds,
+        record_degraded(
+            STOP_MISSING_PATH,
+            f"Claude has shown idle for {idle_for:.1f} s with no Stop for this turn; ending "
+            f"it from the terminal. {STOP_GRACE_SECONDS_ENV} sets how long to wait first.",
         )
-        event: dict[str, Any] = {
-            "type": "system",
-            "subtype": TURN_CAP_SUBTYPE,
-            "knob": TURN_MAX_SECONDS_ENV,
-            "turn_max_seconds": self._turn_max_seconds,
-            "metadata": {"source": "tmux_interactive"},
-        }
-        if had_text is not None:
-            event["had_text"] = had_text
-        await self._emit(event)
+        await self._emit(
+            {
+                "type": "system",
+                "subtype": STOP_MISSING_SUBTYPE,
+                "knob": STOP_GRACE_SECONDS_ENV,
+                "stop_grace_seconds": self._stop_grace_s,
+                "idle_seconds": round(idle_for, 1),
+                "had_text": had_text,
+                "metadata": {"source": "tmux_interactive"},
+            }
+        )
 
     def _displayed_turn_text(self) -> str:
         """The last message this turn displayed (or is still flushing), if any."""
@@ -5755,23 +6101,26 @@ class TmuxInteractiveTransport(CLITransport):
         displayed = [text.strip() for text in self._turn_displayed_texts if text.strip()]
         return displayed[-1] if displayed else ""
 
-    async def _finish_capped_hook_turn(self) -> None:
-        """End a hook-mode turn that saw no Stop within turn_max_seconds, keeping its text.
+    async def _finish_unsignalled_turn(self, *, idle_for: float) -> None:
+        """End a turn Claude is idle on but never signalled, keeping its text.
 
-        A Stop can be missing for long, healthy turns: the main agent waiting on
-        background agents, or a Stop the transport could not attribute. The turn ends
-        with the last message it displayed, or else what the terminal shows, never with
-        an empty error that replaces the agent's reply.
+        The turn ends with the last message it displayed, or else what the terminal shows,
+        never with an empty error that replaces the agent's reply.
         """
         if not self._turn_active:
+            return
+        if not self._hook_events_enabled:
+            content = (await self._capture_turn_text()) or self._turn_last_clean_text
+            await self._report_missing_stop(idle_for=idle_for, had_text=bool(content))
+            await self._finish_synthetic_turn(reason=STOP_MISSING_REASON)
             return
         content = (
             self._displayed_turn_text()
             or await self._capture_turn_text()
             or self._turn_last_clean_text
         )
-        await self._report_turn_cap(had_text=bool(content))
-        await self._finish_hook_turn(content=content, reason="timeout")
+        await self._report_missing_stop(idle_for=idle_for, had_text=bool(content))
+        await self._finish_hook_turn(content=content, reason=STOP_MISSING_REASON)
 
     async def _finish_synthetic_turn(self, *, reason: str, is_error: bool = False) -> None:
         if not self._turn_active:
@@ -5897,15 +6246,13 @@ class TmuxInteractiveTransport(CLITransport):
         text is still visibly sitting in the input region, and we never press Enter when
         an interactive selection menu is open (it would answer the menu).
         """
-        needle = self._normalize_prompt(text)
-        if not needle:
+        if not self._normalize_prompt(text):
             return
-        needle = needle[-60:]
         for delay in self._SUBMIT_RETRY_DELAYS_S:
             await asyncio.sleep(delay)
             if self._pending_tty_prompts:
                 return
-            state = await self._composer_state(needle, target)
+            state = await self._composer_state(text, target)
             if state != "holds":
                 return
             logger.warning(
@@ -5913,17 +6260,23 @@ class TmuxInteractiveTransport(CLITransport):
                 delay,
             )
             await self._send_key("Enter", pane_id=target)
-        if await self._composer_state(needle, target) == "holds":
+        if await self._composer_state(text, target) == "holds":
             logger.error(
                 "tmux deliver: message may not have submitted — composer still shows it "
                 "after %d Enter retries",
                 len(self._SUBMIT_RETRY_DELAYS_S),
             )
 
-    async def _composer_state(self, needle: str, target: str) -> str:
-        """One bottom-of-pane observation: 'holds' when our text tail is still visible in
-        the input region and no selection menu is open; 'menu' when a menu row is visible
-        (never press Enter into it); 'clear' otherwise (submitted / can't tell).
+    async def _composer_state(self, text: str, target: str) -> str:
+        """One bottom-of-pane observation: 'holds' when the tail of ``text`` (the message
+        we pasted) is still visible in the input region and no selection menu is open;
+        'menu' when a menu row is visible (never press Enter into it); 'clear' otherwise
+        (submitted / can't tell).
+
+        A message can itself look like a menu ("1. Sand the faces" sits in the composer
+        as "❯ 1. Sand the faces"). A numbered row is our own text only when it is part
+        of the message and does not render below the message's tail; a menu opened
+        after the message renders below it, and any other numbered row is a menu.
 
         Claude Code v2.1.x echoes the just-submitted turn back into the transcript with
         the same "❯ " prefix the live composer uses (see `_is_prompt_row`), so our own
@@ -5943,24 +6296,30 @@ class TmuxInteractiveTransport(CLITransport):
         if snapshot.returncode != 0:
             return "clear"
         rows = self._normalize_terminal_rows(snapshot.stdout)
-        if any(_MENU_ROW_RE.match(row) for row in rows):
-            return "menu"
-        non_blank = [row for row in (self._normalize_prompt(r) for r in rows) if row]
-        if not non_blank:
-            return "clear"
-        joined = " ".join(non_blank)
-        pos = joined.rfind(needle)  # most recent (bottom-most) occurrence wins
+        numbered = [i for i, row in enumerate(rows) if _MENU_ROW_RE.match(row)]
+        message = self._normalize_prompt(text)
+        needle = message[-60:]
+        non_blank = [
+            (i, n) for i, n in ((i, self._normalize_prompt(r)) for i, r in enumerate(rows)) if n
+        ]
+        joined = " ".join(n for _, n in non_blank)
+        pos = joined.rfind(needle) if needle else -1  # most recent (bottom-most) wins
         if pos == -1:
-            return "clear"
+            return "menu" if numbered else "clear"
         end_offset = pos + len(needle)
         cumulative = 0
         end_row = len(non_blank) - 1
-        for idx, row in enumerate(non_blank):
+        for idx, (_, row) in enumerate(non_blank):
             cumulative += len(row)
             if cumulative + idx >= end_offset:
                 end_row = idx
                 break
-        trailing = non_blank[end_row + 1 :]
+        tail_line = non_blank[end_row][0]
+        for i in numbered:
+            own = self._normalize_prompt(rows[i]).lstrip("❯>").strip()
+            if i > tail_line or own not in message:
+                return "menu"
+        trailing = [row for _, row in non_blank[end_row + 1 :]]
         if any(not self._is_terminal_chrome_row(row) for row in trailing):
             return "clear"
         return "holds"

@@ -173,6 +173,12 @@
 .forge-session-back {
   flex-shrink: 0;
 }
+/* On a phone an open session's header carries the way back in its own slim bar. */
+@media (max-width: 480px) {
+  .forge-session-detail:has(> [data-testid='live-session-detail-page']) > .forge-session-back {
+    display: none;
+  }
+}
 .forge-session-detail > [data-testid='live-session-detail-page'] {
   flex: 1;
   min-height: 0;

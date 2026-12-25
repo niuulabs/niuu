@@ -10,11 +10,14 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from niuu.adapters.inbound.rest_repos import ADMIN_ROLE
+from volundr.adapters.inbound.auth import extract_principal
 from volundr.adapters.inbound.rest_git import create_git_router
 from volundr.domain.models import (
     CIStatus,
     GitProviderType,
     MergeConfidence,
+    Principal,
     PullRequest,
     PullRequestStatus,
 )
@@ -22,6 +25,14 @@ from volundr.domain.services.git_workflow import (
     GitWorkflowService,
     SessionNotFoundError,
 )
+from volundr.domain.services.session import SessionService
+
+
+def _permitting_session_service() -> MagicMock:
+    """Access is covered by test_rest_session_access; these tests are about git."""
+    service = MagicMock(spec=SessionService)
+    service.require_access = AsyncMock()
+    return service
 
 
 def _make_pr(
@@ -61,7 +72,7 @@ def mock_service() -> MagicMock:
 def client(mock_service: MagicMock) -> TestClient:
     """Create a test client with git workflow routes."""
     app = FastAPI()
-    router = create_git_router(mock_service)
+    router = create_git_router(mock_service, session_service=_permitting_session_service())
     app.include_router(router)
     return TestClient(app)
 
@@ -184,6 +195,12 @@ class TestGetPR:
 
 class TestMergePR:
     """Tests for POST /api/v1/forge/repos/prs/{pr_number}/merge."""
+
+    @pytest.fixture(autouse=True)
+    def _as_admin(self, client: TestClient) -> None:
+        client.app.dependency_overrides[extract_principal] = lambda: Principal(
+            user_id="admin", email="admin@example.test", tenant_id="default", roles=[ADMIN_ROLE]
+        )
 
     def test_merge_pr_success(self, client: TestClient, mock_service: MagicMock):
         """Merges a PR successfully."""

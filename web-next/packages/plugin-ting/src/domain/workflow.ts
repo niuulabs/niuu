@@ -44,6 +44,14 @@ const stageMemberSchema = z.object({
   budget: z.number().int().nonnegative().default(40),
   consumesEventTypes: z.array(z.string()).default([]),
   eventFilters: stageEventFiltersSchema,
+  /** MCP servers the member's session gets, by name from Forge's catalogue. Unset asks for none. */
+  mcpServers: z.array(z.string().min(1)).optional(),
+  /** The harness's native reasoning effort level for the member's session. Unset keeps its default. */
+  effort: z.string().min(1).optional(),
+  /** The same field as `effort`, in its other spelling; a member sets one of the two. */
+  reasoningEffort: z.string().min(1).optional(),
+  /** Forge session definition (harness) the member's session runs on. Unset follows the model. */
+  definition: z.string().min(1).max(100).optional(),
 });
 export type StageExecutionMode = z.input<typeof stageExecutionModeSchema>;
 export type StageJoinMode = z.input<typeof stageJoinModeSchema>;

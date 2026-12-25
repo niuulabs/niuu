@@ -15,6 +15,7 @@ import logging
 from hashlib import sha256
 from typing import Any
 
+from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.models import credential_owner
 from volundr.domain.models import IntegrationConnection, IntegrationType
 from volundr.domain.ports import (
@@ -63,12 +64,16 @@ class UserIntegrationService:
         integration_repo: IntegrationRepository,
         integration_registry: IntegrationRegistry,
         credential_store: CredentialStorePort,
+        adapters: ConnectionAdapters | None = None,
     ) -> None:
         self._shared_git = list(shared_git_providers or [])
         self._shared_issues = list(shared_issue_providers or [])
         self._integration_repo = integration_repo
         self._registry = integration_registry
         self._credential_store = credential_store
+        self._adapters = adapters or ConnectionAdapters.declared_by(
+            integration_registry.list_definitions()
+        )
 
     def add_shared_issue_provider(self, provider: IssueTrackerProvider) -> None:
         """Register a shared/org-level issue tracker provider.
@@ -130,6 +135,15 @@ class UserIntegrationService:
             if provider.supports(repo_url):
                 return provider
         return None
+
+    async def find_own_git_provider_for(
+        self,
+        repo_url: str,
+        user_id: str,
+    ) -> GitProvider | None:
+        """The first of the user's own connections that serves *repo_url*."""
+        providers = await self._instantiate_providers(user_id, IntegrationType.SOURCE_CONTROL)
+        return next((p for p in providers if p.supports(repo_url)), None)
 
     async def find_session_git_provider(
         self,
@@ -240,8 +254,8 @@ class UserIntegrationService:
             if isinstance(spec, dict) and "default" in spec
         }
 
-    @staticmethod
     def _build_provider(
+        self,
         conn: IntegrationConnection,
         cred_data: dict[str, str],
         defaults: dict[str, Any] | None = None,
@@ -253,6 +267,7 @@ class UserIntegrationService:
         constructor.  No adapter-specific key mapping — adapters accept
         the kwargs they need and ignore the rest via ``**_extra``.
         """
+        self._adapters.require(conn.adapter)
         try:
             cls = import_class(conn.adapter)
         except (ImportError, AttributeError):

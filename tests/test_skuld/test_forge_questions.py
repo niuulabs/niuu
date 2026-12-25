@@ -789,12 +789,12 @@ async def test_e8_question_outlives_turn_max_and_is_answerable_after_reconnect()
 
     async with BrokerHarness(hooks=True, idle_timeout_s=0.3) as h:
         first = await h.connect()
-        h.transport._turn_max_seconds = 0.5  # noqa: SLF001 - test seam
+        h.transport._stop_grace_s = 0.5  # noqa: SLF001 - test seam
         first.send({"type": "message", "content": "ask:Database|Which DB?|Postgres;SQLite"})
         ask = await first.wait_for_type("ask_user_question", timeout=8.0)
         request_id = ask["request_id"]
 
-        await asyncio.sleep(1.5)  # three times the turn's max duration
+        await asyncio.sleep(1.5)  # three times the grace
         assert not [f for f in first.frames if f.get("type") == "result"]
         assert request_id in h.broker._pending_ask_user_questions  # noqa: SLF001
         assert h.broker._activity_state == "awaiting_input"  # noqa: SLF001

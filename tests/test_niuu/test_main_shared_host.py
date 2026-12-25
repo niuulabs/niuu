@@ -106,10 +106,10 @@ def test_create_app_mounts_shared_identity_features_and_personas(
     monkeypatch.setattr(
         niuu_main,
         "IntegrationRegistry",
-        lambda _definitions: object(),
+        lambda _definitions: SimpleNamespace(list_definitions=lambda: []),
     )
     monkeypatch.setattr(niuu_main, "definitions_from_config", lambda _definitions: [])
-    monkeypatch.setattr(niuu_main, "TrackerFactory", lambda _store: object())
+    monkeypatch.setattr(niuu_main, "TrackerFactory", lambda _store, _adapters: object())
     monkeypatch.setattr(
         niuu_main,
         "TrackerService",

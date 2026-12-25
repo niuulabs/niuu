@@ -18,6 +18,14 @@ service:
 # Secret containing GBRAIN_ADMIN_BOOTSTRAP_TOKEN (32+ URL-safe characters).
 # May also contain model provider keys and GBRAIN_DATABASE_URL for PostgreSQL.
 existingSecret: ""
+# gbrain admits `max` requests to /token and /revoke from one client address in each
+# `windowMs`, answers 429 past that, and cannot switch the limit off. Its own default, 50 in
+# 15 minutes, is too low here: the memory gateway fetches one token per memory layer from one
+# pod address, all of them again after a restart. The default is far above any number of
+# layers one gateway holds. Lower it if this gbrain is reachable from outside the cluster.
+oauthTokenRateLimit:
+  max: 100000
+  windowMs: 900000
 # pglite uses the PVC; postgres uses the managed database or existingSecret.
 engine: pglite
 embedding:

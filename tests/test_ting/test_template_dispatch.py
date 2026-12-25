@@ -172,7 +172,7 @@ class TestCreateSagaFromTemplate:
         )
 
         assert len(volundr.spawned) == 1
-        assert volundr.spawned[0].profile == "executor"
+        assert volundr.spawned[0].persona == "executor"
 
     async def test_auto_start_false_does_not_spawn(self, tmp_path):
         _write_minimal_template(tmp_path, "simple")

@@ -28,6 +28,8 @@ from niuu.forge_mcp import (
     ForgeMcpLimits,
     ForgeMcpNotifyMode,
     ForgeMcpToolbox,
+    MachineListing,
+    SessionListing,
     ToolResult,
     UnknownToolError,
 )
@@ -86,6 +88,10 @@ class FakeClient(ForgeClient):
         if self.sessions is not None:
             return self.sessions
         return [_session(str(uuid.uuid4())) for _ in range(5)]
+
+    async def list_machines(self):
+        self._record("list_machines", None)
+        return MachineListing([{"instance_id": "i-1", "machines": []}])
 
     async def get_session(self, session_id, *, instance_id):
         self._record("get_session", (session_id, instance_id))
@@ -149,6 +155,32 @@ class FakeClient(ForgeClient):
     async def stop_session(self, session_id, *, instance_id):
         self._record("stop_session", (session_id, instance_id))
         return _session(session_id, status="stopped")
+
+    async def resize_session(self, session_id, body, *, instance_id):
+        self._record("resize_session", (session_id, body, instance_id))
+        return {"state": "applied", "container": "skuld", "requested": {"memory": "8Gi"}}
+
+    async def reconnect_mcp(self, session_id, servers, *, instance_id):
+        self._record("reconnect_mcp", (session_id, servers, instance_id))
+        return {
+            "servers": [
+                {
+                    "name": "linear",
+                    "status": "connected",
+                    "reason": "",
+                    "checked_at": "2026-12-19T13:00:00+00:00",
+                    "source": "reconnect",
+                },
+                {
+                    "name": "github",
+                    "status": "failed",
+                    "reason": "credential expired: sign in to GitHub again (Integrations settings)",
+                    "checked_at": "2026-12-19T13:00:00+00:00",
+                    "source": "credential_refresh",
+                },
+            ],
+            "instance_id": "i1",
+        }
 
     async def submit_notification(self, session_id, draft, *, idempotency_key, instance_id):
         self._record("submit_notification", (session_id, draft, idempotency_key, instance_id))
@@ -337,6 +369,7 @@ class TestToolList:
         assert [tool["name"] for tool in tools] == list(TOOL_NAMES)
         assert set(TOOL_NAMES) == {
             "environment",
+            "list_machines",
             "notify",
             "report_artifact",
             "request_secret",
@@ -362,6 +395,8 @@ class TestToolList:
             "create_session",
             "start_session",
             "stop_session",
+            "resize_session",
+            "reconnect_mcp",
         }
         for tool in tools:
             assert tool["inputSchema"]["type"] == "object"
@@ -539,6 +574,8 @@ class TestGrants:
             ("create_session", {"name": "x"}, "lifecycle"),
             ("start_session", {"session_id": PEER}, "lifecycle"),
             ("stop_session", {"session_id": PEER}, "lifecycle"),
+            ("resize_session", {"session_id": PEER, "memory": "8Gi"}, "lifecycle"),
+            ("reconnect_mcp", {"session_id": PEER}, "lifecycle"),
         ],
     )
     async def test_missing_grant_is_an_explained_error(self, tool, arguments, grant) -> None:
@@ -594,6 +631,9 @@ class TestGrants:
                 "parent": {"instance_id": "node-a", "session_id": SELF},
             },
         }
+        tooled = await toolbox.call("create_session", {"name": "t", "mcp_servers": ["solidcraft"]})
+        assert not tooled.is_error
+        assert client.calls[-1][1]["mcp_servers"] == ["solidcraft"]
         local = await toolbox.call("create_session", {"name": "l", "local_path": "/srv/app"})
         assert not local.is_error
         assert client.calls[-1][1]["source"] == {"type": "local_mount", "local_path": "/srv/app"}
@@ -605,6 +645,170 @@ class TestGrants:
         stopped = await toolbox.call("stop_session", {"session_id": PEER})
         assert started.structured["session"]["status"] == "starting"
         assert stopped.structured["session"]["status"] == "stopped"
+
+    async def test_create_session_spec_is_forwarded_as_the_rest_body(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        spec = {
+            "mcp_servers": ["solidcraft"],
+            "forge_mcp": {"grants": ["lifecycle"]},
+            "workload_config": {"reasoningEffort": "high", "host_selector": {"tags": ["gpu"]}},
+            "resource_config": {"cpu": "2"},
+            "source": {"type": "git", "repo": "github.com/acme/app", "branch": "main"},
+            "model": "spec-model",
+        }
+        result = await toolbox.call("create_session", {"name": "w", "spec": spec})
+        assert not result.is_error
+        body = [payload for name, payload in client.calls if name == "create_session"][-1]
+        for key, value in spec.items():
+            assert body[key] == value
+        assert body["name"] == "w"
+        # Nothing the tool did not get from the caller or the spec is invented.
+        assert set(body) == {*spec, "name", "coordination"}
+        assert spec["workload_config"] == {  # the caller's dict is not mutated
+            "reasoningEffort": "high",
+            "host_selector": {"tags": ["gpu"]},
+        }
+
+    async def test_create_session_explicit_fields_override_the_spec(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        spec = {
+            "name": "from-spec",
+            "model": "spec-model",
+            "mcp_servers": ["a"],
+            "source": {"type": "git", "repo": "github.com/acme/old"},
+            "workload_config": {"reasoningEffort": "low"},
+        }
+        await toolbox.call(
+            "create_session",
+            {
+                "name": "explicit",
+                "model": "mine",
+                "mcp_servers": ["b"],
+                "repo": "github.com/acme/new",
+                "branch": "fix",
+                "spec": spec,
+            },
+        )
+        body = [payload for name, payload in client.calls if name == "create_session"][-1]
+        assert body["name"] == "explicit"
+        assert body["model"] == "mine"
+        assert body["mcp_servers"] == ["b"]
+        assert body["source"] == {"type": "git", "repo": "github.com/acme/new", "branch": "fix"}
+        assert body["workload_config"] == {"reasoningEffort": "low"}  # not named: the spec's
+
+    async def test_create_session_spec_coordination_and_explicit_choices(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+
+        async def sent(**arguments: Any) -> dict[str, Any]:
+            result = await toolbox.call("create_session", {"name": "w", **arguments})
+            assert not result.is_error, result
+            return [payload for name, payload in client.calls if name == "create_session"][-1]
+
+        wiring = {"project_id": "proj-9", "role": "reviewer", "objective": "look"}
+        # The spec's own project wiring stands when the caller names none.
+        assert (await sent(spec={"coordination": wiring}))["coordination"] == wiring
+        # Named choices replace the same keys; the rest of the spec's wiring stays.
+        merged = (await sent(spec={"coordination": wiring}, role="worker"))["coordination"]
+        assert merged["project_id"] == "proj-9" and merged["role"] == "worker"
+        assert merged["objective"] == "look"
+        # Without spec coordination, today's rule: the caller's project, as its worker.
+        default = (await sent(spec={"model": "m"}))["coordination"]
+        assert default["project_id"] == "proj-1" and default["role"] == "worker"
+        contradiction = await toolbox.call(
+            "create_session", {"name": "w", "standalone": True, "spec": {"coordination": wiring}}
+        )
+        assert contradiction.is_error and "standalone" in contradiction.text
+
+    async def test_create_session_spec_is_advertised_and_stays_an_object(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        tool = next(t for t in toolbox.list_tools() if t["name"] == "create_session")
+        assert tool["inputSchema"]["properties"]["spec"]["type"] == "object"
+        assert "spec" not in tool["inputSchema"].get("required", [])
+        refused = await toolbox.call("create_session", {"name": "w", "spec": "not-an-object"})
+        assert refused.is_error
+        assert not [name for name, _ in client.calls if name == "create_session"]
+
+    async def test_resize_session_sends_the_size_to_the_route(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call(
+            "resize_session", {"session_id": PEER, "memory": "8Gi", "wait_seconds": 30}
+        )
+        assert not result.is_error
+        assert result.structured["resize"]["state"] == "applied"
+        name, (session_id, body, instance_id) = client.calls[-1]
+        assert (name, session_id, instance_id) == ("resize_session", PEER, None)
+        assert body == {
+            "memory": "8Gi",
+            "allow_decrease": False,
+            "allow_restart": False,
+            "wait_seconds": 30,
+        }
+
+    async def test_resize_session_may_resize_its_own_session(self) -> None:
+        # A container resized in place keeps running, so an agent can grow itself.
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call("resize_session", {"session_id": SELF, "cpu": "2"})
+        assert not result.is_error
+        assert client.calls[-1][1][1] == {
+            "cpu": "2",
+            "allow_decrease": False,
+            "allow_restart": False,
+            "wait_seconds": 10.0,
+        }
+
+    async def test_resize_session_needs_a_size_and_passes_the_flags(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        nothing = await toolbox.call("resize_session", {"session_id": PEER})
+        assert nothing.is_error and "memory or cpu" in nothing.text
+        negative = await toolbox.call(
+            "resize_session", {"session_id": PEER, "memory": "1Gi", "wait_seconds": -1}
+        )
+        assert negative.is_error
+        assert client.calls == []
+        await toolbox.call(
+            "resize_session",
+            {"session_id": PEER, "memory": "1Gi", "allow_decrease": True, "allow_restart": True},
+        )
+        assert client.calls[-1][1][1]["allow_decrease"] is True
+        assert client.calls[-1][1][1]["allow_restart"] is True
+
+    async def test_resize_session_shows_the_refusal_with_its_reason(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        client.fail = ForgeApiError("Kubernetes reports the resize Infeasible", status=409)
+        result = await toolbox.call("resize_session", {"session_id": PEER, "memory": "900Gi"})
+        assert result.is_error and "Infeasible" in result.text
+
+    async def test_reconnect_mcp_answers_one_short_row_per_server(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call("reconnect_mcp", {"session_id": PEER})
+        assert not result.is_error, result.text
+        assert client.calls[-1] == ("reconnect_mcp", (PEER, None, None))
+        rows = result.structured["servers"]
+        assert [(r["name"], r["status"]) for r in rows] == [
+            ("linear", "connected"),
+            ("github", "failed"),
+        ]
+        assert rows[1]["reason"].startswith("credential expired: sign in to GitHub again")
+        # Phone-readable: name, status word, short reason and when; nothing else.
+        assert set(rows[0]) == {"name", "status", "reason", "checked_at"}
+
+    async def test_reconnect_mcp_names_servers_and_may_reconnect_its_own(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        result = await toolbox.call(
+            "reconnect_mcp", {"session_id": SELF, "servers": ["linear"], "instance_id": "i1"}
+        )
+        assert not result.is_error
+        assert client.calls[-1] == ("reconnect_mcp", (SELF, ["linear"], "i1"))
+        empty = await toolbox.call("reconnect_mcp", {"session_id": PEER, "servers": []})
+        assert empty.is_error
+
+    async def test_reconnect_mcp_shows_a_refusal_with_its_reason(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
+        client.fail = ForgeApiError(
+            "Claude is working. Reconnect MCP servers after this turn finishes.", status=409
+        )
+        result = await toolbox.call("reconnect_mcp", {"session_id": PEER})
+        assert result.is_error and "after this turn" in result.text
 
     async def test_create_session_project_membership_choices(self) -> None:
         toolbox, client, _ = _toolbox(ForgeMcpGrant.LIFECYCLE)
@@ -623,6 +827,22 @@ class TestGrants:
         }
         explicit = await created({"parent_session_id": PEER, "parent_instance_id": "node-b"})
         assert explicit["coordination"]["parent"] == {"instance_id": "node-b", "session_id": PEER}
+
+        # A named parent is never dropped, also where the Forge names no instance.
+        async def unnamed(session_id, *, instance_id):
+            return {
+                key: value for key, value in _session(session_id).items() if key != "instance_id"
+            }
+
+        client.get_session = unnamed
+        launches = len(client.calls)
+        for arguments in (
+            {"parent_session_id": PEER, "project_id": "proj-2"},
+            {"parent_session_id": PEER, "standalone": True},
+        ):
+            refused = await toolbox.call("create_session", {"name": "w", **arguments})
+            assert refused.is_error and "parent_session_id cannot be recorded" in refused.text
+        assert "create_session" not in [name for name, _ in client.calls[launches:]]
         invalid = await toolbox.call("create_session", {"name": "w", "role": "Lead"})
         assert invalid.is_error
 
@@ -2351,3 +2571,41 @@ class TestATeamsConversationIsShownInItsRoom:
         await toolbox.call("mesh_send", {"peer": "p-1", "content": "hello"})
 
         assert host.room_posts == []
+
+
+class TestForgesThatCannotBeAsked:
+    """A listing missing a Forge says so; it is never passed off as complete."""
+
+    @staticmethod
+    def _without(client: FakeClient, *names: str) -> None:
+        async def listing(params):
+            return SessionListing(await client.list_sessions(params), names)
+
+        client.list_sessions_listing = listing
+
+    async def test_list_sessions_names_them(self) -> None:
+        toolbox, client, _ = _toolbox()
+        self._without(client, "edge (instance_id i-2): could not be reached")
+
+        result = await toolbox.call("list_sessions", {})
+
+        assert result.structured["unavailable_instances"] == [
+            "edge (instance_id i-2): could not be reached"
+        ]
+        assert "incomplete" in result.structured["note"]
+
+    async def test_an_unknown_name_names_them_too(self) -> None:
+        toolbox, client, _ = _toolbox(ForgeMcpGrant.MESSAGE)
+        client.sessions = []
+        self._without(client, "edge (instance_id i-2): could not be reached")
+
+        result = await toolbox.call("send_message", {"to": "ghost", "content": "hello"})
+
+        assert result.is_error and "could not be asked: edge" in result.text
+
+    async def test_a_complete_listing_says_nothing(self) -> None:
+        toolbox, _, _ = _toolbox()
+
+        result = await toolbox.call("list_sessions", {})
+
+        assert "unavailable_instances" not in result.structured

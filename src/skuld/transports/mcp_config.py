@@ -17,6 +17,7 @@ shape:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -26,7 +27,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from skuld import mcp_credentials
+from skuld import mcp_credentials, mcp_http_bridge
 
 # Streamable HTTP is the current MCP network transport; SSE is legacy. A URL
 # server that does not declare its transport is treated as streamable HTTP by
@@ -57,6 +58,9 @@ _TOOL_FILTER_KEYS = ("enabled_tools", "disabled_tools")
 # opens connections concurrently, so the module form times out and the server is
 # dropped. Executing the file skips the package import and runs in ~0.1s.
 _CREDENTIALS_SCRIPT = str(Path(mcp_credentials.__file__).resolve())
+# The stdio relay an ACP agent gets for a network server it cannot reach itself; a file
+# too, for the same reason.
+_BRIDGE_SCRIPT = str(Path(mcp_http_bridge.__file__).resolve())
 _CODEX_MCP_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 #: Codex's hosted web search switched off, as a ``-c key=value`` pair (verified against
@@ -136,6 +140,14 @@ def normalize_mcp_servers(raw_servers: object) -> list[dict[str, Any]]:
             entry["cwd"] = str(raw["cwd"])
         if isinstance(raw.get("required"), bool):
             entry["required"] = raw["required"]
+        if raw.get("always_load") is True:
+            entry["always_load"] = True
+        capped = raw.get("tools_when_capped")
+        if capped is not None:
+            if not (isinstance(capped, list) and all(isinstance(t, str) and t for t in capped)):
+                raise ValueError(f"MCP tools_when_capped for {name} must be a list of tool names")
+            if capped:
+                entry["tools_when_capped"] = list(capped)
         approval_mode = raw.get("default_tools_approval_mode")
         if approval_mode is not None:
             approval_mode = str(approval_mode)
@@ -390,6 +402,49 @@ def _header_helper(server: dict[str, Any]) -> str:
     return shlex.join(args)
 
 
+def _acp_bridge_server(
+    server: dict[str, Any], transport: str, headers: dict[str, str], shaping: dict[str, Any]
+) -> dict[str, Any]:
+    """ACP stdio entry that relays ``server`` through ``skuld/mcp_http_bridge.py``."""
+    config: dict[str, Any] = {
+        "url": server["url"],
+        "transport": transport,
+        "headers": headers,
+        **shaping,
+    }
+    if server.get("credential_file"):
+        config["credential"] = {
+            "file": server["credential_file"],
+            "header": server.get("auth_header") or _AUTHORIZATION_HEADER,
+            "prefix": server.get("auth_prefix", "Bearer "),
+            "oauth": server.get("credential_format") == "oauth",
+        }
+    return _bridge_entry(server["name"], config)
+
+
+def _acp_stdio_bridge_server(server: dict[str, Any], shaping: dict[str, Any]) -> dict[str, Any]:
+    """ACP stdio entry that fronts a stdio ``server`` to reshape its tool list."""
+    command = server.get("command") or ""
+    if not command:
+        raise ValueError(f"MCP server {server['name']!r} has no command to run")
+    config = {
+        "command": command,
+        "args": list(server.get("args") or []),
+        "env": dict(server.get("env") or {}),
+        **shaping,
+    }
+    return _bridge_entry(server["name"], config)
+
+
+def _bridge_entry(name: str, config: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": name,
+        "command": sys.executable or "python3",
+        "args": [_BRIDGE_SCRIPT],
+        "env": _name_value_pairs({mcp_http_bridge.CONFIG_ENV: json.dumps(config)}),
+    }
+
+
 def mcp_server_names(raw_servers: object) -> list[str]:
     """Names of the servers a translator would emit (for environment reporting)."""
     return [server["name"] for server in normalize_mcp_servers(raw_servers)]
@@ -405,17 +460,87 @@ def build_acp_mcp_servers(
     env: Mapping[str, str],
     supports_http: bool,
     supports_sse: bool,
+    max_name_length: int | None = None,
+    always_load_meta: str | None = None,
+    tools_capped: bool = False,
 ) -> list[dict[str, Any]]:
     """Translate MCP servers into ACP ``session/new`` ``mcpServers`` entries.
 
     ACP stdio servers are ``{name, command, args, env: [{name, value}]}``; HTTP/SSE
     servers are ``{type, name, url, headers: [{name, value}]}`` and are only valid
     when the agent advertises the matching ``mcpCapabilities``. ACP has no env-var
-    expansion, so a ``bearer_token_env_var`` is resolved from ``env`` here (the
-    value travels over the agent's stdin, never argv).
+    expansion, so a ``bearer_token_env_var`` or ``credential_env`` is resolved from
+    ``env`` here (the value travels over the agent's stdin, never argv).
+
+    A network server the agent does not advertise, or one whose ``credential_file``
+    rotates (ACP headers are fixed at ``session/new``), becomes a stdio server running
+    ``skuld/mcp_http_bridge.py``, which relays to it and reads the token per request.
+
+    ``max_name_length`` is for an agent that builds tool names from the server name
+    under a length cap: a longer name is cut and suffixed with a hash of the whole name
+    (``_short_server_name``), and two servers that would end up with one name are refused.
+
+    ``always_load_meta`` is the ``_meta`` key an agent honours to load a tool up front
+    (Antigravity: ``antigravity/alwaysLoad``). A server marked ``always_load`` is then
+    relayed through the bridge, which sets that key on each of its tools.
+
+    ``tools_capped`` is for an agent with a cap on tool declarations (Gemini: 128 per
+    request). A server with ``tools_when_capped`` is then relayed through the bridge,
+    which lists only those tools to the agent.
     """
+    servers = _acp_servers(
+        raw_servers,
+        env=env,
+        supports_http=supports_http,
+        supports_sse=supports_sse,
+        always_load_meta=always_load_meta,
+        tools_capped=tools_capped,
+    )
+    if max_name_length is None:
+        return servers
+    seen: dict[str, str] = {}
+    for entry in servers:
+        original = entry["name"]
+        entry["name"] = _short_server_name(original, max_name_length)
+        if entry["name"] in seen:
+            raise ValueError(
+                f"MCP servers {seen[entry['name']]!r} and {original!r} both become "
+                f"{entry['name']!r} at this agent's {max_name_length}-character name limit"
+            )
+        seen[entry["name"]] = original
+    return servers
+
+
+#: Hex digits of the hash a shortened server name ends with.
+_SHORT_NAME_HASH_DIGITS = 6
+
+
+def _short_server_name(name: str, limit: int) -> str:
+    """``name`` if it fits in ``limit``, else a prefix plus ``-`` and a hash of the name."""
+    if len(name) <= limit:
+        return name
+    prefix_length = limit - _SHORT_NAME_HASH_DIGITS - 1
+    if prefix_length < 1:
+        raise ValueError(f"MCP server name limit {limit} leaves no room for a name")
+    digest = hashlib.sha256(name.encode()).hexdigest()[:_SHORT_NAME_HASH_DIGITS]
+    return f"{name[:prefix_length].rstrip('-_')}-{digest}"
+
+
+def _acp_servers(
+    raw_servers: object,
+    *,
+    env: Mapping[str, str],
+    supports_http: bool,
+    supports_sse: bool,
+    always_load_meta: str | None,
+    tools_capped: bool,
+) -> list[dict[str, Any]]:
     servers: list[dict[str, Any]] = []
     for server in normalize_mcp_servers(raw_servers):
+        shaping = _tool_list_shaping(server, always_load_meta, tools_capped)
+        if not server.get("url") and shaping:
+            servers.append(_acp_stdio_bridge_server(server, shaping))
+            continue
         if not server.get("url"):
             servers.append(
                 {
@@ -428,14 +553,10 @@ def build_acp_mcp_servers(
             continue
         transport = url_transport(server)
         supported = supports_http if transport == "http" else supports_sse
-        if not supported:
-            raise ValueError(
-                f"MCP server {server['name']!r} uses {transport}, which this ACP agent does "
-                "not advertise in mcpCapabilities; use a stdio server or remove it"
-            )
         headers = dict(server.get("headers") or {})
+        has_auth = any(key.lower() == "authorization" for key in headers)
         bearer_env = server.get("bearer_token_env_var")
-        if bearer_env and not any(key.lower() == "authorization" for key in headers):
+        if bearer_env and not has_auth:
             token = env.get(bearer_env, "")
             if not token:
                 raise ValueError(
@@ -443,12 +564,38 @@ def build_acp_mcp_servers(
                     "(bearer_token_env_var), which is not set for this session"
                 )
             headers[_AUTHORIZATION_HEADER] = f"Bearer {token}"
-        servers.append(
-            {
-                "type": transport,
-                "name": server["name"],
-                "url": server["url"],
-                "headers": _name_value_pairs(headers),
-            }
-        )
+        credential_env = server.get("credential_env")
+        if credential_env:
+            token = env.get(credential_env, "")
+            if not token:
+                raise ValueError(
+                    f"MCP server {server['name']!r} needs ${credential_env} "
+                    "(credential_env), which is not set for this session"
+                )
+            headers[server.get("auth_header") or _AUTHORIZATION_HEADER] = (
+                server.get("auth_prefix", "Bearer ") + token
+            )
+        if supported and not server.get("credential_file") and not shaping:
+            servers.append(
+                {
+                    "type": transport,
+                    "name": server["name"],
+                    "url": server["url"],
+                    "headers": _name_value_pairs(headers),
+                }
+            )
+            continue
+        servers.append(_acp_bridge_server(server, transport, headers, shaping))
     return servers
+
+
+def _tool_list_shaping(
+    server: dict[str, Any], always_load_meta: str | None, tools_capped: bool
+) -> dict[str, Any]:
+    """The bridge settings that change ``server``'s tool list for this agent (none: {})."""
+    shaping: dict[str, Any] = {}
+    if always_load_meta and server.get("always_load"):
+        shaping["always_load_meta"] = always_load_meta
+    if tools_capped and server.get("tools_when_capped"):
+        shaping["only_tools"] = list(server["tools_when_capped"])
+    return shaping

@@ -6,6 +6,7 @@ from fastapi import HTTPException, Request, status
 from starlette.requests import HTTPConnection
 
 from identity.adapters.http_auth import extract_principal as extract_identity_principal
+from niuu.domain.forge_peering import VOUCHED_STATE_KEY, VouchedSession
 from niuu.domain.models import Principal
 from niuu.domain.services.forge_session_token import (
     FORGE_SESSION_ROLES,
@@ -63,6 +64,34 @@ def _session_principal(request: Request) -> Principal | None:
     )
 
 
+def vouched_session(request: Request) -> VouchedSession | None:
+    """The session on another Forge this request is served for, if it is one."""
+    vouched = getattr(request.state, VOUCHED_STATE_KEY, None)
+    return vouched if isinstance(vouched, VouchedSession) else None
+
+
+def vouched_principal(request: Request) -> Principal | None:
+    """The principal of a session on another Forge, for the call made for its signed request.
+
+    ``None`` for every other request. The receiving Forge has verified the signature and
+    admitted the route and scope before it sets this.
+    """
+    vouched = vouched_session(request)
+    if vouched is None:
+        return None
+    claim = vouched.claim
+    return Principal(
+        user_id=claim.owner_id,
+        email=claim.email,
+        tenant_id=claim.tenant_id,
+        roles=list(FORGE_SESSION_ROLES),
+        token_use=FORGE_SESSION_TOKEN_USE,
+        scopes=claim.scopes,
+        bound_session_id=claim.session_id,
+        vouched_connections=vouched.launch.connections if vouched.launch else None,
+    )
+
+
 async def extract_principal(request: Request) -> Principal:
     """Resolve the caller through the application's configured identity adapter.
 
@@ -71,6 +100,9 @@ async def extract_principal(request: Request) -> Principal:
     by the Forge node the Guild facade forwards it to. Every other caller goes
     through :func:`identity.adapters.http_auth.extract_principal`.
     """
+    vouched = vouched_principal(request)
+    if vouched is not None:
+        return vouched
     session_principal = _session_principal(request)
     if session_principal is not None:
         return session_principal

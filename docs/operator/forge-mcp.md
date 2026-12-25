@@ -127,9 +127,38 @@ key exists.
 
 | Grant | Adds scope | Tools |
 |---|---|---|
-| none | `forge:notify`, `forge:session:read`, `forge:session:secret` | `environment`, `notify`, `describe_session`, `find_people`, `ask_person`, `list_notifications`, `list_sessions`, `get_session`, `session_transcript` |
+| none | `forge:notify`, `forge:session:read`, `forge:session:secret` | `environment`, `notify`, `describe_session`, `find_people`, `ask_person`, `list_notifications`, `list_sessions`, `list_machines`, `get_session`, `session_transcript` |
 | `message` | `forge:session:message` | `send_message`, `ask`, `message_status`, `room_post`, and `reply` when the answer goes to a session or a room (see [agent messaging](agent-messaging.md)) |
-| `lifecycle` | `forge:session:lifecycle` | `create_session`, `start_session`, `stop_session` (never delete or archive) |
+| `lifecycle` | `forge:session:lifecycle` | `create_session`, `start_session`, `stop_session`, `resize_session` (raise or lower a running session's memory and CPU without restarting it; see [resizing a session](session-resize.md)), `reconnect_mcp` (reconnect a running session's MCP servers in place; see [reconnecting MCP servers](mcp-reconnect.md)). Never delete or archive. |
+
+### Creating a session with the full body
+
+`create_session` takes a few named fields (`name`, `model`, `definition`, `launch_spec`,
+`initial_prompt`, `system_prompt`, `mcp_servers`, `target_tags`, `instance_id` (where it
+runs; see [requests between Forges](forge-peering.md#where-a-new-session-runs)),
+`repo` + `branch` or `local_path`, and the
+project fields `project_id`, `role`, `parent_session_id`, `objective`, `standalone`). For
+anything else it takes an optional **`spec`** object: the same body `POST /api/v1/forge/sessions`
+takes, such as `mcp_servers`, `forge_mcp: {grants}`, `workload_config` (`reasoningEffort`,
+`host_selector`, …), `resource_config`, `source` and `credential_names`. The tool lists `spec`
+in its input schema, so an agent can tell a Forge that has it.
+
+- **Same route, same rules.** The tool sends `spec` to the REST create route unchanged, so
+  Forge validates it with that route's own model and applies that route's own rules and size
+  limits. The tool adds none and repeats none. A refusal comes back as the route's error.
+- **Explicit fields win.** `name`, and each named field you set, replaces the same field in
+  `spec`. `repo`/`branch`/`local_path` replace `spec.source`; `mcp_servers` replaces
+  `spec.mcp_servers`. A field you leave out keeps the spec's value.
+- **Project wiring.** With no `spec.coordination`, a session in a project files the new
+  session as its worker, as before. If `spec.coordination` is set and you name no project
+  field, it is used as is. If you name `project_id`, `role`, `parent_session_id` or
+  `objective`, each replaces its key in `spec.coordination`. `standalone` together with
+  `spec.coordination` is refused.
+- **Grants are capped.** A session credential cannot grant what it does not hold, whether
+  through `spec.forge_mcp`, a launch spec or the project role: the create is refused with
+  403 before any session exists. A person may grant anything.
+- **Ownership is unchanged.** The new session belongs to the calling session's owner. A
+  spec cannot name another owner or tenant: the route takes them from the credential.
 
 A session's grants are the union of four sources:
 

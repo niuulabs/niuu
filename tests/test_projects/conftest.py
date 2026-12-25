@@ -104,6 +104,14 @@ class MemoryProjectMembers(ProjectMemberRepository):
             raise LastOwnerError("last owner")
         return self.rows.pop((project_id, user_id), None) is not None
 
+    async def replace(self, project_id, members):
+        if not any(m.role == ProjectRole.OWNER for m in members):
+            raise LastOwnerError("no owner")
+        for key in [key for key in self.rows if key[0] == project_id]:
+            del self.rows[key]
+        for member in members:
+            self.rows[(project_id, member.user_id)] = member
+
     async def candidates(self, project_id, tenant_id, query):
         found = []
         for user in await self.users.list():
@@ -155,10 +163,12 @@ class MemoryProjects(ProjectRepository):
         ids = {m.project_id for m in await self.members.list_for_user(user_id, tenant_id)}
         return [p for p in self.projects.values() if p.id in ids]
 
-    async def register(self, project):
+    async def register(self, project, members=()):
         stored = self.projects.setdefault(project.id, project)
         if stored is project and project.owner_id and self.members is not None:
             self.members.seed_owner(project)
+        if stored is project and members:
+            await self.members.replace(project.id, list(members))
         return stored
 
     async def update(self, project, expected_revision):

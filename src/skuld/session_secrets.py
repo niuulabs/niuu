@@ -9,7 +9,9 @@ runs at boot (the Skuld image's entrypoint, Linux host mode and macOS host mode)
     exports=$(python -m skuld.session_secrets) && eval "$exports"
 
 It prints ``export NAME=<quoted value>`` lines for the environment and links each
-declared file at its target. Environment it reads:
+declared file at its target. Files the injector rendered under ``home/`` (it cannot write
+a pod's home itself) are copied to the same place under ``$HOME``, replacing what is
+there, so the session owns them and the folders around them. Environment it reads:
 
 - ``NIUU_SECRETS_DIR``: the rendered directory (default ``/run/secrets``).
 - ``NIUU_SESSION_PLACES`` (JSON object, optional): where container paths are on a
@@ -31,6 +33,8 @@ import sys
 from collections.abc import Mapping
 
 DEFAULT_SECRETS_DIR = "/run/secrets"
+#: Folder of the delivered secrets whose files belong under the session's ``$HOME``.
+HOME_FILES_DIR = "home"
 
 
 class SessionSecretsError(RuntimeError):
@@ -58,6 +62,28 @@ def _link(target: str, source: str) -> None:
     os.symlink(source, target)
 
 
+def _copy_home_files(secrets: str, home: str | None) -> None:
+    root = os.path.join(secrets, HOME_FILES_DIR)
+    if not os.path.isdir(root):
+        return
+    if not home:
+        raise SessionSecretsError(
+            f"niuu: {root} holds files for the session home, but HOME is not set"
+        )
+    for folder, _subfolders, names in os.walk(root):
+        for name in names:
+            source = os.path.join(folder, name)
+            target = os.path.join(home, os.path.relpath(source, root))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(source, "rb") as stream:
+                content = stream.read()
+            staged = f"{target}.niuu-new"
+            descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(content)
+            os.replace(staged, target)
+
+
 def exports(environ: Mapping[str, str]) -> list[str]:
     """The ``export`` lines for the session's environment; links its files on the way."""
     secrets = environ.get("NIUU_SECRETS_DIR") or DEFAULT_SECRETS_DIR
@@ -82,6 +108,7 @@ def exports(environ: Mapping[str, str]) -> list[str]:
             source = os.path.join(user, spec["file"])
             if os.path.exists(source):
                 _link(_place(target, places), source)
+    _copy_home_files(secrets, environ.get("HOME"))
     for item in json.loads(environ.get("NIUU_SESSION_LINKS") or "[]"):
         _link(item["target"], item["source"])
     return lines

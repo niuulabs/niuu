@@ -35,6 +35,11 @@ data:
       {{- toYaml . | nindent 6 }}
     {{- end }}
 
+    {{- with .Values.config.workspaceRetention }}
+    workspace_retention:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+
     server_host: {{ .Values.config.serverHost | default "127.0.0.1" | quote }}
     server_public_host: {{ .Values.config.serverPublicHost | default "127.0.0.1" | quote }}
     server_port: {{ .Values.service.targetPort | default 8080 }}
@@ -53,6 +58,11 @@ data:
     conversation_recent_max_bytes: {{ .Values.config.conversationRecentMaxBytes | default 262144 }}
     conversation_tail_initial_frames: {{ .Values.config.conversationTailInitialFrames | default 2000 }}
     conversation_tail_growth: {{ .Values.config.conversationTailGrowth | default 2 }}
+    conversation_durable_fold_sessions: {{ .Values.config.conversationDurableFoldSessions | default 256 }}
+    conversation_durable_fold_max_pending: {{ .Values.config.conversationDurableFoldMaxPending | default 50000 }}
+    conversation_shallow_sessions: {{ .Values.config.conversationShallowSessions | default 16 }}
+    conversation_turn_page_size: {{ .Values.config.conversationTurnPageSize | default 50 }}
+    conversation_rebuild_concurrency: {{ .Values.config.conversationRebuildConcurrency | default 1 }}
     runtime_health_timeout_seconds: {{ .Values.config.runtimeHealthTimeoutSeconds | default 3.0 }}
     preview_cache_dir: {{ .Values.previewCache.mountPath | default "/volundr/preview-cache" | quote }}
     {{- with .Values.previewCache.edges }}
@@ -405,6 +415,10 @@ data:
       {{- end }}
     {{- end }}
 
+    {{- if .Values.mcpServers }}
+    mcp_servers: {{ .Values.mcpServers | toJson }}
+    {{- end }}
+
     {{- if .Values.launchSpecs }}
     launch_specs:
       {{- range .Values.launchSpecs }}
@@ -624,6 +638,15 @@ data:
       instance_id: {{ required "guild.instanceId must name this Forge in its Guild's registry (GET /api/v1/niuu/targets/volundr)" .instanceId | quote }}
       instance_name: {{ required "guild.instanceName must be this Forge's name in its Guild's registry" .instanceName | quote }}
       instance_slug: {{ required "guild.instanceSlug must be this Forge's slug in its Guild's registry" .instanceSlug | quote }}
+      {{- if .peering.enabled }}
+      peering:
+        enabled: {{ .peering.enabled }}
+        signature_max_age_seconds: {{ .peering.signatureMaxAgeSeconds }}
+        request_timeout_seconds: {{ .peering.requestTimeoutSeconds }}
+        discovery_timeout_seconds: {{ .peering.discoveryTimeoutSeconds }}
+      {{- end }}
+    {{- else if .peering.enabled }}
+    {{- fail "guild.peering.enabled needs guild.url and this Forge's guild.instanceId, instanceName and instanceSlug" }}
     {{- end }}
     {{- end }}
 
@@ -729,7 +752,7 @@ data:
           description: {{ .description | quote }}
           {{- end }}
           integration_type: {{ .integration_type | quote }}
-          adapter: {{ .adapter | quote }}
+          adapter: {{ .adapter | default "" | quote }}
           {{- if .icon }}
           icon: {{ .icon | quote }}
           {{- end }}
@@ -747,6 +770,27 @@ data:
           {{- end }}
           {{- if .file_mounts }}
           file_mounts: {{ .file_mounts | toJson }}
+          {{- end }}
+          {{- if .env_from_config }}
+          env_from_config: {{ .env_from_config | toJson }}
+          {{- end }}
+          {{- if .auth_type }}
+          auth_type: {{ .auth_type | quote }}
+          {{- end }}
+          {{- if .oauth }}
+          oauth: {{ .oauth | toJson }}
+          {{- end }}
+          {{- if .credential_enrollment }}
+          credential_enrollment: {{ .credential_enrollment | toJson }}
+          {{- end }}
+          {{- if .model_vendor }}
+          model_vendor: {{ .model_vendor | quote }}
+          {{- end }}
+          {{- if .key_probe }}
+          key_probe: {{ .key_probe | toJson }}
+          {{- end }}
+          {{- if .team_install }}
+          team_install: {{ .team_install | toJson }}
           {{- end }}
         {{- end }}
       {{- end }}
@@ -811,7 +855,15 @@ data:
           {{- $_ := set $kwargs "home_excluded_workload_types" ($root.Values.storage.home.excludeWorkloadTypes | default list) }}
         {{- end }}
         {{- if not (hasKey $kwargs "home_colocate") }}
-          {{- $_ := set $kwargs "home_colocate" (eq ($root.Values.storage.home.accessMode | default "") "ReadWriteOnce") }}
+          {{- /* The user home claims' access mode is the storage adapter's; storage.home is the chart's own claim. */}}
+          {{- $homeAccessMode := $root.Values.storage.home.accessMode | default "" }}
+          {{- with ($root.Values.storageAdapter.kwargs | default dict).home_access_mode }}
+            {{- $homeAccessMode = . }}
+          {{- end }}
+          {{- $_ := set $kwargs "home_colocate" (eq $homeAccessMode "ReadWriteOnce") }}
+        {{- end }}
+        {{- if not (hasKey $kwargs "scratch_volume") }}
+          {{- $_ := set $kwargs "scratch_volume" $root.Values.storage.scratchVolume }}
         {{- end }}
       {{- end }}
       - adapter: {{ $contributor.adapter | quote }}

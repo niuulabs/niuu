@@ -536,3 +536,84 @@ def test_a_durable_copy_opens_inline_under_its_name(name, header):
     from volundr.adapters.inbound.rest import _inline_disposition
 
     assert _inline_disposition(name) == header
+
+
+# ------------------------------------------------- no size cap: streamed, never held whole
+
+
+def _spool_leftovers(root) -> list:
+    spool = root / ".spool"
+    return list(spool.iterdir()) if spool.is_dir() else []
+
+
+def test_zero_max_bytes_means_no_limit_and_the_copy_is_streamed_to_disk(tmp_path):
+    client, _, _ = _upload_client(tmp_path, max_bytes=0)
+    sid = uuid4()
+    url = f"/api/v1/forge/sessions/{sid}/files/presented/{FILE_ID}"
+    pieces = [b"x" * 100_000 for _ in range(30)]  # 3 MB, in 30 chunks, no content-length
+    resp = client.put(url, content=iter(pieces))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["size"] == 3_000_000
+    assert _spool_leftovers(tmp_path) == []
+
+
+def test_the_default_forge_setting_is_no_limit() -> None:
+    assert PresentedFilesConfig().max_bytes == 0
+    assert PresentedFilesConfig(max_bytes=7).max_bytes == 7
+    with pytest.raises(ValueError):
+        PresentedFilesConfig(max_bytes=-1)
+
+
+def test_a_cap_set_on_purpose_is_still_loud_and_names_the_knob(tmp_path):
+    client, _, _ = _upload_client(tmp_path, max_bytes=4)
+    url = f"/api/v1/forge/sessions/{uuid4()}/files/presented/{FILE_ID}"
+    resp = client.put(url, content=iter([b"123", b"456"]))
+    assert resp.status_code == 413
+    assert "presented_files.max_bytes" in resp.json()["detail"]
+    assert _spool_leftovers(tmp_path) == []
+
+
+def test_refused_uploads_leave_nothing_in_the_spool(tmp_path):
+    client, store, _ = _upload_client(tmp_path, max_bytes=0, max_total_bytes=4)
+    sid = uuid4()
+    url = f"/api/v1/forge/sessions/{sid}/files/presented/{FILE_ID}"
+    assert client.put(url, content=b"12345").status_code == 507  # over the host's quota
+    other = f"/api/v1/forge/sessions/{sid}/files/presented/pf_{'b' * 32}"
+    assert client.put(other, content=b"1234").status_code == 200
+    assert client.put(other, content=b"abcd").status_code == 409  # conflicting bytes
+    assert client.put(other, content=b"1234").status_code == 200  # identical: a no-op
+    assert _spool_leftovers(tmp_path) == []
+
+
+async def test_a_dropped_upload_leaves_no_partial_copy(tmp_path):
+    store = LocalPresentedFileStore(root=str(tmp_path))
+
+    async def broken():
+        yield b"partial"
+        raise ConnectionError("client went away")
+
+    with pytest.raises(ConnectionError):
+        await store.spool(broken())
+    assert _spool_leftovers(tmp_path) == []
+    assert await store.total_bytes() == 0
+
+
+async def test_spooling_counts_and_hashes_without_holding_the_file(tmp_path):
+    import hashlib
+
+    store = LocalPresentedFileStore(root=str(tmp_path))
+
+    async def pieces():
+        for _ in range(4):
+            yield b"ab" * 512
+
+    spooled = await store.spool(pieces())
+    assert spooled.size == 4096
+    assert spooled.sha256 == hashlib.sha256(b"ab" * 512 * 4).hexdigest()
+    sid = uuid4()
+    record = await store.put_spooled(sid, FILE_ID, name="a", mime="m", spooled=spooled)
+    assert record.size == 4096
+    await store.discard(spooled)  # already moved: a no-op
+    assert _spool_leftovers(tmp_path) == []
+    _, chunks = await store.get(sid, FILE_ID)
+    assert await _read(chunks) == b"ab" * 512 * 4

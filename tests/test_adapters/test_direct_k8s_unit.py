@@ -247,12 +247,12 @@ class TestPod:
 
     def test_a_member_gets_its_own_resources(self, manager) -> None:
         root, launches, spec = _unit()
-        launches[1].spec.values["resources"] = {"limits": {"memory": "4Gi"}}
+        launches[1].spec.values["resources"] = {"limits": {"memory": "8Gi"}}
 
         _, pod = _pod(manager, root, spec)
 
-        assert _container(pod, "member-8082")["resources"]["limits"]["memory"] == "1Gi"
-        assert _container(pod, "member-8083")["resources"]["limits"]["memory"] == "4Gi"
+        assert _container(pod, "member-8082")["resources"]["limits"]["memory"] == "4Gi"
+        assert _container(pod, "member-8083")["resources"]["limits"]["memory"] == "8Gi"
 
     def test_the_members_and_their_launches_are_recorded_on_the_deployment(self, manager) -> None:
         root, launches, spec = _unit()

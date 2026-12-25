@@ -447,3 +447,70 @@ async def test_a_rejected_mint_flips_the_team_connection_to_sign_in_needed(repo,
     assert item["data"]["access_token"] == "old-access"
     assert item["metadata"]["auth_state"] == "auth_required"
     assert item["metadata"]["auth_error_code"] == REFRESH_FAILED_ERROR_CODE
+
+
+# ---------------------------------------------------------------------------------------------
+# refresh_connection: an MCP reconnect renews one sign-in now, due or not
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_reconnect_renews_a_sign_in_that_is_not_due_yet(repo, store) -> None:
+    await _seed(repo, store, "gitlab", "gitlab-signin", expires_in=timedelta(hours=1))
+    respx.post(GITLAB_TOKEN_URL).mock(
+        return_value=httpx.Response(200, json={"access_token": "new-token", "expires_in": 7200})
+    )
+    connection = await repo.get_connection("gitlab-gitlab-signin")
+
+    assert await _service(repo, store).refresh_connection(connection) is None
+
+    assert store.items[("user", "user-1", "gitlab-signin")]["data"]["token"] == "new-token"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_refused_renewal_says_so_and_flips_the_connection(repo, store) -> None:
+    await _seed(repo, store, "gitlab", "gitlab-signin", expires_in=timedelta(hours=1))
+    respx.post(GITLAB_TOKEN_URL).mock(
+        return_value=httpx.Response(400, json={"error": "invalid_grant"})
+    )
+    connection = await repo.get_connection("gitlab-gitlab-signin")
+
+    reason = await _service(repo, store).refresh_connection(connection)
+
+    assert reason == "the provider refused the refresh"
+    item = store.items[("user", "user-1", "gitlab-signin")]
+    assert item["metadata"]["auth_state"] == "auth_required"
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_with_nothing_to_renew_is_left_alone(repo, store) -> None:
+    service = _service(repo, store)
+    # No definition for the slug, or one without OAuth: nothing to do.
+    assert await service.refresh_connection(_connection("nosuch", "x")) is None
+    assert await service.refresh_connection(_connection("anthropic", "x")) is None
+    # A definition with OAuth but no stored token, or no refresh token.
+    assert await service.refresh_connection(_connection("gitlab", "missing")) == (
+        "the sign-in has no token"
+    )
+    await store.store("user", "user-1", "plain", SecretType.OAUTH_TOKEN, {"token": "t"}, {})
+    assert await service.refresh_connection(_connection("gitlab", "plain")) is None
+
+
+@pytest.mark.asyncio
+async def test_an_engine_renewed_sign_in_is_read_through_the_engine(repo, store) -> None:
+    await _seed(repo, store, "gitlab", "gitlab-signin", expires_in=timedelta(seconds=0))
+    store.items[("user", "user-1", "gitlab-signin")]["metadata"]["renewal_owner"] = (
+        "openbao_oauthapp"
+    )
+    connection = await repo.get_connection("gitlab-gitlab-signin")
+    service = _service(repo, store)
+
+    assert await service.refresh_connection(connection) is None
+
+    store.get_value = AsyncMock(side_effect=RuntimeError("grant revoked"))
+    assert await service.refresh_connection(connection) == (
+        "the sign-in could not be renewed (RuntimeError)"
+    )
+    store.get_value = AsyncMock(return_value=None)
+    assert await service.refresh_connection(connection) == "the sign-in has no token"

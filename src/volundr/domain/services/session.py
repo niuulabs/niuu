@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
@@ -17,6 +18,7 @@ except ImportError:
     _catalog_started = None  # type: ignore[assignment]
     _catalog_failed = None  # type: ignore[assignment]
 
+from credentials.ports import MCPServerProvider
 from niuu.cap_telemetry import record_degraded
 from niuu.domain.model_runtime import normalize_model_vendor
 from niuu.domain.models import is_push_device
@@ -31,7 +33,11 @@ from niuu.domain.session_description import SessionDescriptionPatch
 from niuu.forge_mcp.credentials import grants_from_scopes, normalize_grants
 from niuu.forge_mcp.models import ForgeMcpGrant
 from sleipnir.domain.catalog import volundr_session_forge_mcp_grants_changed
-from volundr.domain.execution_catalog import ExecutionCatalogError, ExecutionSelectionError
+from volundr.domain.execution_catalog import (
+    ExecutionCatalogError,
+    ExecutionSelectionError,
+    HostPlacementError,
+)
 from volundr.domain.launch_env import LAUNCH_ENV_KEY, LaunchEnvRule, validate_launch_env
 from volundr.domain.models import (
     HOSTED_LAUNCH_KEY,
@@ -98,17 +104,49 @@ from volundr.domain.services.forge_session_launch import (
     with_forge_mcp,
     without_forge_mcp,
 )
+from volundr.domain.services.launch_spec import require_system_spec
+from volundr.domain.services.session_mcp_servers import (
+    MCPServerHostError,
+    catalogue_entries,
+    catalogue_servers,
+    with_server_host_tags,
+)
 from volundr.domain.services.session_startup import SessionStartupRecorder
 from volundr.domain.session_changes import SessionChanges
 from volundr.domain.session_connections import (
     RESOLVED_CONNECTIONS_KEY,
+    connections_from_records,
     resolved_connections_of,
     with_resolved_connections,
     without_resolved_connections,
 )
+from volundr.domain.session_initial_prompt import (
+    initial_prompt_of,
+    initial_prompt_sender_of,
+    with_initial_prompt,
+    without_initial_prompt,
+)
 from volundr.domain.session_launch_facts import LAUNCH_FACTS_KEY, without_launch_facts
+from volundr.domain.session_launch_spec import (
+    launch_spec_of,
+    with_launch_spec,
+    without_launch_spec,
+)
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
-from volundr.domain.session_runtimes import SessionRuntimeOffer, requested_grants
+from volundr.domain.session_resize import (
+    RESOURCE_CONFIG_KEY,
+    SESSION_CONTAINER,
+    ResizeRefusedError,
+    ResizeRequest,
+    ResizeResult,
+    ResizeState,
+    validate_request,
+)
+from volundr.domain.session_runtimes import (
+    SessionRuntimeOffer,
+    requested_grants,
+    requested_host_selector,
+)
 from volundr.ports.workflow_execution_credentials import ExecutionCredentialProjectionPort
 
 if TYPE_CHECKING:
@@ -192,6 +230,54 @@ class RepoValidationError(Exception):
         super().__init__(f"Repository validation failed for '{repo}': {reason}")
 
 
+def _refuse_foreign_connections(
+    session: Session,
+    principal: Principal,
+    connections: list[IntegrationConnection],
+    source: str,
+) -> None:
+    """Refuse a connection another Forge sent that this launch has no claim to.
+
+    A record from another Forge may name only the owner's own connections and those of
+    the project the new session joins, whose membership the create route checked here.
+    """
+    project_id = session.coordination.project_id if session.coordination else None
+    own_project = str(project_id) if project_id else None
+    for connection in connections:
+        if connection.project_id:
+            foreign = connection.project_id != own_project
+        else:
+            foreign = connection.owner_id != principal.user_id
+        if foreign:
+            raise ValueError(
+                f"{source.capitalize()} was sent with a connection of another person or "
+                f"project: {connection.id}"
+            )
+        # The name becomes part of a path in the credential store.
+        name = connection.credential_name
+        if "/" in name or name in (".", ".."):
+            raise ValueError(
+                f"{source.capitalize()} was sent with a connection whose credential name "
+                f"is not a plain name: {connection.id}"
+            )
+
+
+def _refuse_unknown_adapters(
+    connections: list[IntegrationConnection], adapters: Mapping[str, str], source: str
+) -> None:
+    """Refuse a connection from another Forge whose class is not in this Forge's catalogue.
+
+    The adapter is imported and built in this process, so the signer may not choose it.
+    """
+    for connection in connections:
+        if connection.adapter and adapters.get(connection.slug) != connection.adapter:
+            raise ValueError(
+                f"{source.capitalize()} was sent with connection {connection.id}, whose "
+                f"adapter this Forge's integration catalogue does not have for "
+                f"{connection.slug!r}"
+            )
+
+
 class SessionService:
     """Service for managing coding sessions."""
 
@@ -203,6 +289,7 @@ class SessionService:
         validate_repos: bool = True,
         broadcaster: EventBroadcaster | None = None,
         launch_spec_provider: LaunchSpecProvider | None = None,
+        mcp_server_provider: MCPServerProvider | None = None,
         authorization: AuthorizationPort | None = None,
         contributors: list[SessionContributor] | None = None,
         provisioning_timeout: float = 300.0,
@@ -233,6 +320,7 @@ class SessionService:
         default_definition: str = "",
         integration_vendors: Mapping[str, str] | None = None,
         launch_env_rules: Mapping[str, LaunchEnvRule] | None = None,
+        integration_adapters: Mapping[str, str] | None = None,
     ):
         if forge_session_projection is not None and not forge_session_projection.supports(
             runtime_backend
@@ -257,6 +345,8 @@ class SessionService:
         }
         self._launch_env_rules: dict[str, LaunchEnvRule] = dict(launch_env_rules or {})
         self._reported_orphan_slots: set[str] = set()
+        #: Catalogue slug to adapter class: all a connection from another Forge may name.
+        self._integration_adapters = dict(integration_adapters or {})
         self._presented_file_store = presented_file_store
         self._secret_cleanup = secret_cleanup
         self._mesh_identity = mesh_identity
@@ -267,6 +357,7 @@ class SessionService:
         self._validate_repos = validate_repos
         self._broadcaster = broadcaster
         self._launch_spec_provider = launch_spec_provider
+        self._mcp_server_provider = mcp_server_provider
         self._authorization = authorization
         self._contributors = contributors or []
         self._provisioning_timeout = provisioning_timeout
@@ -352,20 +443,19 @@ class SessionService:
             source = GitSource()
 
         # Resolve launch-spec defaults when a launch spec is specified
-        if launch_spec and self._launch_spec_provider:
-            spec = self._launch_spec_provider.get(launch_spec)
-            if spec is not None:
-                logger.info("Applying launch spec: %s", _sanitize_log(launch_spec))
-                # Use first repo from the spec if caller didn't provide one
-                if isinstance(source, GitSource) and not source.repo and spec.repos:
-                    first_repo = spec.repos[0]
-                    source = GitSource(
-                        repo=first_repo.get("url", ""),
-                        branch=first_repo.get("branch", source.branch or "main"),
-                    )
-                # Use model from the spec directly
-                if not model and spec.model:
-                    model = spec.model
+        if launch_spec:
+            spec = require_system_spec(self._launch_spec_provider, launch_spec)
+            logger.info("Applying launch spec: %s", _sanitize_log(launch_spec))
+            # Use first repo from the spec if caller didn't provide one
+            if isinstance(source, GitSource) and not source.repo and spec.repos:
+                first_repo = spec.repos[0]
+                source = GitSource(
+                    repo=first_repo.get("url", ""),
+                    branch=first_repo.get("branch", source.branch or "main"),
+                )
+            # Use model from the spec directly
+            if not model and spec.model:
+                model = spec.model
 
         repo = source.repo if isinstance(source, GitSource) else ""
 
@@ -438,6 +528,20 @@ class SessionService:
             provider.name,
         )
 
+    async def require_access(
+        self, session_id: UUID, principal: Principal | None, action: str
+    ) -> None:
+        """``_check_access`` by id, on the stored row (no pod reconcile).
+
+        Raises:
+            SessionNotFoundError: No such session.
+            SessionAccessDeniedError: The principal lacks permission.
+        """
+        session = await self._repository.get(session_id)
+        if session is None:
+            raise SessionNotFoundError(session_id)
+        await self._check_access(session, principal, action)
+
     async def _check_access(
         self,
         session: Session,
@@ -476,6 +580,10 @@ class SessionService:
     async def broker_target(self, session: Session) -> SessionProxyTarget | None:
         """Where Forge reaches the session's broker, when not at its chat endpoint."""
         return await self._pod_manager.broker_target(session)
+
+    async def server_broker_target(self, session: Session) -> SessionProxyTarget | None:
+        """Where Forge reaches the broker with no user credential; see the pod manager."""
+        return await self._pod_manager.server_broker_target(session)
 
     async def get_many_sessions(self, session_ids: list[UUID]) -> dict[UUID, Session]:
         """Batch-fetch sessions by ID. Returns only the ones that exist."""
@@ -1329,6 +1437,30 @@ class SessionService:
             return
         raise SessionCapacityError(capacity)
 
+    async def ensure_member_size(self, unit_id: UUID, resource_config: dict) -> None:
+        """:meth:`PodManager.ensure_size` for a member, which runs in its unit's slot."""
+        unit = await self._repository.get(unit_id)
+        if unit is None:
+            raise SessionNotFoundError(unit_id)
+        await self._pod_manager.ensure_size(unit, resource_config)
+
+    async def ensure_launch_size(
+        self,
+        *,
+        model: str,
+        workload_config: dict,
+        mcp_servers: list[str],
+        resource_config: dict,
+    ) -> None:
+        """:meth:`PodManager.ensure_size` for a launch that has no session record yet."""
+        if mcp_servers:
+            workload_config = self.with_mcp_server_hosts(mcp_servers, workload_config)
+        await self._pod_manager.ensure_size(
+            # Only the workload config places a session; the name is a placeholder.
+            Session(name="launch", model=model, workload_config=workload_config),
+            resource_config,
+        )
+
     def _runs_on_compute(self, session: Session) -> bool:
         """Whether ``session`` runs on durable compute, whose stop and delete must be
         confirmed. On a Forge that also runs local sessions, only its pool sessions do."""
@@ -1424,6 +1556,12 @@ class SessionService:
         # (e.g. Grok ACP) instead of falling back to the platform default.
         definition = definition or session.session_definition
 
+        # Restart parity for the launch spec: the REST start endpoint names none, so a
+        # restart applies the one the session was launched with. One this Forge no longer
+        # defines refuses the start; it is never swapped for the default.
+        launch_spec = launch_spec or launch_spec_of(session.workload_config)
+        self.require_launch_spec(launch_spec)
+
         # Restart parity for workload identity: the REST start endpoint calls us
         # with the DEFAULT workload_type ("session") and no config, so a naive
         # copy would demote a special workload to a plain CLI session on
@@ -1493,11 +1631,37 @@ class SessionService:
             session, principal, workload_config, launch_spec
         )
 
+        # A launch can end before the agent ever takes the first message, so the prompt is
+        # kept with the session and a start that brings none carries it again.
+        if not initial_prompt:
+            initial_prompt = initial_prompt_of(session.workload_config)
+            initial_prompt_sender = initial_prompt_sender_of(session.workload_config)
+        workload_config = with_initial_prompt(
+            workload_config, initial_prompt, initial_prompt_sender
+        )
+
+        # The session's CPU and memory are kept with it: a start that names none runs at the
+        # size the session last had, including one it was resized to while running.
+        resource_config = resource_config or dict(
+            session.workload_config.get(RESOURCE_CONFIG_KEY) or {}
+        )
+        if resource_config:
+            workload_config = {**workload_config, RESOURCE_CONFIG_KEY: dict(resource_config)}
+
+        # Only a launch records the spec: whatever a request's workload config said is
+        # replaced by the spec this launch applies.
+        workload_config = with_launch_spec(workload_config, launch_spec)
+
         # Set chat_endpoint eagerly — Flux/Gateway sessions know their public
         # route before the pod is ready; local mode falls back to the root proxy.
         # Refuse here, before the session flips to STARTING, so the caller
         # gets the answer instead of a session that fails a moment later.
         await self.ensure_capacity(session)
+        if resource_config:
+            # A machine slot has its own limits: a launch asking for more is refused.
+            await self._pod_manager.ensure_size(
+                session.model_copy(update={"workload_config": workload_config}), resource_config
+            )
 
         chat_endpoint = self._pod_manager.initial_chat_endpoint(session)
         if not chat_endpoint:
@@ -1798,6 +1962,11 @@ class SessionService:
             return []
         source = f"session {session.id}"
         recorded = resolved_connections_of(workload_config)
+        if recorded is None and principal.vouched_connections is not None:
+            source = f"session {principal.bound_session_id}"
+            recorded = connections_from_records(principal.vouched_connections)
+            _refuse_foreign_connections(session, principal, recorded, source)
+            _refuse_unknown_adapters(recorded, self._integration_adapters, source)
         if recorded is None:
             caller = await self._calling_session(principal)
             source = f"session {caller.id}"
@@ -1841,7 +2010,11 @@ class SessionService:
             ) from exc
         caller = await self._repository.get(caller_id)
         if caller is None:
-            raise ValueError(f"Session {caller_id} that launched this one no longer exists")
+            raise ValueError(
+                f"Session {caller_id} that launched this one is not on this Forge: it no "
+                "longer exists, or it runs on another Forge and was started before Forge "
+                "recorded its connections (restart it)"
+            )
         return caller
 
     async def _looked_up_connections(
@@ -1969,15 +2142,21 @@ class SessionService:
             integration_connections=tuple(resolved_connections),
             resource_config=resource_config or {},
             system_prompt=system_prompt,
-            initial_prompt=initial_prompt,
+            # Work in the session's durable log means its first turn ran: the first message
+            # was answered, or the conversation went on without it. Either way it is over.
+            initial_prompt=initial_prompt if session.last_work_at is None else "",
             initial_prompt_sender=initial_prompt_sender,
             workload_type=workload_type,
             # Contributors never see the credential bookkeeping: an otherwise
             # empty workload config must still read as empty to them.
             # Nor the record of the previous launch's facts: a contributor reports what
             # this launch establishes and never reads what an earlier one did.
-            workload_config=without_resolved_connections(
-                without_launch_facts(without_forge_mcp(workload_config))
+            workload_config=without_launch_spec(
+                without_initial_prompt(
+                    without_resolved_connections(
+                        without_launch_facts(without_forge_mcp(workload_config))
+                    )
+                )
             ),
             unit_members=await self._unit_member_contexts(session, principal),
         )
@@ -2206,6 +2385,46 @@ class SessionService:
             await self._broadcaster.publish_session_updated(stored)
         return stored
 
+    def check_mcp_servers(self, names: Iterable[str]) -> None:
+        """Refuse a new session that asks for an MCP server the catalogue does not have."""
+        catalogue_entries(names, self._mcp_server_provider)
+
+    def with_mcp_server_hosts(self, names: Iterable[str], workload_config: dict) -> dict:
+        """*workload_config* placed on a host that has every server in *names*.
+
+        Raises:
+            MCPServerHostError: when a server needs host tags this Forge cannot place by
+                (no compute pool) or the launch's own host selector cannot take.
+        """
+        servers = catalogue_servers(names, self._mcp_server_provider)
+        placed = with_server_host_tags(workload_config, servers)
+        if placed is not workload_config and self._execution_resolver is None:
+            needing = ", ".join(sorted(s.name for s in servers if s.host_tags))
+            raise MCPServerHostError(
+                f"MCP servers {needing} run only on tagged hosts, and this Forge has no "
+                "compute pool to place a session on one; take them out of its mcp_servers "
+                "catalogue or ask for them on a Forge whose hosts have them"
+            )
+        return placed
+
+    def require_host_placement(self, workload_config: dict) -> None:
+        """Refuse a machine selector on a Forge that has no machines to choose from.
+
+        Raises:
+            ExecutionSelectionError: for a malformed selector, or for one this Forge
+                would otherwise ignore.
+        """
+        try:
+            selector = requested_host_selector(workload_config)
+        except ValueError as exc:
+            raise ExecutionSelectionError(str(exc)) from exc
+        if not selector.tags or self._pod_manager.places_on_hosts:
+            return
+        raise HostPlacementError(
+            "This Forge has no registered machines, so it cannot place a session on one "
+            f"tagged {sorted(selector.tags)}; send the launch to a Forge that has them"
+        )
+
     def check_forge_mcp_grants(
         self,
         principal: Principal | None,
@@ -2360,13 +2579,16 @@ class SessionService:
 
     def _launch_spec_for(self, name: str | None):
         """The launch spec a start applies (as the launch-spec contributor resolves it)."""
+        if name:
+            return require_system_spec(self._launch_spec_provider, name)
         if self._launch_spec_provider is None:
             return None
-        if name:
-            spec = self._launch_spec_provider.get(name)
-            if spec is not None:
-                return spec
         return self._launch_spec_provider.get_default("session")
+
+    def require_launch_spec(self, name: str | None) -> None:
+        """Refuse a launch naming a spec this Forge does not define, before anything changes."""
+        if name:
+            require_system_spec(self._launch_spec_provider, name)
 
     @property
     def delivers_forge_session(self) -> bool:
@@ -2688,6 +2910,68 @@ class SessionService:
                     f"{target.platform.value}:{target.conversation_id}/{target.thread_id}: "
                     f"saving it failed ({type(exc).__name__}: {exc})",
                 )
+
+    async def resize_session(
+        self,
+        session_id: UUID,
+        request: ResizeRequest,
+        principal: Principal | None = None,
+    ) -> ResizeResult:
+        """Change a session's CPU and memory, in place while it runs.
+
+        A running session's pod is resized without a restart and the new size is kept on the
+        session, so a later start has it. A session that is not running has no pod: the size
+        is kept for its next start and the answer says ``stored``. A session between states
+        (starting, stopping) is refused: its pod is not there to change, or is going.
+
+        Raises :class:`ResizeRefusedError` and :class:`ResizeNotSupportedError` (see
+        ``volundr.domain.session_resize``): nothing is kept when the resize is refused.
+        """
+        session = await self._repository.get(session_id)
+        if session is None:
+            raise SessionNotFoundError(session_id)
+        await self._check_access(session, principal, "update")
+        validate_request(request)
+        if session.status is SessionStatus.RUNNING:
+            result = await self._pod_manager.resize(session, request)
+            kept = "The session keeps this size when it is started again"
+            message = f"{result.message}. {kept}" if result.message else kept
+            result = dataclasses.replace(result, message=message)
+        elif session.status in (
+            SessionStatus.CREATED,
+            SessionStatus.STOPPED,
+            SessionStatus.FAILED,
+        ):
+            kept_size = dict(session.workload_config.get(RESOURCE_CONFIG_KEY) or {})
+            for key, value in (("memory", request.memory), ("cpu", request.cpu)):
+                if value is not None:
+                    kept_size[key] = value
+            try:
+                await self._pod_manager.ensure_size(session, kept_size)
+            except (ExecutionCatalogError, ExecutionSelectionError) as exc:
+                raise ResizeRefusedError(str(exc)) from exc
+            result = ResizeResult(
+                state=ResizeState.STORED,
+                container=SESSION_CONTAINER,
+                requested={
+                    key: value
+                    for key, value in (("memory", request.memory), ("cpu", request.cpu))
+                    if value is not None
+                },
+                message="The session is not running: it has this size the next time it starts",
+            )
+        else:
+            raise SessionStateError(session_id, "resize", session.status)
+        # Read again: the pod's answer can take a while, and the session may have moved on.
+        current = await self._repository.get(session_id) or session
+        stored = dict(current.workload_config.get(RESOURCE_CONFIG_KEY) or {})
+        stored.update(result.requested)
+        await self._repository.update(
+            current.model_copy(
+                update={"workload_config": {**current.workload_config, RESOURCE_CONFIG_KEY: stored}}
+            )
+        )
+        return result
 
     async def stop_session(
         self,

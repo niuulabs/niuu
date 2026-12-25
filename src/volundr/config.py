@@ -60,12 +60,14 @@ from niuu.domain.presented_files import (
     PRESENTED_FILE_DEFAULT_MAX_BYTES,
     PRESENTED_FILE_DEFAULT_READ_CHUNK_BYTES,
 )
+from niuu.domain.session_program import SessionProgram
 from niuu.domain.tenancy import DEFAULT_PLATFORM_TENANT_ID
 from niuu.forge_mcp.models import ForgeMcpGrant
 from niuu.mesh.config import MeshSettings
 from personas.config import PersonaSourceConfig
 from skuld.tool_result_preview import PREVIEW_EDGE_LIMIT, PREVIEW_MAX_EDGE, PREVIEW_MIN_EDGE
 from volundr.compute.config import ComputeConfig
+from volundr.domain.compute import validate_tag
 from volundr.domain.launch_env import LaunchEnvRule
 from volundr.domain.mcp_hosts import normalize_internal_host_pattern
 from volundr.domain.model_gateway import MODEL_GATEWAY_TOKEN_ENV
@@ -513,7 +515,7 @@ class ResidentRuntimesConfig(BaseModel):
 
 
 class MCPServerEntry(BaseModel):
-    """Configuration for an available MCP server."""
+    """Configuration for an available MCP server, which sessions ask for by name."""
 
     name: str
     type: str = "stdio"
@@ -521,6 +523,91 @@ class MCPServerEntry(BaseModel):
     url: str | None = None
     args: list[str] = Field(default_factory=list)
     description: str = ""
+    program: SessionProgram | None = Field(
+        default=None,
+        description=(
+            "Pinned program the session installs when it starts and runs as this server's "
+            "command, instead of `command` or `url`. A session on a platform it has no "
+            "archive for does not start."
+        ),
+    )
+    env: dict[str, str] = Field(
+        default_factory=dict, description="Environment of the server's process; no secrets."
+    )
+    host_tags: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Tags the machine of a session with this server must carry, for a tool only some "
+            "of this Forge's hosts have (Blender on the host that has it installed). A session "
+            "that asks for the server is placed only on such a host; with none, or on a Forge "
+            "without a compute pool, it is refused. A launch spec cannot attach such a server."
+        ),
+    )
+    credential: str = Field(
+        default="",
+        description=(
+            "Name of the credential each session owner stores for this `url` (Settings → "
+            "Credentials), sent to it as a bearer token. A session whose owner has not stored "
+            "it does not start. The token is never in this config."
+        ),
+    )
+    credential_key: str = Field(
+        default="token", min_length=1, description="Field of `credential` that holds the token."
+    )
+    default_tools_approval_mode: Literal["auto", "prompt", "writes", "approve"] | None = Field(
+        default=None,
+        description="Codex's approval mode for the server's tools; unset keeps the harness's own.",
+    )
+    startup_timeout_sec: float | None = Field(
+        default=None,
+        gt=0,
+        description="How long the harness waits for the server to start; unset keeps its own.",
+    )
+    tool_timeout_sec: float | None = Field(
+        default=None,
+        gt=0,
+        description="How long the harness waits for one tool call; unset keeps its own.",
+    )
+    always_load: bool = Field(
+        default=False,
+        description=(
+            "Load every tool of this server up front in harnesses that otherwise fit MCP "
+            "tools into a prompt budget and drop the rest (Antigravity). Others ignore it."
+        ),
+    )
+    tools_when_capped: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The only tools of this server an agent with a cap on tool declarations gets "
+            "(Gemini takes 128 per request, Antigravity's built-ins included). Empty: all "
+            "of them. A name the server does not list fails the server. Others ignore it."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _program_is_the_command(self) -> "MCPServerEntry":
+        if self.program is not None and (self.command or self.url or self.type != "stdio"):
+            raise ValueError(
+                f"mcp_servers entry {self.name!r}: a program is the server's stdio command, so "
+                "leave out command, url and type"
+            )
+        return self
+
+    @field_validator("host_tags")
+    @classmethod
+    def _host_tags_are_tags(cls, value: list[str]) -> list[str]:
+        for tag in value:
+            validate_tag(tag)
+        return sorted(set(value))
+
+    @model_validator(mode="after")
+    def _credential_is_for_a_url(self) -> "MCPServerEntry":
+        if self.credential and not self.url:
+            raise ValueError(
+                f"mcp_servers entry {self.name!r}: credential is the token sent to a url; "
+                "set url or leave credential out"
+            )
+        return self
 
 
 def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -714,6 +801,32 @@ class EventPipelineConfig(BaseModel):
     postgres_buffer_size: int = Field(default=1, ge=1)
     rabbitmq: RabbitMQConfig = Field(default_factory=RabbitMQConfig)
     otel: OtelConfig = Field(default_factory=OtelConfig)
+
+
+class WorkspaceRetentionConfig(BaseModel):
+    """Delete the workspace volumes of sessions that ended long ago.
+
+    A session's workspace claim (and, with ``scratch_volume: workspace``, its
+    /tmp and caches) is kept when the session stops so it can be resumed. With
+    this on, a periodic sweep deletes the workspace of every session that has
+    been stopped, failed or archived for ``stopped_for_days``; a session
+    resumed after that starts with a fresh workspace. A workspace claim whose
+    session row no longer exists is deleted ``orphaned_for_days`` after it was
+    created. Off by default: deleting a workspace cannot be undone.
+    """
+
+    enabled: bool = Field(default=False)
+    stopped_for_days: float = Field(default=30, gt=0)
+    orphaned_for_days: float = Field(default=30, gt=0)
+    check_interval_seconds: int = Field(default=3600, ge=60)
+    max_deletions_per_sweep: int = Field(
+        default=25,
+        ge=1,
+        description=(
+            "Cap per sweep, so a backlog drains over several sweeps instead of "
+            "deleting hundreds of volumes at once."
+        ),
+    )
 
 
 class SessionLivenessConfig(BaseModel):
@@ -1556,8 +1669,13 @@ class PresentedFilesConfig(BaseModel):
     )
     max_bytes: int = Field(
         default=PRESENTED_FILE_DEFAULT_MAX_BYTES,
-        gt=0,
-        description="Largest durable copy accepted (matches Skuld's max_presented_file_bytes).",
+        ge=0,
+        description=(
+            "Largest durable copy accepted, or 0 for no limit (the default: the store's "
+            "free space and max_total_bytes bound what is kept). A copy over a cap set here "
+            "is refused with HTTP 413 naming this setting; keep it matching Skuld's "
+            "max_presented_file_bytes."
+        ),
     )
     read_chunk_bytes: int = Field(
         default=PRESENTED_FILE_DEFAULT_READ_CHUNK_BYTES,
@@ -2658,6 +2776,29 @@ def _default_integration_definitions() -> list[IntegrationDefinitionConfig]:
             key_probe={"url": "https://api.deepseek.com/models", "auth": "bearer"},
         ),
         IntegrationDefinitionConfig(
+            slug="antigravity",
+            name="Google Gemini (Antigravity)",
+            description="Sign in with your Google AI Pro or Ultra account for Gemini sessions",
+            integration_type="ai_provider",
+            model_vendor="google",
+            icon="google",
+            credential_schema={},
+            auth_type="browser_login",
+            credential_enrollment={
+                "method": "antigravity_login",
+                "credential_field": "antigravity-oauth-token",
+                "default_credential_name": "antigravity-credentials",
+            },
+            # agy reads its sign-in from this file when the host has no keyring. It
+            # refreshes the hour-long access token itself; the folder stays writable
+            # (logs, caches) while the mounted file may be read-only.
+            file_mounts={
+                "/home/skuld/.gemini/antigravity-cli/antigravity-oauth-token": (
+                    "antigravity-oauth-token"
+                ),
+            },
+        ),
+        IntegrationDefinitionConfig(
             slug="claude-code",
             name="Claude Code (subscription)",
             description="Connect your Claude subscription for Claude Code sessions",
@@ -3367,6 +3508,23 @@ class ObservatoryConfig(BaseModel):
     )
 
 
+class EventLogBlobsConfig(BaseModel):
+    """Out-of-row storage for long base64 runs in ``session_event_log`` payloads.
+
+    Screenshots and image reads arrive as base64 inside agent frames; a single CAD
+    turn reached 16 MB of JSON, and parsing that one insert took Postgres past its
+    memory limit. Runs at least ``min_chars`` long are stored once per session in
+    ``session_event_blobs`` and restored on read. Shorter runs stay inline: below a
+    few KiB the reference and the extra lookup cost about what they save.
+    """
+
+    min_chars: int = Field(
+        default=8192,
+        gt=0,
+        description="Shortest base64 run (characters) moved out of an event-log row.",
+    )
+
+
 class SessionUsageConfig(BaseModel):
     """Model metadata for status when the native stream omits its raw window.
 
@@ -3376,9 +3534,11 @@ class SessionUsageConfig(BaseModel):
 
     model_windows: dict[str, Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)]] = Field(
         default_factory=lambda: {
+            "claude-opus-5-6": 1_000_000,
             "claude-opus-5-5": 1_000_000,
             "claude-fable-5-2": 1_000_000,
             "claude-fable-5-1": 1_000_000,
+            "claude-sonnet-5-6": 1_000_000,
             "claude-sonnet-5-5": 1_000_000,
         },
         description="Positive context windows representable exactly by JSON number consumers",
@@ -3611,7 +3771,13 @@ class ProjectsConfig(BaseModel):
     """Storage adapters and bounded checkpoint limits; workflows live in agent skills."""
 
     enabled: bool = True
-    instance_id: str = ""
+    instance_id: str = Field(
+        default="",
+        description=(
+            "The name this Forge gives itself in project links; unique among the Forges "
+            "of a Guild. Empty: guild.instanceId, else server_public_host."
+        ),
+    )
     repository_adapter: str = (
         "volundr.adapters.outbound.postgres_projects.PostgresProjectRepository"
     )
@@ -3636,6 +3802,24 @@ class ProjectsConfig(BaseModel):
         description=(
             "Uses of a project's team integrations returned per page; older uses are "
             "paged with `before`, never dropped."
+        ),
+    )
+    team_refresh_after_seconds: float = Field(
+        default=15.0,
+        ge=0,
+        description=(
+            "How old a copied project team may be before a read copies it from the Guild "
+            "again. Bound by one project page making several team reads at once; 0 copies on "
+            "every read."
+        ),
+    )
+    team_guild_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            "How long one exchange with the Guild about a project's team may take. Publishing "
+            "waits for every other Forge to copy, so it is longer than one Forge's own "
+            "timeout; past it the change is kept and published on the next read."
         ),
     )
 
@@ -3753,6 +3937,52 @@ class Settings(BaseSettings):
         ge=2,
         description="Factor by which a `?tail=N` event-log window widens per step.",
     )
+    conversation_durable_fold_sessions: int = Field(
+        default=256,
+        gt=0,
+        description=(
+            "Running sessions whose incremental durable turn-count fold (the FAULT-C desync "
+            "check of the conversation read) is kept in memory. Bounded by Forge's memory; an "
+            "evicted session is folded again from its log on its next poll."
+        ),
+    )
+    conversation_durable_fold_max_pending: int = Field(
+        default=50_000,
+        gt=0,
+        description=(
+            "Raw frames the durable turn-count fold and the shallow conversation fold hold "
+            "while a session's log has no assistant conversation.turn row to settle on (a pure "
+            "raw-frame session), the same bound as the full durable rebuild. A hit keeps the "
+            "newest frames, leaves out the older unsettled turns, and is logged and counted on "
+            "ravn.cap.hits under this knob."
+        ),
+    )
+    conversation_shallow_sessions: int = Field(
+        default=16,
+        gt=0,
+        description=(
+            "Sessions whose shallow (elided) durable transcript is kept in memory. Bounded by "
+            "Forge's memory; an evicted session is folded again from its log on its next read."
+        ),
+    )
+    conversation_turn_page_size: int = Field(
+        default=50,
+        gt=0,
+        description=(
+            "Durable conversation.turn rows decoded at a time while a conversation is folded. "
+            "Each carries its turn's whole tool output, so this bounds what one page holds; "
+            "it never limits what is read."
+        ),
+    )
+    conversation_rebuild_concurrency: int = Field(
+        default=1,
+        gt=0,
+        description=(
+            "Durable conversation reads that decode the event log at the same time, across all "
+            "sessions. Bounded by Forge's memory: each holds its decoded frames, and after a "
+            "restart every session asks at once. Others wait their turn; none is refused."
+        ),
+    )
     server_host: str = Field(
         default="127.0.0.1",
         validation_alias=AliasChoices("server_host", "NIUU_SERVER_HOST"),
@@ -3848,11 +4078,13 @@ class Settings(BaseSettings):
     archive_store: ArchiveStoreConfig = Field(default_factory=ArchiveStoreConfig)
     event_pipeline: EventPipelineConfig = Field(default_factory=EventPipelineConfig)
     session_liveness: SessionLivenessConfig = Field(default_factory=SessionLivenessConfig)
+    workspace_retention: WorkspaceRetentionConfig = Field(default_factory=WorkspaceRetentionConfig)
     replay: ReplayConfig = Field(default_factory=ReplayConfig)
     sleipnir: SleipnirConfig = Field(default_factory=SleipnirConfig)
     push: PushNotificationConfig = Field(default_factory=PushNotificationConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     session_usage: SessionUsageConfig = Field(default_factory=SessionUsageConfig)
+    event_log_blobs: EventLogBlobsConfig = Field(default_factory=EventLogBlobsConfig)
     presented_files: PresentedFilesConfig = Field(default_factory=PresentedFilesConfig)
     artifacts: ArtifactsConfig = Field(default_factory=ArtifactsConfig)
     host_identity: HostIdentityConfig = Field(default_factory=HostIdentityConfig)

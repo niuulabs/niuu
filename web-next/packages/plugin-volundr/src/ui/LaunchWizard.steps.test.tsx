@@ -209,9 +209,7 @@ function makeForm(overrides: Partial<WizardForm> = {}): WizardForm {
     trackerIssue: null,
     selectedCredentials: [],
     selectedIntegrations: [],
-    mcpServers: [],
-    envVars: [],
-    setupScripts: [],
+    tools: [],
     definition: 'skuld-claude',
     model: 'sonnet-primary',
     cpu: '2',
@@ -237,8 +235,6 @@ describe('LaunchWizard step components', () => {
           form={makeForm({
             selectedCredentials: ['GITHUB_TOKEN'],
             selectedIntegrations: ['int-1'],
-            envVars: [{ key: 'LOG_LEVEL', value: 'debug' }],
-            setupScripts: ['pnpm install'],
             initialPrompt: 'Ship it',
           })}
           models={MODELS}
@@ -402,7 +398,7 @@ describe('LaunchWizard step components', () => {
     expect(screen.getByText('Pod will boot with empty /workspace')).toBeInTheDocument();
   });
 
-  it('handles runtime preset saving, yaml mode, and custom MCP configuration', async () => {
+  it('handles runtime preset saving and yaml mode', async () => {
     const update = vi.fn();
     const onApplyPreset = vi.fn();
     const onSavePreset = vi.fn(async () => {});
@@ -419,9 +415,16 @@ describe('LaunchWizard step components', () => {
         clusterResources={CLUSTER_RESOURCES}
         presets={[PRESET]}
         selectedPreset={PRESET}
-        availableMcpServers={[
-          { name: 'filesystem', type: 'stdio', command: 'uvx', args: ['mcp-filesystem'] },
+        toolServers={[
+          {
+            name: 'solidcraft',
+            type: 'stdio',
+            description: 'Parametric CAD',
+            version: '0.46.0',
+          },
         ]}
+        toolsError={null}
+        sessionTools={[]}
         sessionDefinitions={DEFINITIONS}
         targets={TARGETS}
         onApplyPreset={onApplyPreset}
@@ -449,35 +452,9 @@ describe('LaunchWizard step components', () => {
     });
 
     fireEvent.click(screen.getByText('show advanced'));
-    fireEvent.click(screen.getByText('add env var'));
-    fireEvent.click(screen.getByText('add script'));
-    expect(update).toHaveBeenCalledWith({ envVars: [{ key: '', value: '' }] });
-    expect(update).toHaveBeenCalledWith({ setupScripts: [''] });
-
-    fireEvent.click(screen.getByText('add custom server'));
-    fireEvent.change(screen.getByPlaceholderText('filesystem'), {
-      target: { value: 'local-files' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('uvx'), { target: { value: 'npx' } });
-    fireEvent.change(screen.getByPlaceholderText('mcp-filesystem /workspace'), {
-      target: { value: 'mcp-filesystem /workspace' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('KEY'), { target: { value: 'API_KEY' } });
-    fireEvent.change(screen.getByPlaceholderText('value'), { target: { value: 'secret' } });
-    fireEvent.click(screen.getByText('add'));
-    fireEvent.click(screen.getByText('add server'));
-
-    expect(update).toHaveBeenCalledWith({
-      mcpServers: [
-        {
-          name: 'local-files',
-          type: 'stdio',
-          command: 'npx',
-          args: ['mcp-filesystem', '/workspace'],
-          env: { API_KEY: 'secret' },
-        },
-      ],
-    });
+    expect(screen.queryByText('add env var')).not.toBeInTheDocument();
+    expect(screen.queryByText('add script')).not.toBeInTheDocument();
+    expect(screen.queryByText('add custom server')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByText('edit as yaml'));
     expect(update).toHaveBeenCalledWith(
@@ -501,7 +478,9 @@ describe('LaunchWizard step components', () => {
         clusterResources={null}
         presets={[]}
         selectedPreset={null}
-        availableMcpServers={[]}
+        toolServers={[]}
+        toolsError={null}
+        sessionTools={[]}
         sessionDefinitions={DEFINITIONS}
         targets={[]}
         onApplyPreset={vi.fn()}
@@ -527,7 +506,9 @@ describe('LaunchWizard step components', () => {
         clusterResources={null}
         presets={[]}
         selectedPreset={null}
-        availableMcpServers={[]}
+        toolServers={[]}
+        toolsError={null}
+        sessionTools={[]}
         sessionDefinitions={DEFINITIONS}
         targets={[]}
         onApplyPreset={vi.fn()}
@@ -555,7 +536,9 @@ describe('LaunchWizard step components', () => {
         clusterResources={null}
         presets={[]}
         selectedPreset={null}
-        availableMcpServers={[]}
+        toolServers={[]}
+        toolsError={null}
+        sessionTools={[]}
         sessionDefinitions={DEFINITIONS}
         targets={TARGETS}
         onApplyPreset={vi.fn()}
@@ -585,9 +568,6 @@ describe('LaunchWizard step components', () => {
           workspaceId: 'ws-1',
           selectedCredentials: ['GITHUB_TOKEN'],
           selectedIntegrations: ['int-1'],
-          mcpServers: [{ name: 'existing-mcp', type: 'stdio', command: 'uvx', args: ['server'] }],
-          envVars: [{ key: 'LOG_LEVEL', value: 'debug' }],
-          setupScripts: ['pnpm install'],
         })}
         update={update}
         models={MODELS}
@@ -597,9 +577,16 @@ describe('LaunchWizard step components', () => {
         clusterResources={CLUSTER_RESOURCES}
         presets={[PRESET]}
         selectedPreset={null}
-        availableMcpServers={[
-          { name: 'filesystem', type: 'stdio', command: 'uvx', args: ['mcp-filesystem'] },
+        toolServers={[
+          {
+            name: 'solidcraft',
+            type: 'stdio',
+            description: 'Parametric CAD',
+            version: '0.46.0',
+          },
         ]}
+        toolsError={null}
+        sessionTools={[]}
         sessionDefinitions={DEFINITIONS}
         targets={TARGETS}
         onApplyPreset={vi.fn()}
@@ -614,13 +601,8 @@ describe('LaunchWizard step components', () => {
     fireEvent.change(screen.getByPlaceholderText('0'), { target: { value: '1' } });
 
     fireEvent.click(screen.getByText('show advanced'));
-    fireEvent.click(screen.getByText('filesystem'));
-    fireEvent.click(screen.getAllByText('remove')[0]!);
-    fireEvent.change(screen.getByDisplayValue('LOG_LEVEL'), { target: { value: 'API_KEY' } });
-    fireEvent.change(screen.getByDisplayValue('debug'), { target: { value: 'secret' } });
-    fireEvent.click(screen.getAllByText('remove')[1]!);
-    fireEvent.change(screen.getByDisplayValue('pnpm install'), { target: { value: 'pnpm test' } });
-    fireEvent.click(screen.getAllByText('remove')[2]!);
+    fireEvent.click(screen.getByLabelText('solidcraft'));
+    expect(screen.getByText('Parametric CAD · 0.46.0')).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText('GITHUB_TOKEN'));
     fireEvent.click(screen.getByText('Github App · prod-github'));
 
@@ -629,18 +611,7 @@ describe('LaunchWizard step components', () => {
     expect(update).toHaveBeenCalledWith({ cpu: '3' });
     expect(update).toHaveBeenCalledWith({ mem: '12Gi' });
     expect(update).toHaveBeenCalledWith({ gpu: '1' });
-    expect(update).toHaveBeenCalledWith({
-      mcpServers: [
-        { name: 'existing-mcp', type: 'stdio', command: 'uvx', args: ['server'] },
-        { name: 'filesystem', type: 'stdio', command: 'uvx', args: ['mcp-filesystem'] },
-      ],
-    });
-    expect(update).toHaveBeenCalledWith({ mcpServers: [] });
-    expect(update).toHaveBeenCalledWith({ envVars: [{ key: 'API_KEY', value: 'debug' }] });
-    expect(update).toHaveBeenCalledWith({ envVars: [{ key: 'LOG_LEVEL', value: 'secret' }] });
-    expect(update).toHaveBeenCalledWith({ envVars: [] });
-    expect(update).toHaveBeenCalledWith({ setupScripts: ['pnpm test'] });
-    expect(update).toHaveBeenCalledWith({ setupScripts: [] });
+    expect(update).toHaveBeenCalledWith({ tools: ['solidcraft'] });
     expect(update).toHaveBeenCalledWith({ selectedCredentials: [] });
     expect(update).toHaveBeenCalledWith({ selectedIntegrations: [] });
   });
@@ -659,7 +630,9 @@ describe('LaunchWizard step components', () => {
         clusterResources={CLUSTER_RESOURCES}
         presets={[]}
         selectedPreset={null}
-        availableMcpServers={[]}
+        toolServers={[]}
+        toolsError={null}
+        sessionTools={[]}
         sessionDefinitions={DEFINITIONS}
         targets={TARGETS}
         onApplyPreset={vi.fn()}
@@ -677,36 +650,22 @@ describe('LaunchWizard step components', () => {
     expect(update).toHaveBeenCalledWith({ selectedIntegrations: ['int-1'] });
   });
 
-  it('keeps custom MCP env empty when the key is blank', () => {
-    const update = vi.fn();
-
+  it.each([
+    ['system', 1],
+    ['user', 0],
+  ] as const)('lists a %s spec’s own MCP server %i time(s) in the review', (scope, times) => {
     render(
-      <RuntimeStep
+      <ConfirmStep
         form={makeForm()}
-        update={update}
-        models={MODELS}
-        workspaces={WORKSPACES}
-        credentials={[]}
+        models={{}}
         integrations={[]}
-        clusterResources={CLUSTER_RESOURCES}
-        presets={[]}
-        selectedPreset={null}
-        availableMcpServers={[]}
-        sessionDefinitions={DEFINITIONS}
-        targets={TARGETS}
-        onApplyPreset={vi.fn()}
-        onSavePreset={vi.fn(async () => {})}
+        sessionDefinitions={[]}
+        targets={[]}
+        selectedSpec={{ ...PRESET, scope, mcpServers: [{ name: 'from-spec', type: 'stdio' }] }}
       />,
     );
 
-    fireEvent.click(screen.getByText('show advanced'));
-    fireEvent.click(screen.getByText('add custom server'));
-    fireEvent.change(screen.getByPlaceholderText('filesystem'), {
-      target: { value: 'blank-env-test' },
-    });
-    fireEvent.click(screen.getByText('add'));
-
-    expect(screen.queryByRole('button', { name: 'remove' })).not.toBeInTheDocument();
+    expect(screen.queryAllByText('from-spec')).toHaveLength(times);
   });
 
   it('includes selected MCP integrations in the launch review', () => {
@@ -781,7 +740,9 @@ describe('LaunchWizard step components', () => {
         clusterResources={CLUSTER_RESOURCES}
         presets={[]}
         selectedPreset={null}
-        availableMcpServers={[]}
+        toolServers={[]}
+        toolsError={null}
+        sessionTools={[]}
         sessionDefinitions={DEFINITIONS}
         targets={TARGETS}
         onApplyPreset={vi.fn()}
@@ -789,7 +750,6 @@ describe('LaunchWizard step components', () => {
       />,
     );
 
-    fireEvent.click(screen.getByText('show advanced'));
     fireEvent.click(screen.getByText('form view'));
 
     await waitFor(() =>
@@ -808,9 +768,9 @@ describe('LaunchWizard step components', () => {
     );
   });
 
-  it('covers runtime fallback branches for empty presets, plain inputs, http MCP, and YAML errors', async () => {
+  it('covers runtime fallback branches for empty presets, plain inputs, and YAML errors', async () => {
     const update = vi.fn();
-    const { rerender } = render(
+    render(
       <RuntimeStep
         form={makeForm({
           model: '',
@@ -825,7 +785,9 @@ describe('LaunchWizard step components', () => {
         clusterResources={null}
         presets={[]}
         selectedPreset={null}
-        availableMcpServers={[]}
+        toolServers={[]}
+        toolsError={null}
+        sessionTools={[]}
         sessionDefinitions={[
           {
             key: 'skuld-custom',
@@ -847,55 +809,12 @@ describe('LaunchWizard step components', () => {
     expect(screen.queryByTestId('workspace-select')).not.toBeInTheDocument();
     expect(screen.queryByTestId('forge-target-select')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByText('show advanced'));
     fireEvent.click(screen.getByText('form view'));
     await waitFor(() =>
       expect(
         screen.getByText(/unexpected end of the stream within a flow collection/i),
       ).toBeInTheDocument(),
     );
-
-    rerender(
-      <RuntimeStep
-        form={makeForm({ model: '' })}
-        update={update}
-        models={{}}
-        workspaces={[]}
-        credentials={[]}
-        integrations={[]}
-        clusterResources={null}
-        presets={[]}
-        selectedPreset={null}
-        availableMcpServers={[]}
-        sessionDefinitions={[
-          {
-            key: 'skuld-custom',
-            displayName: 'Custom',
-            description: 'custom runtime',
-            labels: [],
-            defaultModel: '',
-            compatibleProviders: [],
-          },
-        ]}
-        targets={[]}
-        onApplyPreset={vi.fn()}
-        onSavePreset={vi.fn(async () => {})}
-      />,
-    );
-
-    fireEvent.click(screen.getByText('add custom server'));
-    fireEvent.change(screen.getByDisplayValue('stdio'), { target: { value: 'http' } });
-    fireEvent.change(screen.getByPlaceholderText('filesystem'), {
-      target: { value: 'http-files' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('http://localhost:3000/sse'), {
-      target: { value: 'https://mcp.example.test/http' },
-    });
-    fireEvent.click(screen.getByText('add server'));
-
-    expect(update).toHaveBeenCalledWith({
-      mcpServers: [{ name: 'http-files', type: 'http', url: 'https://mcp.example.test/http' }],
-    });
   });
 });
 

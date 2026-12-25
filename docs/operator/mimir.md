@@ -321,7 +321,18 @@ provisioned systems and never start one.
 never an empty result. A provisioning that failed is a **502** naming the cause and the
 remedy. A not-configured org stays a 503 without `Retry-After`. Each outcome is counted
 on `mimir.memory.provisioning` (attribute `outcome`: `started`, `preparing`, `ready`,
-`failed`) and on `GET /health` under `memory.provisioning`.
+`failed`, `upgraded`) and on `GET /health` under `memory.provisioning`.
+
+**Upgrades.** When the gateway starts it sets every memory system it provisioned on
+Kubernetes to its configured `chart_versions.gbrain`, `images.gbrain`, chart source and
+values (`memory_values`, `gbrain_config`, `storage_class`, `cluster`). Those releases are
+the gateway's: a hand edit to their chart version, source or values is replaced, so
+change them in the gateway's configuration. A release suspended in Flux (`flux suspend
+helmrelease`) is left alone and logged; resume it and restart the gateway. While Flux
+upgrades a brain its org gets the 503 with `Retry-After`. If the upgrade cannot be asked
+for (Kubernetes refuses or is unreachable) the gateway does not start. A rolled-back
+gateway configuration downgrades the brains the same way. On this computer a brain runs
+the installed `gbrain_command`, so there is nothing to upgrade.
 
 **The registry is the deployment itself**, not a table. On Kubernetes each org's
 gbrain is a HelmRelease `memory-<16 hex of sha256(tenant)>` labelled
@@ -348,8 +359,8 @@ failed with its directory; remove the directory to provision again.
 In the chart: `config.memory.provisioning` (`enabled`, `namespace`, `sourceName`,
 `sourceNamespace`, `chartVersion`, `image`, `cluster`, `storageClass`, `values`,
 `gbrainConfig`, `retryAfterSeconds`, `backend`). It renders the Flux target, a Role and
-RoleBinding in `namespace` (HelmReleases get/list/create, Secrets get/create, Services
-get) and mounts the pod's ServiceAccount token, and lets `systems` be empty. The
+RoleBinding in `namespace` (HelmReleases get/list/create/patch, Secrets get/create,
+Services get) and mounts the pod's ServiceAccount token, and lets `systems` be empty. The
 namespace must exist, be reconciled by Flux's helm-controller, and be reachable from
 the gateway's pods; keep it for brains only, since the Role cannot name per-org
 Secrets.

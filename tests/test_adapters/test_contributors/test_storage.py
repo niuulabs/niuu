@@ -234,3 +234,48 @@ class TestAUnitMemberWorksInItsUnitsWorkspace:
         )
 
         storage.archive_session_workspace.assert_not_awaited()
+
+
+class TestScratchVolume:
+    @staticmethod
+    def _storage():
+        storage = AsyncMock()
+        storage.create_session_workspace.return_value = PVCRef(name="ws-pvc")
+        storage.provision_user_storage.return_value = PVCRef(name="home-pvc")
+        storage.get_workspace_by_session.return_value = None
+        return storage
+
+    async def test_home_scratch_is_the_default(self, session):
+        c = StorageContributor(storage=self._storage())
+        values = (await c.contribute(session, SessionContext())).values
+        assert values["homeVolume"]["persistentTmp"] is True
+        assert "scratch" not in values["persistence"]
+
+    async def test_workspace_scratch_moves_tmp_off_the_home(self, session):
+        c = StorageContributor(storage=self._storage(), scratch_volume="workspace")
+        values = (await c.contribute(session, SessionContext())).values
+        assert values["homeVolume"]["persistentTmp"] is False
+        assert values["persistence"] == {
+            "existingClaim": "ws-pvc",
+            "mountPath": values["persistence"]["mountPath"],
+            "scratch": True,
+        }
+
+    async def test_no_persistent_tmp_places_no_scratch(self, session):
+        c = StorageContributor(
+            storage=self._storage(), scratch_volume="workspace", persistent_tmp=False
+        )
+        values = (await c.contribute(session, SessionContext())).values
+        assert values["homeVolume"]["persistentTmp"] is False
+        assert "scratch" not in values["persistence"]
+
+    async def test_workspace_scratch_without_a_workspace_claim_fails(self, session):
+        storage = self._storage()
+        storage.create_session_workspace.return_value = None
+        c = StorageContributor(storage=storage, scratch_volume="workspace")
+        with pytest.raises(RuntimeError, match="no workspace claim"):
+            await c.contribute(session, SessionContext())
+
+    def test_unknown_scratch_volume_is_refused(self):
+        with pytest.raises(ValueError, match="scratch_volume"):
+            StorageContributor(scratch_volume="nfs")

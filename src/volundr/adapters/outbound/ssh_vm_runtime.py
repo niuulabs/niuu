@@ -15,13 +15,17 @@ import os
 import pwd  # noqa: F401 - compatibility for tests patching the shared module
 import re
 import shlex
+import shutil
 import tempfile
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 from uuid import UUID
 
 import httpx
 
+from niuu.cap_telemetry import record_cap_hit
 from niuu.domain.services.forge_session_token import IssuedForgeSessionToken
+from niuu.domain.session_program import PROGRAM_CACHE
 from niuu.observability import get_observability
 from niuu.ports.session_proxy import SessionProxyTarget
 from volundr.adapters.outbound import vm_slot_supervisor
@@ -76,7 +80,14 @@ from volundr.domain.guest_credentials import GuestCredentialDelivery, GuestCrede
 from volundr.domain.models import Session, SessionSpec
 from volundr.domain.services.host_access_key import HostAccessKey
 from volundr.domain.session_runtimes import SessionRuntimeKind
-from volundr.domain.vm_runtime import SlotLimits, StartupStepReport, VmRuntime
+from volundr.domain.vm_runtime import (
+    ARCHIVE_SPACE_KNOB,
+    ArchiveSpaceError,
+    SlotLimits,
+    StartupStepReport,
+    VmRuntime,
+    archive_space_error,
+)
 from volundr.domain.workflow_session import workflow_session_environment
 
 # cloud-init's SSH module deletes/recreates keys at /etc/ssh/ssh_host_*.
@@ -86,6 +97,9 @@ _LAUNCH = SESSION_LAUNCH
 #: The guest's local DNS stub (systemd-resolved on 127.0.0.53): never a preview.
 VM_GUEST_RESOLVER_PORT = 53
 _REMOTE_DATA = SESSION_DATA
+#: What a session archive leaves out unless its runtime is told otherwise: Codex's launch
+#: wrappers, and installed programs, which Skuld fetches again by digest.
+_DISPOSABLE = ("home/.codex/tmp", f"home/{PROGRAM_CACHE}")
 _SECRETS = SESSION_SECRETS + "/"
 # Pod volumes Kubernetes would keep in memory: guest tmpfs, gone on reboot and
 # recreated on every start.
@@ -644,7 +658,7 @@ class SshContainerVmRuntime(BrokeredCredentialPodManager, VmRuntime):
         self._data.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._archive_excludes = tuple(
             str(PurePosixPath(p))
-            for p in (archive_excludes if archive_excludes is not None else ("home/.codex/tmp",))
+            for p in (archive_excludes if archive_excludes is not None else _DISPOSABLE)
         )
         if any(
             p == "."
@@ -1891,11 +1905,11 @@ class SshContainerVmRuntime(BrokeredCredentialPodManager, VmRuntime):
         if self._credential_delivery is not None:
             await self._credential_delivery.stop(lease, bootstrap)
         # Exit 42: cancelled before storage restore; retain any previous local archive.
-        if exit_code != 42:
+        if exit_code != 42 and not lease.discard:
             await self._archive_data(lease, bootstrap)
         if layout is not None:
-            # Archived: the slot's user, directories, namespaces and cgroup go,
-            # and the supervisor fails unless nothing of them is left.
+            # Archived, or its session is deleted: the slot's user, directories, namespaces
+            # and cgroup go, and the supervisor fails unless nothing of them is left.
             if isinstance(layout, SlotLayout):
                 await self._report_slot_limits(lease, bootstrap, layout)
             await self._supervise(lease, bootstrap, layout, "down")
@@ -1903,6 +1917,11 @@ class SshContainerVmRuntime(BrokeredCredentialPodManager, VmRuntime):
         for member in (self._launch(bootstrap) or {}).get("members") or []:
             await self._close_tunnel(f"{key}-m{member['port']}")
         await self._close_tunnel(key)
+
+    async def delete_preserved(self, session_id: UUID) -> None:
+        directory = self._data / str(session_id)
+        if directory.exists():
+            await asyncio.to_thread(shutil.rmtree, directory)
 
     async def _audit_slot(
         self, lease: AllocationRef, bootstrap: MachineBootstrap, program: str, slot: int
@@ -1954,34 +1973,74 @@ class SshContainerVmRuntime(BrokeredCredentialPodManager, VmRuntime):
         layout = self._layout(lease)
         directory = self._data / str(lease.session_id)
         directory.mkdir(mode=0o700, exist_ok=True, parents=True)
+        needed = await self._archive_size(lease, bootstrap, layout)
+        if needed is not None:
+            usage = os.statvfs(directory)
+            free = usage.f_bavail * usage.f_frsize
+            if needed > free:
+                raise self._no_space(lease, free=free, needed=needed, measured=True)
         fd, temporary = tempfile.mkstemp(prefix="session-", suffix=".tar", dir=directory)
         try:
             with os.fdopen(fd, "wb") as dest:
-                await self._guest_access.execute(
-                    lease,
-                    bootstrap,
-                    shlex.join(
-                        [
-                            "sudo",
-                            "-n",
-                            "tar",
-                            "--one-file-system",
-                            "--exclude=./.allocation",
-                            *[f"--exclude=./{p}" for p in self._archive_excludes],
-                            "-C",
-                            layout.session_data if layout else _REMOTE_DATA,
-                            "-cf",
-                            "-",
-                            ".",
-                        ]
-                    ),
-                    stdout=dest,
-                )
-                dest.flush()
-                os.fsync(dest.fileno())
+                try:
+                    await self._write_archive(lease, bootstrap, layout, dest)
+                    dest.flush()
+                    os.fsync(dest.fileno())
+                except Exception as exc:
+                    # The SSH client writes the archive straight into the file: a full
+                    # volume reads as the guest command failing. Say which it was.
+                    if os.statvfs(directory).f_bavail == 0:
+                        written = os.fstat(dest.fileno()).st_size
+                        raise self._no_space(lease, free=0, needed=written, measured=False) from exc
+                    raise
             os.replace(temporary, directory / "session.tar")
         finally:
             Path(temporary).unlink(missing_ok=True)
+
+    def _no_space(
+        self, lease: SlotLease, *, free: int, needed: int, measured: bool
+    ) -> ArchiveSpaceError:
+        """The archive does not fit on Forge's volume: an error, counted as a cap hit."""
+        error = archive_space_error(
+            session_id=lease.session_id,
+            directory=str(self._data),
+            free=free,
+            needed=needed,
+            measured=measured,
+        )
+        record_cap_hit(ARCHIVE_SPACE_KNOB, str(error))
+        return error
+
+    async def _archive_size(
+        self, lease: SlotLease, bootstrap: MachineBootstrap, layout
+    ) -> int | None:
+        """At least how many bytes the archive takes, when the runtime can tell beforehand."""
+        return None
+
+    async def _write_archive(
+        self, lease: SlotLease, bootstrap: MachineBootstrap, layout, dest: BinaryIO
+    ) -> None:
+        """Stream the session's storage on the guest, as a tar archive, into ``dest``."""
+        await self._guest_access.execute(
+            lease,
+            bootstrap,
+            shlex.join(
+                [
+                    "sudo",
+                    "-n",
+                    "tar",
+                    "--one-file-system",
+                    "--exclude=./.allocation",
+                    *[f"--exclude=./{p}" for p in self._archive_excludes],
+                    "-C",
+                    layout.session_data if layout else _REMOTE_DATA,
+                    "-cf",
+                    "-",
+                    ".",
+                ]
+            ),
+            stdout=dest,
+        )
 
     async def _close_tunnel(self, key: str) -> None:
         await self._guest_access.close_tunnel(key)

@@ -25,6 +25,14 @@ from tests.conftest import (
     MockPodManager,
     make_session_participant_service,
 )
+from tests.support.node_scope import (
+    NO_TAG_SELECTORS,
+    NODE_MEMBERSHIP,
+    NODE_REQUESTS,
+    OTHER_INSTANCE,
+    OTHER_INSTANCE_DETAIL,
+    TAG_SELECTORS,
+)
 from volundr.adapters.inbound.rest import (
     SessionCreate,
     SessionResponse,
@@ -209,6 +217,20 @@ class TestSessionResponse:
         assert response.tokens_used == 1000
         assert response.pod_name == "volundr-abc123"
         assert session.created_at.isoformat() in response.created_at
+        assert response.session_definition is None
+
+    def test_from_session_names_the_definition_without_a_model(self):
+        """A session launched without a model still says which runtime it runs."""
+        session = Session(
+            name="interactive",
+            model="",
+            source=GitSource(repo="", branch="main"),
+            session_definition="skuldClaudeInteractive",
+        )
+        response = SessionResponse.from_session(session, people_count=1)
+        assert response.model == ""
+        assert response.session_definition == "skuldClaudeInteractive"
+        assert response.model_dump()["session_definition"] == "skuldClaudeInteractive"
 
     def test_from_session_carries_the_launch_stages(self):
         """The stages of the latest launch ride on the session, as JSON."""
@@ -1194,6 +1216,178 @@ class TestSessionMessages:
 
         assert response.status_code == 409
         assert "not delivered" in str(response.json()).lower()
+
+    def test_send_message_dials_the_broker_target_not_forges_own_session_route(
+        self,
+        client: TestClient,
+        repository: InMemorySessionRepository,
+        pod_manager: MockPodManager,
+    ) -> None:
+        """A VM or registered-host session's chat endpoint is Forge's own public /s route.
+
+        Forge's edge admits no session-bound credential there, so a message from another
+        session dialled through it was refused with 403. The message goes to the broker
+        target, as the session proxy and the room route reach it, stamped as the owner.
+        """
+        from niuu.ports.session_proxy import SessionProxyTarget
+        from niuu.room_access import ROOM_ROLE_HEADER
+
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        class _Ws:
+            async def send(self, payload: str) -> None:
+                return None
+
+            async def recv(self) -> str:
+                raise TimeoutError
+
+        def _connect(url: str, **kwargs: object):
+            calls.append((url, kwargs))
+
+            class _Ctx:
+                async def __aenter__(self) -> _Ws:
+                    return _Ws()
+
+                async def __aexit__(self, exc_type, exc, tb) -> bool:
+                    return False
+
+            return _Ctx()
+
+        session = Session(
+            id=uuid4(),
+            name="host-session",
+            model="claude-sonnet-4",
+            source=GitSource(repo="https://github.com/org/repo", branch="main"),
+            status=SessionStatus.RUNNING,
+            chat_endpoint="wss://forge-hosts.example/s/host-session/session",
+        )
+        asyncio.run(repository.create(session))
+        pod_manager.broker_target = AsyncMock(  # type: ignore[method-assign]
+            return_value=SessionProxyTarget(
+                service_url="http://broker.slot-1.internal:8080",
+                connect_host="127.0.0.1",
+                connect_port=41001,
+            )
+        )
+
+        with (
+            patch("websockets.asyncio.client.connect", new=_connect),
+            patch(
+                "volundr.adapters.inbound.rest.extract_principal",
+                new=AsyncMock(
+                    return_value=Principal(
+                        user_id="dev-user", email="dev@example.com", tenant_id="default", roles=[]
+                    )
+                ),
+            ),
+        ):
+            response = client.post(
+                f"/api/v1/forge/sessions/{session.id}/messages",
+                json={"content": "hello host"},
+                headers={"Authorization": "Bearer caller-jwt"},
+            )
+
+        assert response.status_code == 202
+        assert calls == [
+            (
+                "ws://broker.slot-1.internal:8080/session"
+                "?history=recent&history_protocol=2&history_delivery=none",
+                {
+                    "open_timeout": 10,
+                    "host": "127.0.0.1",
+                    "port": 41001,
+                    "proxy": None,
+                    "additional_headers": {
+                        "Authorization": "Bearer caller-jwt",
+                        ROOM_ROLE_HEADER: "owner",
+                    },
+                },
+            )
+        ]
+
+    def test_send_message_unready_broker_target_reconciles_and_returns_409(
+        self,
+        client: TestClient,
+        repository: InMemorySessionRepository,
+        pod_manager: MockPodManager,
+    ) -> None:
+        """A broker target that is not ready is an unreachable session, never a send."""
+        session = Session(
+            id=uuid4(),
+            name="unready-host-session",
+            model="claude-sonnet-4",
+            source=GitSource(repo="https://github.com/org/repo", branch="main"),
+            status=SessionStatus.RUNNING,
+            chat_endpoint="wss://forge-hosts.example/s/unready-host-session/session",
+        )
+        asyncio.run(repository.create(session))
+        pod_manager.broker_target = AsyncMock(  # type: ignore[method-assign]
+            side_effect=ValueError("no ready VM broker")
+        )
+
+        with patch(
+            "volundr.adapters.inbound.rest.extract_principal",
+            new=AsyncMock(
+                return_value=Principal(
+                    user_id="dev-user", email="dev@example.com", tenant_id="default", roles=[]
+                )
+            ),
+        ):
+            response = client.post(
+                f"/api/v1/forge/sessions/{session.id}/messages",
+                json={"content": "anybody home?"},
+            )
+
+        assert response.status_code == 409
+        assert "no ready VM broker" in response.json()["detail"]
+
+    def test_send_message_refused_broker_socket_is_502_not_unreachable(
+        self,
+        client: TestClient,
+        repository: InMemorySessionRepository,
+        pod_manager: MockPodManager,
+    ) -> None:
+        """A broker that answers 403 is live: no reconcile, and no 'no longer reachable'."""
+        from websockets.datastructures import Headers
+        from websockets.exceptions import InvalidStatus
+        from websockets.http11 import Response as WsResponse
+
+        def _refused(url: str, **kwargs: object):
+            raise InvalidStatus(WsResponse(403, "Forbidden", Headers()))
+
+        session = Session(
+            id=uuid4(),
+            name="refusing-session",
+            model="claude-sonnet-4",
+            source=GitSource(repo="https://github.com/org/repo", branch="main"),
+            status=SessionStatus.RUNNING,
+            chat_endpoint="ws://localhost:8080/s/refusing-session/session",
+        )
+        asyncio.run(repository.create(session))
+        reconcile = AsyncMock()
+
+        with (
+            patch("websockets.asyncio.client.connect", new=_refused),
+            patch(
+                "volundr.adapters.inbound.rest.extract_principal",
+                new=AsyncMock(
+                    return_value=Principal(
+                        user_id="dev-user", email="dev@example.com", tenant_id="default", roles=[]
+                    )
+                ),
+            ),
+            patch("volundr.domain.services.forge.ForgeService.reconcile_session", new=reconcile),
+        ):
+            response = client.post(
+                f"/api/v1/forge/sessions/{session.id}/messages",
+                json={"content": "hello?"},
+            )
+
+        assert response.status_code == 502
+        detail = response.json()["detail"]
+        assert "refused the connection with HTTP 403" in detail
+        assert "no longer reachable" not in detail
+        reconcile.assert_not_awaited()
 
     @staticmethod
     def _ack_connect(ack_frame: dict | None):
@@ -2590,6 +2784,70 @@ class TestNodeInstanceFields:
             "guild.instanceId, guild.instanceName and guild.instanceSlug from the Guild's "
             "registry (GET /api/v1/niuu/targets/volundr)."
         )
+
+
+class TestLaunchingOnANode:
+    """A node takes the launch its own UI sends and never drops a selector it was given."""
+
+    @pytest.mark.parametrize("request_name", ["start_session", "start_session_without_a_host"])
+    def test_it_takes_the_session_its_own_ui_sends(
+        self, service: SessionService, stats_service: StatsService, request_name: str
+    ):
+        with _node_client(service, stats_service, NODE_MEMBERSHIP) as client:
+            response = client.post("/api/v1/forge/sessions", json=NODE_REQUESTS[request_name])
+
+        assert response.status_code == 201, response.text
+        assert response.json()["instance_id"] == NODE_REQUESTS["instance"]["id"]
+
+    @pytest.mark.parametrize("field", ["instance_id", "instanceId"])
+    def test_it_refuses_a_session_for_an_instance_that_is_not_itself(
+        self,
+        service: SessionService,
+        stats_service: StatsService,
+        pod_manager: MockPodManager,
+        field: str,
+    ):
+        body = {**NODE_REQUESTS["start_session_without_a_host"]}
+        del body["instance_id"]
+        body[field] = OTHER_INSTANCE
+        with _node_client(service, stats_service, NODE_MEMBERSHIP) as client:
+            refused = client.post("/api/v1/forge/sessions", json=body)
+        with _node_client(service, stats_service, None) as client:
+            unjoined = client.post("/api/v1/forge/sessions", json=body)
+            listed = client.get("/api/v1/forge/sessions").json()
+
+        assert (refused.status_code, refused.json()["detail"]) == (404, OTHER_INSTANCE_DETAIL)
+        assert unjoined.status_code == 404
+        assert "not joined to a Guild" in unjoined.json()["detail"]
+        assert listed == []
+        assert pod_manager.start_calls == []
+
+    @pytest.mark.parametrize("selector", TAG_SELECTORS)
+    def test_it_refuses_tags_it_cannot_match_and_says_where_they_go(
+        self,
+        service: SessionService,
+        stats_service: StatsService,
+        pod_manager: MockPodManager,
+        selector: dict,
+    ):
+        body = {**NODE_REQUESTS["start_session_without_a_host"], **selector}
+        with _node_client(service, stats_service, NODE_MEMBERSHIP) as client:
+            refused = client.post("/api/v1/forge/sessions", json=body)
+
+        assert refused.status_code == 422
+        assert "Send it to the Guild at https://guild.example" in refused.json()["detail"]
+        assert "workload_config.host_selector" in refused.json()["detail"]
+        assert pod_manager.start_calls == []
+
+    @pytest.mark.parametrize("selector", NO_TAG_SELECTORS)
+    def test_naming_no_tags_and_no_host_selects_nothing(
+        self, service: SessionService, stats_service: StatsService, selector: dict
+    ):
+        body = {**NODE_REQUESTS["start_session"], "instance_id": "", **selector}
+        with _node_client(service, stats_service, NODE_MEMBERSHIP) as client:
+            response = client.post("/api/v1/forge/sessions", json=body)
+
+        assert response.status_code == 201, response.text
 
 
 class TestListRepos:

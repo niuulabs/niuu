@@ -150,10 +150,12 @@ class WebhookNotificationAdapter(NotificationChannel):
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         min_urgency: str = "low",
         headers: dict[str, str] | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
         self._url = url
         self._secret = secret
-        self._client = httpx.AsyncClient(timeout=timeout)
+        # A caller that builds many channels shares one client and closes it itself.
+        self._client = client or httpx.AsyncClient(timeout=timeout)
         self._min_urgency = NotificationUrgency(min_urgency)
         self._extra_headers = dict(headers or {})
 

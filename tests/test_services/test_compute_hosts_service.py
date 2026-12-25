@@ -24,7 +24,15 @@ from tests.compute_host_fakes import (
     make_host,
     other_host_key,
 )
-from volundr.domain.compute import ComputeSlot, SlotState
+from volundr.domain.compute import (
+    ComputeLease,
+    ComputeSlot,
+    HostSelector,
+    LeaseState,
+    Machine,
+    MachineState,
+    SlotState,
+)
 from volundr.domain.compute_hosts import LINUX_ONLY, HostHealth, HostPlatform, HostService
 from volundr.domain.services.compute_hosts import (
     ComputeHostAccessError,
@@ -87,6 +95,23 @@ def _service(
         reserved_memory_mib=8192,
     )
     return service, repository, connector, inspector
+
+
+def _lease(allocation_id, *, slots, state=None):
+    return ComputeLease(
+        id=allocation_id,
+        pool_id=POOL,
+        profile="bm",
+        request_fingerprint="test",
+        state=state or LeaseState.IDLE,
+        slots=slots,
+        machine=Machine(
+            allocation_id=allocation_id,
+            resource_id="hrimfaxi",
+            state=MachineState.RUNNING,
+            slots=slots,
+        ),
+    )
 
 
 def _binding(allocation_id, slot=0, state=SlotState.BUSY):
@@ -346,7 +371,7 @@ class TestOperatorActions:
         assert (updated.tags, updated.name) == (("a", "b"), "renamed")
         assert repository.hosts[host.id].allocation_id == host.allocation_id
 
-    async def test_slots_change_only_out_of_service_and_within_capacity(self):
+    async def test_slots_lower_only_out_of_service_and_within_capacity(self):
         held = make_host(allocation_id=uuid4())
         free = make_host(name="free", host_public_key=other_host_key(5))
         service, *_ = _service(held, free)
@@ -355,6 +380,61 @@ class TestOperatorActions:
         with pytest.raises(ComputeHostError, match="do not fit"):
             await service.update(ADMIN, free.id, slots=8)  # 7 fit
         assert (await service.update(ADMIN, free.id, slots=7)).slots == 7
+
+    async def test_a_held_host_grows_beside_its_sessions(self):
+        allocation = uuid4()
+        host = make_host(allocation_id=allocation)
+        lease = _lease(allocation, slots=4)
+        live = [_binding(allocation, slot=n) for n in range(4)]
+        ledger = SlotLedger({allocation: live}, leases=[lease])
+        service, repository, *_ = _service(host, ledger=ledger)
+        updated = await service.update(ADMIN, host.id, slots=6)
+        assert updated.slots == repository.hosts[host.id].slots == 6
+        assert repository.hosts[host.id].allocation_id == allocation
+        grown = ledger.leases[allocation]
+        assert (grown.slots, grown.machine.slots, grown.state) == (6, 6, lease.state)
+        # The running sessions keep their slots; nothing is bound or released.
+        assert await ledger.slots(allocation) == live
+        assert ledger.locked == []
+
+    async def test_a_held_host_grows_only_within_capacity(self):
+        allocation = uuid4()
+        host = make_host(allocation_id=allocation)
+        ledger = SlotLedger(leases=[_lease(allocation, slots=4)])
+        service, repository, *_ = _service(host, ledger=ledger)
+        with pytest.raises(ComputeHostError, match="do not fit"):
+            await service.update(ADMIN, host.id, slots=8)  # 7 fit
+        assert (repository.hosts[host.id].slots, ledger.leases[allocation].slots) == (4, 4)
+
+    async def test_a_busy_allocation_is_retried_and_a_retry_grows_it(self):
+        allocation = uuid4()
+        host = make_host(allocation_id=allocation)
+        ledger = SlotLedger(leases=[_lease(allocation, slots=4)])
+        ledger.busy.add(allocation)
+        service, repository, *_ = _service(host, ledger=ledger)
+        with pytest.raises(ComputeHostStateError, match="again"):
+            await service.update(ADMIN, host.id, slots=6)
+        # The host is saved first: it never has fewer slots than its allocation offers.
+        assert (repository.hosts[host.id].slots, ledger.leases[allocation].slots) == (6, 4)
+        ledger.busy.clear()
+        await service.update(ADMIN, host.id, slots=6)
+        assert ledger.leases[allocation].slots == 6
+
+    async def test_a_same_count_or_ending_allocation_is_left_alone(self):
+        allocation, ending = uuid4(), uuid4()
+        host = make_host(allocation_id=allocation)
+        other = make_host(name="other", host_public_key=other_host_key(5), allocation_id=ending)
+        ledger = SlotLedger(
+            leases=[
+                _lease(allocation, slots=4),
+                _lease(ending, slots=4, state=LeaseState.DRAINING),
+            ]
+        )
+        ledger.busy.add(allocation)  # a same-count save takes no lock, so it never waits
+        service, *_ = _service(host, other, ledger=ledger)
+        assert (await service.update(ADMIN, host.id, slots=4, tags=["a"])).tags == ("a",)
+        await service.update(ADMIN, other.id, slots=6)
+        assert ledger.leases[ending].slots == 4
 
     async def test_update_refusals(self):
         host = make_host()
@@ -563,6 +643,34 @@ class TestChecks:
             "volundr.compute.host.unreachable", attributes={"pool": POOL}
         )
 
+    async def test_an_audit_out_of_time_is_a_finding_of_a_host_that_answered(self):
+        host = make_host()
+        inspector = Inspector()
+        inspector.prune_error = RuntimeError("busy")
+        inspector.audit_error = TimeoutError("no result within 120 s")
+        service, *_ = _service(host, inspector=inspector)
+        checked = await service.check(host)
+        # Not unreachable, and not healthy either: nothing about its slots was proven.
+        assert checked.health is HostHealth.QUARANTINED
+        assert checked.accepting is False
+        assert checked.findings == (
+            "Forge could not prune the host's image cache: RuntimeError: busy",
+            "Forge could not finish the host's audit: TimeoutError: no result within 120 s",
+        )
+        # The facts it answered with are kept.
+        assert checked.facts["cpus"] == 32
+
+    async def test_an_audit_that_loses_the_host_is_unreachable(self):
+        host = make_host()
+        inspector = Inspector()
+        inspector.audit_error = RuntimeError("connection closed")
+        service, *_ = _service(host, inspector=inspector)
+        checked = await service.check(host)
+        assert checked.health is HostHealth.UNREACHABLE
+        assert checked.findings == (
+            "Forge could not reach the host: RuntimeError: connection closed",
+        )
+
     async def test_a_repeated_state_is_not_counted_again(self):
         host = make_host(health=HostHealth.UNREACHABLE)
         service, *_ = _service(host, inspector=Inspector(error=RuntimeError()))
@@ -708,7 +816,39 @@ def _mac_service(
 SHARED = frozenset(HostPlatform)
 
 
+class TestSlotSizes:
+    async def test_only_machines_the_session_may_be_placed_on(self):
+        service, *_ = _service(
+            make_host(name="fits", tags=("gpu",)),
+            make_host(name="other-profile", profile="vm", tags=("gpu",)),
+            make_host(name="no-slot-count", slots=None, tags=("gpu",)),
+            make_host(name="untagged"),
+            make_host(name="drained", service=HostService.DRAINING, tags=("gpu",)),
+        )
+
+        sizes = await service.slot_sizes(profile="bm", selector=HostSelector(tags=("gpu",)))
+
+        assert [size.machine for size in sizes] == ["fits"]
+
+    async def test_a_machine_that_is_away_still_limits_when_it_is_the_only_one(self):
+        service, *_ = _service(make_host(name="drained", service=HostService.DRAINING))
+
+        sizes = await service.slot_sizes(profile="bm")
+
+        assert [(size.machine, size.memory_mib) for size in sizes] == [("drained", 16384)]
+
+
 class TestMacHosts:
+    async def test_one_session_gets_what_the_slot_allows_on_each_platform(self):
+        service, *_ = _mac_service(slot_platforms=SHARED)
+        _, mac = await self._join(service, slots=1)
+
+        size = service.slot_size(mac)
+
+        assert (size.machine, size.cpu, size.memory_mib) == ("mini", None, None)
+        assert size.machine_memory_mib == MAC.get("memory_mib")
+        assert await service.slot_sizes() == [size]
+
     async def _join(self, service, *, slots, facts=MAC):
         minted = await service.mint(
             ADMIN, execution="host@1", connector="direct-ssh", tags=[], slots=slots

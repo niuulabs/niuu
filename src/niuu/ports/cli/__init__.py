@@ -1,5 +1,17 @@
-"""Shared CLI transport interfaces."""
+"""CLI transport ports."""
 
-from niuu.ports.cli.transport import CLITransport, EventCallback, TransportCapabilities
+from niuu.ports.cli.transport import (
+    MCP_SERVER_STATES,
+    CLITransport,
+    EventCallback,
+    McpServerOutcome,
+    TransportCapabilities,
+)
 
-__all__ = ["CLITransport", "EventCallback", "TransportCapabilities"]
+__all__ = [
+    "MCP_SERVER_STATES",
+    "CLITransport",
+    "EventCallback",
+    "McpServerOutcome",
+    "TransportCapabilities",
+]

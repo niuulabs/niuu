@@ -326,6 +326,13 @@ const GROUP_SPECS: readonly GroupSpec[] = [
     signInLabel: 'Sign in with your X account',
   },
   {
+    key: 'google',
+    title: 'Google · Gemini',
+    description: 'Gemini sessions with your Google AI Pro or Ultra account',
+    signInSlug: 'antigravity',
+    signInLabel: 'Sign in with Google',
+  },
+  {
     key: 'deepseek',
     title: 'DeepSeek',
     description: 'DeepSeek models and the DeepSeek Harness runtime',
@@ -717,6 +724,15 @@ export function enrollmentFailureMessage(enrollment: Enrollment): string {
   }
   if (code === 'claude_token_not_found') {
     return 'Claude finished without handing back a token. Try again.';
+  }
+  if (code === 'agy_token_not_found') {
+    return 'Antigravity finished without handing back a token. Sign in again and paste the code or the full URL Google shows you.';
+  }
+  if (code?.startsWith('agy_exit_')) {
+    return `The Antigravity sign-in helper exited with code ${code.slice('agy_exit_'.length)} before finishing. Try again.`;
+  }
+  if (code?.startsWith('grok_exit_')) {
+    return `The Grok sign-in helper exited with code ${code.slice('grok_exit_'.length)} before finishing. Try again.`;
   }
   if (code === 'unexpected_login_url') {
     return 'The sign-in helper was sent to an unexpected address and stopped for safety.';

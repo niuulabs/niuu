@@ -47,6 +47,7 @@ _ADMIN_TOKEN_FILE = "admin-token"
 _SIGNING_KEY_FILE = "signing-key"
 #: Random bytes of a new owner token or signing key (64 URL-safe characters).
 _SECRET_BYTES = 48
+_MS_PER_SECOND = 1000
 
 
 def _private_secret(path: Path) -> str:
@@ -62,6 +63,16 @@ def _private_secret(path: Path) -> str:
 
 
 class LocalKnowledgeDeploymentAdapter(KnowledgeDeploymentPort):
+    """Knowledge instances and memory systems as services of this computer.
+
+    Args (memory systems):
+        token_rate_limit_max: requests a provisioned gbrain admits to ``/token`` and
+            ``/revoke`` from one address per window; past it gbrain answers 429, which the
+            gateway raises and counts. gbrain cannot switch the limit off and its own
+            default (50) is below one token per memory layer. It listens on loopback.
+        token_rate_limit_window_seconds: the window that limit counts over.
+    """
+
     provisions_memory_systems = True
 
     def __init__(
@@ -74,10 +85,23 @@ class LocalKnowledgeDeploymentAdapter(KnowledgeDeploymentPort):
         workspace: str = "",
         startup_timeout: float = 45,
         poll_interval: float = 0.5,
+        token_rate_limit_max: int = 100_000,
+        token_rate_limit_window_seconds: int = 900,
     ) -> None:
+        if token_rate_limit_max < 1 or token_rate_limit_window_seconds < 1:
+            raise ValueError(
+                "token_rate_limit_max and token_rate_limit_window_seconds must be positive"
+            )
         self.root = Path(root).expanduser().resolve()
         self.gbrain_command = gbrain_command
         self.environment = gbrain_environment or {}
+        self.memory_environment = {
+            "GBRAIN_OAUTH_TOKEN_RATE_LIMIT_MAX": str(token_rate_limit_max),
+            "GBRAIN_OAUTH_TOKEN_RATE_LIMIT_WINDOW_MS": str(
+                token_rate_limit_window_seconds * _MS_PER_SECOND
+            ),
+            **self.environment,
+        }
         self.database = database
         self.workspace = Path(workspace or Path.cwd()).resolve()
         self.timeout = startup_timeout
@@ -561,6 +585,11 @@ class LocalKnowledgeDeploymentAdapter(KnowledgeDeploymentPort):
         os.close(lock)
         return self._memory_view(tenant_id, record, interrupted=True)
 
+    async def upgrade_memory_systems(self) -> list[str]:
+        """Nothing to change: a memory system here runs the installed ``gbrain_command``,
+        not a version pinned at provisioning."""
+        return []
+
     async def memory_systems(self) -> list[MemorySystemRecord]:
         records = []
         for path in sorted((self.root / _MEMORY_DIR).glob(f"*/{_MEMORY_RECORD}")):
@@ -609,7 +638,7 @@ class LocalKnowledgeDeploymentAdapter(KnowledgeDeploymentPort):
         database = None
         try:
             env = {
-                **self.environment,
+                **self.memory_environment,
                 "GBRAIN_HOME": str(directory),
                 "GBRAIN_ADMIN_BOOTSTRAP_TOKEN": _private_secret(directory / _ADMIN_TOKEN_FILE),
             }

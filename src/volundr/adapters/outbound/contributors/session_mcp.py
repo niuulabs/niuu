@@ -6,6 +6,8 @@ import logging
 import re
 from typing import Any
 
+from credentials.models import MCPServerConfig
+from credentials.ports import MCPServerProvider
 from volundr.domain.models import LaunchSpec, Session
 from volundr.domain.ports import (
     LaunchSpecProvider,
@@ -14,7 +16,15 @@ from volundr.domain.ports import (
     SessionContributor,
 )
 from volundr.domain.project_memory import MIMIR_SERVER_PREFIX
+from volundr.domain.services.launch_spec import require_system_spec
 from volundr.domain.services.memory_context import MemoryContextError, attached_mounts
+from volundr.domain.services.session_mcp_servers import (
+    MCP_SERVERS_KEY,
+    catalogue_servers,
+    requested_mcp_servers,
+    session_entry,
+    with_session_headers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -359,8 +369,8 @@ class SessionMCPContributor(SessionContributor):
     """Converts attached session resources into MCP server configs.
 
     The contributor is generic at the session layer: it inspects attached
-    resources and emits ``mcpServers`` into session values. Mimir is simply the
-    first supported resource type behind this contributor.
+    resources and emits ``mcpServers`` into session values: the Mimir mounts, and the
+    servers the session asks for by name (``workload_config.mcp_servers``).
 
     With the memory gateway (*memory_gateway_url*, ``memory.gateway_url``) the session's
     one ``memory`` server carries every mount, and the gateway holds their limits: this
@@ -374,9 +384,11 @@ class SessionMCPContributor(SessionContributor):
         *,
         launch_spec_provider: LaunchSpecProvider | None = None,
         memory_gateway_url: str = "",
+        mcp_server_provider: MCPServerProvider | None = None,
         **_extra: object,
     ) -> None:
         self._launch_spec_provider = launch_spec_provider
+        self._mcp_server_provider = mcp_server_provider
         self._memory_gateway_url = memory_gateway_url.strip()
 
     @property
@@ -388,28 +400,45 @@ class SessionMCPContributor(SessionContributor):
         session: Session,
         context: SessionContext,
     ) -> SessionContribution:
-        workload_config = self._resolve_workload(context)
-        if not workload_config:
+        requested = catalogue_servers(
+            requested_mcp_servers(context.workload_config), self._mcp_server_provider
+        )
+        if context.runtime_backend == "openshell":
+            self._refuse_credentials(requested)
+        servers = [
+            *self._mimir_servers(self._resolve_workload(context)),
+            *(with_session_headers(session_entry(server), session) for server in requested),
+        ]
+        if not servers:
             return SessionContribution()
+        return SessionContribution(values={"mcpServers": servers})
 
+    @staticmethod
+    def _refuse_credentials(servers: list[MCPServerConfig]) -> None:
+        """An OpenShell sandbox mounts no secret files; its gateway holds credentials."""
+        for server in servers:
+            if server.credential:
+                raise ValueError(
+                    f"MCP server {server.name!r} needs the stored credential "
+                    f"{server.credential!r}, which a session on OpenShell cannot be given; "
+                    "launch the session on another Forge, or without this server"
+                )
+
+    def _mimir_servers(self, workload_config: dict[str, Any]) -> list[dict[str, Any]]:
         raw_mimir = workload_config.get("mimir")
         mimir_cfg = _normalize_mimir_workload_config(
             raw_mimir if isinstance(raw_mimir, dict) else None,
             workload_config.get("mimir_hosted_url"),
         )
         if not mimir_cfg:
-            return SessionContribution()
+            return []
 
         if self._memory_gateway_url:
             self._require_attachable(mimir_cfg)
-            return SessionContribution()
+            return []
 
         instances, _write_routing = _resolve_mimir_runtime(mimir_cfg)
-        if not instances:
-            return SessionContribution()
-
-        mcp_servers = [self._build_mimir_server(instance) for instance in instances]
-        return SessionContribution(values={"mcpServers": mcp_servers})
+        return [self._build_mimir_server(instance) for instance in instances]
 
     @staticmethod
     def _require_attachable(mimir_cfg: dict[str, Any]) -> None:
@@ -423,8 +452,11 @@ class SessionMCPContributor(SessionContributor):
         self,
         context: SessionContext,
     ) -> dict[str, Any]:
-        if context.workload_config:
-            return context.workload_config
+        # Asking for MCP servers by name says nothing about the mounts, so it does not
+        # replace the launch spec's workload.
+        own = {k: v for k, v in context.workload_config.items() if k != MCP_SERVERS_KEY}
+        if own:
+            return own
 
         source = self._resolve_source(context)
         if source is None:
@@ -432,13 +464,11 @@ class SessionMCPContributor(SessionContributor):
         return dict(source.workload_config or {})
 
     def _resolve_source(self, context: SessionContext) -> LaunchSpec | None:
+        if context.launch_spec:
+            return require_system_spec(self._launch_spec_provider, context.launch_spec)
+
         if self._launch_spec_provider is None:
             return None
-
-        if context.launch_spec:
-            spec = self._launch_spec_provider.get(context.launch_spec)
-            if spec is not None:
-                return spec
 
         if context.workload_type != "session":
             return self._launch_spec_provider.get_default(context.workload_type)

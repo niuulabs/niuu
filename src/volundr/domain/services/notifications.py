@@ -1086,7 +1086,7 @@ class NotificationService(NotificationRecorder):
         if self._questions is None:
             raise QuestionStoreUnavailableError(
                 "This Forge keeps no question state: wire a QuestionRepository "
-                "(migration 000123) into NotificationService"
+                "(migration 000129) into NotificationService"
             )
         return self._questions
 

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from niuu.domain.connection_adapters import ConnectionAdapters
 from volundr.domain.models import IntegrationConnection, IntegrationType
 from volundr.domain.services.integration_registry import IntegrationRegistry
 from volundr.domain.services.user_integration import UserIntegrationService
@@ -103,6 +104,13 @@ def service(
         integration_repo=integration_repo,
         integration_registry=registry,
         credential_store=credential_store,
+        # Declared so that these two can fail on import and construction.
+        adapters=ConnectionAdapters(
+            [
+                "nonexistent.module.Class",
+                "volundr.domain.services.user_integration.UserIntegrationService",
+            ]
+        ),
     )
 
 

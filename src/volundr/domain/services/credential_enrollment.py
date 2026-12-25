@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from niuu.domain.models import SecretType
 from volundr.domain.models import (
+    CODE_ENTRY_ENROLLMENT_METHODS,
     CredentialEnrollment,
     CredentialEnrollmentPoll,
     CredentialEnrollmentState,
@@ -312,7 +313,7 @@ class CredentialEnrollmentService:
     ) -> CredentialEnrollment:
         enrollment = await self.get(enrollment_id, principal)
         if (
-            enrollment.method != "claude_setup"
+            enrollment.method not in CODE_ENTRY_ENROLLMENT_METHODS
             or enrollment.state != CredentialEnrollmentState.AWAITING_USER
         ):
             raise CredentialEnrollmentError("This login is not waiting for an authorization code")

@@ -11,8 +11,9 @@ real menus captured from Claude Code 2.1.319 (``tests/fixtures/claude-permission
   word the persistent row "always allow access to <dir> from this project" or "switch to
   accept edits … for this session", none of which matched.
 
-The card now offers the live menu's own rows, and the generic answers map onto every
-variant.
+The card now offers the live menu's own rows. The generic "Allow & don't ask again" maps
+onto a "don't ask again" row with either apostrophe; a row with a wider scope is granted
+only by its own label.
 """
 
 from __future__ import annotations
@@ -124,8 +125,6 @@ async def test_the_card_offers_the_live_menu_rows(tmp_path, menu, rows):
     "menu,key",
     [
         ("bash_plain", "2"),  # "don’t ask again", typographic apostrophe
-        ("bash_outside_cwd", "2"),  # "always allow access … from this project", not auto mode
-        ("edit", "2"),  # "switch to accept edits … for this session"
         ("webfetch", "2"),
         ("mcp", "2"),
     ],
@@ -173,6 +172,30 @@ async def test_the_live_no_row_declines_with_escape(tmp_path):
     assert _send_keys(transport) == ["Escape"]
     resolved = [e for e in events if e.get("type") == "ask_user_resolved"]
     assert [e["decision"] for e in resolved] == ["deny"]
+    await transport.stop()
+
+
+@pytest.mark.parametrize(
+    "menu,label",
+    [
+        (
+            "bash_outside_cwd",
+            "Yes, and always allow access to /home/thor/tmp/lex1950/outside from this project",
+        ),
+        (
+            "edit",
+            "Yes, and switch to accept edits (auto-approve file edits and common file "
+            "commands) for this session (shift+tab)",
+        ),
+    ],
+)
+async def test_a_wider_grant_is_given_only_by_its_own_label(tmp_path, menu, label):
+    transport, _, card = await _card(tmp_path, _menu(menu))
+    with pytest.raises(ValueError, match='has no "Allow & don\'t ask again"'):
+        await _answer(transport, card, "Allow & don't ask again")
+    assert _send_keys(transport) == []
+    await _answer(transport, card, label)
+    assert _send_keys(transport) == ["2"]
     await transport.stop()
 
 

@@ -11,7 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path as FilePath
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn, cast
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
@@ -20,8 +20,12 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from niuu.adapters.inbound.auth import vouched_session
+from niuu.cap_telemetry import record_degraded
 from niuu.domain.broker_contract import BROKER_CONTRACT, contract_state
 from niuu.domain.conversation_timeline import resolve_timeline_turn
+from niuu.domain.credential_names import CredentialName
+from niuu.domain.forge_peering import VouchedSession
 from niuu.domain.guild_membership import GuildMembership
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
@@ -91,22 +95,24 @@ from volundr.adapters.inbound.auth import extract_principal, require_role
 from volundr.adapters.inbound.conversation_voice import VOICE_DETAIL, voice_page
 from volundr.adapters.inbound.durable_transcripts import DurableTranscripts
 from volundr.adapters.inbound.forge_session_auth import require_bound_session
+from volundr.adapters.inbound.launch_target import LaunchTarget, require_own_target
 from volundr.adapters.inbound.rest_guild import own_instance
-from volundr.adapters.inbound.rest_project_integrations import (
-    create_project_integrations_router,
-)
+from volundr.adapters.inbound.rest_project_integrations import create_project_integrations_router
 from volundr.adapters.inbound.rest_project_memory import create_project_memory_router
+from volundr.adapters.inbound.rest_project_results import project_result
+from volundr.adapters.inbound.rest_project_team import bearer_of, create_project_team_router
 from volundr.adapters.inbound.rest_projects import (
     create_projects_router,
     create_session_projects_router,
-    project_result,
 )
+from volundr.adapters.inbound.session_access import authorize_session
 from volundr.config import PermissionAutoApprovalConfig
 from volundr.domain.execution_catalog import (
     ExecutionCatalogError,
     ExecutionCatalogNotFoundError,
     ExecutionPlanMismatchError,
     ExecutionSelectionError,
+    HostPlacementError,
 )
 from volundr.domain.history_import import (
     HistoryImportConflictError,
@@ -184,6 +190,7 @@ from volundr.domain.services import (
     ExternalSessionService,
     ExternalSessionWorkspaceError,
     ForgeService,
+    LaunchSpecNotFoundError,
     ProviderInfo,
     RepoService,
     RepoValidationError,
@@ -200,6 +207,7 @@ from volundr.domain.services import (
 )
 from volundr.domain.services.attachments_index import KINDS as ATTACHMENT_KINDS
 from volundr.domain.services.attachments_index import filter_attachments
+from volundr.domain.services.durable_turn_tail import last_settled_turn_id
 from volundr.domain.services.forge import HostedUnitNotFoundError
 from volundr.domain.services.forge_session_launch import (
     FORGE_MCP_KEY,
@@ -207,15 +215,20 @@ from volundr.domain.services.forge_session_launch import (
     ForgeMcpGrantEscalationError,
 )
 from volundr.domain.services.notifications import QuestionStoreUnavailableError
-from volundr.domain.services.permission_auto_approval import (
-    evaluate_permission_auto_approval,
+from volundr.domain.services.permission_auto_approval import evaluate_permission_auto_approval
+from volundr.domain.services.session_mcp_reconnect import (
+    BrokerCall,
+    McpBrokerError,
+    SessionMcpReconnectService,
 )
+from volundr.domain.services.session_mcp_servers import MCP_SERVERS_KEY
 from volundr.domain.services.session_participants import SessionParticipantService
 from volundr.domain.session_broker import (
     DEFAULT_OPENSHELL_INTERNAL_GATEWAY_URL,
     OPENSHELL_SERVICE_HOST_SUFFIX,
     PRESENTED_FILE_ROUTE,
     broker_target_request,
+    broker_target_websocket,
     server_side_http_proxy_target,
     session_proxy_url,
 )
@@ -225,6 +238,11 @@ from volundr.domain.session_read_state import (
     SessionReadState,
     SessionReadStateChange,
     SessionReadStateConflictError,
+)
+from volundr.domain.session_resize import (
+    ResizeNotSupportedError,
+    ResizeRefusedError,
+    ResizeRequest,
 )
 from volundr.domain.session_runtimes import SessionRuntimeOffer
 from volundr.domain.session_startup import SessionStartup
@@ -311,6 +329,8 @@ def _execution_catalog_http_error(
     exc: ExecutionCatalogError | ExecutionSelectionError,
 ) -> HTTPException:
     """Map only explicit execution-catalog failures to stable public responses."""
+    if isinstance(exc, HostPlacementError):
+        return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
     if isinstance(exc, (ExecutionSelectionError, ExecutionCatalogNotFoundError)):
         return HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -488,28 +508,21 @@ def _durable_count_cache_put(session_id: str, seq: int, count: int, tail_id: str
     _DURABLE_COUNT_CACHE[session_id] = (seq, count, tail_id)
 
 
-def _last_settled_turn_id(turns: object) -> str | None:
-    """Id of the last turn that is NOT an in-progress row (the comparable transcript tail).
+# The FAULT-C tail-id discriminator lives with the durable turn-tail fold that feeds it.
+_last_settled_turn_id = last_settled_turn_id
 
-    Used by the FAULT-C tail-id gate: a broker that is genuinely BEHIND the durable log
-    (resumed from a stale snapshot) is missing trailing turns, so its settled tail id differs
-    from the rebuild's. A broker whose body merely SEGMENTS the same content differently
-    (e.g. `present_file` deliveries folded vs standalone) still ends on the same settled turn.
-    Interrupted-flush rows count as real tail (a crashed turn the live body lost IS a desync).
-    """
-    if not isinstance(turns, list):
-        return None
-    for t in reversed(turns):
-        if not isinstance(t, dict):
-            continue
-        if t.get("in_progress") is True:
-            continue
-        metadata = t.get("metadata")
-        if isinstance(metadata, dict) and metadata.get("status") == "in_progress":
-            continue
-        tid = str(t.get("id") or "").strip()
-        return tid or None
-    return None
+# FAULT-C pairs `session_id -> (durable_tail_id, live_tail_id)` that the exact rebuild already
+# judged NOT a desync. The incremental fold can disagree with the rebuild on the tail (a
+# `present_file` delivery is a durable-only standalone turn); without this the disagreement
+# would re-run the exact rebuild on every poll while the log grows, which is what this gate
+# exists to avoid. A new turn on either side changes the pair and is judged again.
+_FAULT_C_CLEARED: dict[str, tuple[str | None, str | None]] = {}
+
+
+def _fault_c_cleared_put(session_id: str, pair: tuple[str | None, str | None]) -> None:
+    if len(_FAULT_C_CLEARED) >= _DURABLE_COUNT_CACHE_MAX and session_id not in _FAULT_C_CLEARED:
+        _FAULT_C_CLEARED.pop(next(iter(_FAULT_C_CLEARED)), None)
+    _FAULT_C_CLEARED[session_id] = pair
 
 
 # Sessions with an in-flight background durable-count warm (dedup so a burst of cold polls spawns
@@ -519,28 +532,58 @@ _DURABLE_WARMING: set[str] = set()
 
 async def _warm_durable_count(
     forge: ForgeService,
-    durable_transcripts: DurableTranscripts,
     session_id: UUID,
     seq: int,
     sid_str: str,
 ) -> None:
-    """Background: rebuild the durable transcript ONCE to populate the count cache at ``seq`` so
-    the next conversation poll can detect a desync WITHOUT blocking the (cold) open. Fire-and-
-    forget; never raises into the event loop."""
+    """Background: fold the durable turn count and settled tail into the count cache at ``seq``
+    so the next conversation poll can detect a desync WITHOUT blocking the (cold) open.
+
+    The fold is incremental (``ForgeService.durable_turn_tail``): it reads only the frames after
+    the session's last settled turn, never a rebuild of the session. A running session's log
+    grows on every poll, and rebuilding it here each time OOMKilled Forge (2026-11-21)."""
     try:
-        # The shallow rebuild has the same turns as the full one, and warms its cache.
-        durable = await durable_transcripts.shallow(forge, session_id)
-        turns = durable.get("turns") if isinstance(durable, dict) else None
-        _durable_count_cache_put(
-            sid_str,
-            seq,
-            len(turns) if isinstance(turns, list) else 0,
-            _last_settled_turn_id(turns),
+        summary = await forge.durable_turn_tail(session_id)
+        if summary is not None:
+            _durable_count_cache_put(sid_str, seq, summary.turns, summary.tail_id)
+    except Exception as exc:  # a background task has no caller to raise to
+        # The open already served the live body; the desync check is skipped until a poll
+        # warms it. Loud and counted, so a fold that keeps failing is seen, not discovered.
+        record_degraded(
+            "volundr.conversation.fault_c_warm",
+            f"session {sid_str}: folding the durable turn count failed ({exc!r}); the live "
+            "conversation is served without the FAULT-C desync check",
         )
-    except Exception:  # pragma: no cover - a background warmer must never crash the loop
-        pass
     finally:
         _DURABLE_WARMING.discard(sid_str)
+
+
+class _ToolResultNotLiveError(Exception):
+    """The live broker answered that it does not hold this tool_result."""
+
+
+#: The 404 detail a broker with the per-id endpoint gives for an unknown id
+#: (``skuld.broker_api.get_tool_result``). A broker without the endpoint answers the
+#: framework's bare "Not Found" instead.
+_BROKER_TOOL_RESULT_MISSING = "tool_result not found:"
+
+
+def _broker_lacks_tool_result(response: httpx.Response) -> bool:
+    """Whether a 404 is the broker's own "no such tool_result", not a missing route."""
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return isinstance(detail, str) and detail.startswith(_BROKER_TOOL_RESULT_MISSING)
+
+
+class BrokerHistoryIncompleteError(ValueError):
+    """A live broker answered that its conversation lacks the durable history.
+
+    Its conversation read carries ``history_incomplete`` after a restart that could not
+    rebuild the conversation from the event log; the route then serves the durable log.
+    """
 
 
 def _live_transcript_is_renderable(payload: object) -> bool:
@@ -644,6 +687,91 @@ class ForgeMcpSessionOptions(BaseModel):
     )
 
 
+class SessionResizeRequest(BaseModel):
+    """Request body for ``PATCH /sessions/{id}/resources``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    memory: str | None = Field(
+        default=None,
+        description="New memory for the session's container, with its unit: 8Gi, 512Mi.",
+    )
+    cpu: str | None = Field(default=None, description="New CPU: cores (2, 1.5) or 500m.")
+    allow_decrease: bool = Field(
+        default=False,
+        description=(
+            "Allow a size below the current one. A memory decrease is still refused unless "
+            "the container's measured use fits the new size."
+        ),
+    )
+    allow_restart: bool = Field(
+        default=False,
+        description="Allow a resize whose container resizePolicy restarts the container.",
+    )
+    wait_seconds: float = Field(
+        default=10.0,
+        ge=0,
+        description="How long to wait for the kubelet to take the change; 0 answers at once.",
+    )
+
+    @model_validator(mode="after")
+    def _names_something(self) -> "SessionResizeRequest":
+        if self.memory is None and self.cpu is None:
+            raise ValueError("name a memory or cpu to change")
+        return self
+
+
+class McpReconnectRequest(BaseModel):
+    """Request body for ``POST /sessions/{id}/mcp/reconnect``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    servers: list[str] | None = Field(
+        default=None,
+        description="MCP servers to reconnect by name; every server of the session when absent.",
+    )
+
+
+class McpServerState(BaseModel):
+    """One MCP server: a status word, a short reason, when and how it was found."""
+
+    name: str
+    status: str = Field(
+        description=(
+            "connected, failed, needs_auth, disabled, not_found, pending (still dialling), "
+            "queued (reconnects when the next turn starts) or unknown (not checked yet)"
+        )
+    )
+    reason: str = ""
+    checked_at: str | None = Field(default=None, description="When it was found (ISO 8601)")
+    source: str | None = Field(
+        default=None,
+        description=(
+            "How it was found: reconnect (the engine answered), token_check (the session's "
+            "token was refused), credential_refresh (the sign-in could not be renewed) or "
+            "request (no such server). Never a live reading."
+        ),
+    )
+
+
+class McpServersResponse(BaseModel):
+    servers: list[McpServerState]
+
+
+class SessionResizeResponse(BaseModel):
+    """The pod's own answer to a resize."""
+
+    state: str = Field(description="applied, in_progress, or stored (the session is not running)")
+    container: str
+    previous: dict[str, str] = Field(default_factory=dict, description="Size before the resize")
+    requested: dict[str, str] = Field(default_factory=dict, description="Size asked for")
+    allocated: dict[str, str] = Field(
+        default_factory=dict, description="Size the kubelet reports the container has now"
+    )
+    restarted: bool = Field(description="Whether the container restarted during the resize")
+    message: str
+
+
 class ForgeMcpGrantsUpdate(BaseModel):
     """Request body for ``PUT /sessions/{id}/forge-mcp``."""
 
@@ -739,7 +867,7 @@ class PlayabilityResponse(BaseModel):
     members: list[PlayabilityVerdict]
 
 
-class SessionCreate(BaseModel):
+class SessionCreate(LaunchTarget):
     """Request model for creating a session."""
 
     coordination: SessionCoordination | None = None
@@ -911,7 +1039,7 @@ class SessionCreate(BaseModel):
         default=False,
         description="Whether to restrict terminal access",
     )
-    credential_names: list[str] = Field(
+    credential_names: list[CredentialName] = Field(
         default_factory=list,
         description="Credential names to inject into the pod",
     )
@@ -960,6 +1088,13 @@ class SessionCreate(BaseModel):
         default_factory=dict,
         description="Workload-specific configuration (e.g. personas, mesh, mimir settings)",
     )
+    mcp_servers: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Names of MCP servers to give the session, from this Forge's catalogue "
+            "(GET /api/v1/forge/mcp-servers). An unknown name is refused"
+        ),
+    )
     forge_mcp: ForgeMcpSessionOptions | None = Field(
         default=None,
         description="Forge MCP grants for the session (see ForgeMcpSessionOptions).",
@@ -990,6 +1125,15 @@ class SessionCreate(BaseModel):
         if FORGE_MCP_KEY in value:
             raise ValueError(
                 "set Forge MCP grants with the top-level forge_mcp field, not workload_config"
+            )
+        return value
+
+    @field_validator("workload_config")
+    @classmethod
+    def _no_mcp_servers_in_workload_config(cls, value: dict) -> dict:
+        if MCP_SERVERS_KEY in value:
+            raise ValueError(
+                "name MCP servers with the top-level mcp_servers field, not workload_config"
             )
         return value
 
@@ -1107,7 +1251,7 @@ class SessionCreate(BaseModel):
                     "repo": "github.com/acme/backend",
                     "branch": "main",
                 },
-                "launch_spec": "default",
+                "launch_spec": "standard-claude",
             },
         },
     }
@@ -1234,7 +1378,7 @@ class SessionStart(BaseModel):
     model_config = {
         "json_schema_extra": {
             "example": {
-                "launch_spec": "default",
+                "launch_spec": "standard-claude",
             },
         },
     }
@@ -1659,6 +1803,13 @@ class SessionResponse(BaseModel):
             "(workload_config.launch_env, set by PUT /sessions/{id} launch_env)"
         ),
     )
+    session_definition: str | None = Field(
+        default=None,
+        description=(
+            "Session definition the session was launched with (e.g. skuldClaudeInteractive): "
+            "which agent runtime it runs, also when it names no model"
+        ),
+    )
     persona_name: str = Field(default="", description="Persona attached at launch")
     workflow_run_id: str | None = Field(
         default=None,
@@ -1933,6 +2084,7 @@ class SessionResponse(BaseModel):
             launch_model=session.model,
             launch_effort=_launch_effort(session),
             launch_env=_launch_env(session),
+            session_definition=session.session_definition,
             persona_name=session_persona_name(session.workload_config),
             workflow_run_id=session.workload_config.get(WORKFLOW_RUN_ID_KEY),
             workflow_member=session.workload_config.get(WORKFLOW_MEMBER_KEY),
@@ -2715,6 +2867,7 @@ def create_router(
     durable_transcripts: DurableTranscripts | None = None,
     project_service=None,
     project_integration_service=None,
+    project_team_service=None,
     project_memory_service=None,
     runtime_build: dict | None = None,
     session_status_host: str | None = None,
@@ -2725,6 +2878,8 @@ def create_router(
     presented_file_store: PresentedFileStore | None = None,
     guild_membership: GuildMembership | None = None,
     persona_playability: PersonaPlayabilityPort | None = None,
+    mcp_reconnect_factory: Callable[..., SessionMcpReconnectService] | None = None,
+    mcp_broker_timeout: float = 600.0,
 ) -> APIRouter:
     """Create FastAPI router with session, stats, token, repo, and SSE endpoints.
 
@@ -2780,15 +2935,20 @@ def create_router(
         )
 
     async def _broker_request(
-        session: Session, base_url: str, *path_segments: str
+        session: Session, base_url: str, *path_segments: str, in_cluster: bool = False
     ) -> tuple[str, dict[str, str]]:
         """The URL and routing headers that reach ``path_segments`` on the session's broker.
 
         A pod manager that names its broker target (VM sessions, whose chat endpoint is
         Forge's own session proxy) is dialled there; every other session is reached at
-        its chat endpoint ``base_url``.
+        its chat endpoint ``base_url``. ``in_cluster`` is for a read with no user
+        credential to present at that endpoint (a session on another Forge).
         """
-        target = await forge.get_broker_target(session)
+        target = await (
+            forge.get_server_broker_target(session)
+            if in_cluster
+            else forge.get_broker_target(session)
+        )
         if target is not None:
             return broker_target_request(target, *path_segments)
         return _http_proxy_target(_session_proxy_url(base_url, *path_segments))
@@ -2840,6 +3000,10 @@ def create_router(
         from volundr.adapters.inbound.auth import extract_principal
 
         principal = await extract_principal(request)
+        if vouched_session(request) is not None:
+            # Another Forge's word about its session never creates a user here or
+            # changes their tenant role; only their own sign-in does.
+            return principal
 
         from niuu.ports.identity import UserProvisioningError
 
@@ -2940,8 +3104,16 @@ def create_router(
         async def project_principal(request: Request):
             return await _optional_principal(request)
 
-        router.include_router(create_projects_router(project_service, project_principal))
-        router.include_router(create_session_projects_router(project_service, project_principal))
+        router.include_router(
+            create_projects_router(project_service, project_principal, guild_membership)
+        )
+        router.include_router(
+            create_session_projects_router(project_service, project_principal, guild_membership)
+        )
+        if project_team_service is not None:
+            router.include_router(
+                create_project_team_router(project_service, project_team_service, project_principal)
+            )
         if project_integration_service is not None:
             router.include_router(
                 create_project_integrations_router(project_integration_service, project_principal)
@@ -3535,8 +3707,24 @@ def create_router(
         ordinary human PATs and workload tokens are unaffected.
         """
         principal = await _optional_principal(request)
-        # Always, prompt or not: a flock derives its first prompt later, and the
-        # body's value must never reach the session unchecked.
+        require_own_target(guild_membership, data)
+        vouched = vouched_session(request)
+        snapshot = vouched.launch.project if vouched and vouched.launch else None
+        if (
+            snapshot is not None
+            and project_service is not None
+            and data.coordination is not None
+            and str(data.coordination.project_id) == snapshot.id
+        ):
+            await project_result(project_service.hold_copy(snapshot, principal))
+        if project_team_service is not None and data.coordination is not None:
+            # On a copy of the project, the launch sees the team as its home has it. Only a
+            # person's own login can ask the Guild for that.
+            copy = await project_team_service.copy_of(data.coordination.project_id)
+            if copy is not None and not (principal and principal.token_use):
+                await project_team_service.refresh_for_read(copy, bearer_of(request))
+        # Always, prompt or not: the first prompt can be derived later, and
+        # the body's value must never reach the session unchecked.
         data = data.model_copy(
             update={
                 "initial_prompt_sender": await _named_sender(
@@ -3552,7 +3740,7 @@ def create_router(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
         except HostedUnitNotFoundError as e:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-        except (RepoValidationError, PersonaNotPlayableError) as e:
+        except (RepoValidationError, PersonaNotPlayableError, LaunchSpecNotFoundError) as e:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(e),
@@ -4102,6 +4290,11 @@ def create_router(
             )
         except SessionCapacityError as e:
             raise _refused_session_launch(e)
+        except LaunchSpecNotFoundError as e:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(e),
+            )
         except WorkloadTypeRemovedError as e:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -4151,6 +4344,185 @@ def create_router(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=str(e),
             )
+
+    @router.patch(
+        "/sessions/{session_id}/resources",
+        dependencies=[Depends(require_scope(FORGE_SESSION_LIFECYCLE_SCOPE))],
+        response_model=SessionResizeResponse,
+        responses={
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+        tags=["Sessions"],
+    )
+    async def resize_session(
+        request: Request,
+        data: SessionResizeRequest,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> SessionResizeResponse:
+        """Change a session's CPU and memory, in place while it runs.
+
+        A running session's container is resized through Kubernetes' pod resize: the pod and
+        the session keep running, and the answer is the pod's own state (``applied``, or
+        ``in_progress`` when the kubelet had not finished). The new size is kept on the
+        session, so a later start has it. A session that is not running only keeps it
+        (``stored``). A node that cannot fit the size (``deferred``, ``infeasible``), a
+        decrease without ``allow_decrease`` and a runtime with no pod to resize are refused
+        with the reason, and the pod is left as it was.
+        """
+        principal = await _optional_principal(request)
+        try:
+            result = await forge.resize_session(
+                session_id,
+                ResizeRequest(
+                    memory=data.memory,
+                    cpu=data.cpu,
+                    allow_decrease=data.allow_decrease,
+                    allow_restart=data.allow_restart,
+                    wait_seconds=data.wait_seconds,
+                ),
+                principal=principal,
+            )
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to session {session_id}",
+            )
+        except SessionNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+        except SessionStateError as e:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+        except ResizeNotSupportedError as e:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e))
+        except ResizeRefusedError as e:
+            # The pod's own refusals (the node cannot take it) conflict with its state; a
+            # request that cannot be done as sent is unprocessable.
+            code = (
+                status.HTTP_409_CONFLICT
+                if e.state in ("deferred", "infeasible")
+                else status.HTTP_422_UNPROCESSABLE_CONTENT
+            )
+            raise HTTPException(status_code=code, detail=str(e))
+        return SessionResizeResponse(**result.as_dict())
+
+    async def _mcp_broker_call(
+        session: Session, method: str, segments: tuple[str, ...], body: dict[str, Any] | None
+    ) -> Any:
+        """Call ``/api/<segments>`` on the session's Skuld; a refusal is McpBrokerError."""
+        if not session.chat_endpoint:
+            raise McpBrokerError(409, "The session is not running, so it has no MCP servers")
+        live_session, base_url = await forge.get_session_proxy_target(session.id)
+        url, headers = await _broker_request(live_session, base_url, "api", *segments)
+        # Called only after _mcp_session checked the caller's access, as the room route
+        # stamps owner after its ownership check: the broker reads the role from this.
+        headers[ROOM_ROLE_HEADER] = "owner"
+        try:
+            # The engine may dial and retry each server (mcp_reconnect_timeout_s per server).
+            async with httpx.AsyncClient(timeout=mcp_broker_timeout) as client:
+                response = await client.request(method, url, headers=headers, json=body)
+        except httpx.TimeoutException as exc:
+            raise McpBrokerError(
+                504,
+                f"The session's Skuld did not answer within {mcp_broker_timeout:g}s "
+                "(mcp_broker_timeout); the reconnect may still finish, read GET .../mcp",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise McpBrokerError(
+                502, f"The session's Skuld could not be reached ({type(exc).__name__})"
+            ) from exc
+        if response.status_code >= 400:
+            try:
+                detail = response.json().get("detail")
+            except ValueError:
+                detail = None
+            code = response.status_code if response.status_code in (400, 409, 501) else 502
+            raise McpBrokerError(code, str(detail or f"Skuld answered {response.status_code}"))
+        return response.json()
+
+    mcp_reconnect = (
+        mcp_reconnect_factory(broker=cast(BrokerCall, _mcp_broker_call))
+        if mcp_reconnect_factory is not None
+        else None
+    )
+
+    async def _mcp_session(request: Request, session_id: UUID, action: str) -> Session:
+        if mcp_reconnect is None:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="This Forge was started without MCP reconnect (no integrations service)",
+            )
+        session = await forge.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        try:
+            await forge.ensure_access(session, await _optional_principal(request), action)
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=403, detail=f"Access denied to session {session_id}"
+            ) from None
+        return session
+
+    @router.post(
+        "/sessions/{session_id}/mcp/reconnect",
+        dependencies=[Depends(require_scope(FORGE_SESSION_LIFECYCLE_SCOPE))],
+        response_model=McpServersResponse,
+        responses={
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+            501: {"model": ErrorResponse},
+            502: {"model": ErrorResponse},
+        },
+        tags=["Sessions"],
+    )
+    async def reconnect_session_mcp(
+        request: Request,
+        data: McpReconnectRequest,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> McpServersResponse:
+        """Reconnect a running session's MCP servers in place, keeping its conversation.
+
+        Each integration's sign-in is renewed first; one the provider refuses is reported
+        ``failed`` ("credential expired: sign in to <integration> again") and not
+        reconnected. The rest are reconnected by the session's engine. The answer has one row
+        per server, nothing left out. A session in a turn (Claude Code in a terminal) is
+        refused with 409: reconnect after the turn ends.
+        """
+        session = await _mcp_session(request, session_id, "update")
+        assert mcp_reconnect is not None
+        try:
+            rows = await mcp_reconnect.reconnect(session, data.servers)
+        except McpBrokerError as e:
+            raise HTTPException(status_code=e.status, detail=str(e)) from None
+        return McpServersResponse(servers=[McpServerState(**row) for row in rows])
+
+    @router.get(
+        "/sessions/{session_id}/mcp",
+        response_model=McpServersResponse,
+        responses={403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+        tags=["Sessions"],
+    )
+    async def get_session_mcp(
+        request: Request,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> McpServersResponse:
+        """The state of a running session's MCP servers as last found, with when and how.
+
+        Never a live reading: each row is what the last reconnect (or token check) found, and
+        ``unknown`` for a server not checked since the session started.
+        """
+        session = await _mcp_session(request, session_id, "read")
+        assert mcp_reconnect is not None
+        try:
+            rows = await mcp_reconnect.status(session)
+        except McpBrokerError as e:
+            raise HTTPException(status_code=e.status, detail=str(e)) from None
+        return McpServersResponse(servers=[McpServerState(**row) for row in rows])
 
     @router.post(
         "/sessions/{session_id}/activity",
@@ -4552,6 +4924,7 @@ def create_router(
         Fetches logs from the Skuld broker's in-memory log buffer via its
         ``GET /api/logs`` endpoint.
         """
+        await authorize_session(request, session_service, session_id, "read")
         try:
             live_session, base_url = await forge.get_session_proxy_target(session_id)
             proxy_url, routing_headers = await _broker_request(
@@ -4630,6 +5003,7 @@ def create_router(
         ),
     ) -> dict:
         """Return aggregated logs from a live session or stopped-session workspace."""
+        await authorize_session(request, session_service, session_id, "read")
         session = await forge.get_session(session_id)
         if session is None:
             raise HTTPException(
@@ -4767,6 +5141,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """List files in a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "read")
         response = await _proxy_session_api(request, session_id, "files")
         payload = response.json()
         return payload if isinstance(payload, dict) else {"entries": []}
@@ -4777,6 +5152,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> Response:
         """Download a file from a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "read")
         response = await _proxy_session_api(request, session_id, "files", "download")
         headers = {}
         disposition = response.headers.get("content-disposition")
@@ -4842,6 +5218,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Upload one or more files to a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "update")
         response = await _proxy_session_api(request, session_id, "files", "upload")
         payload = response.json()
         return payload if isinstance(payload, dict) else {"entries": []}
@@ -4852,6 +5229,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Write a file body to a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "update")
         response = await _proxy_session_api(request, session_id, "files", "upload")
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
@@ -4862,6 +5240,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Create a directory in a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "update")
         response = await _proxy_session_api(request, session_id, "files", "mkdir")
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
@@ -4872,6 +5251,7 @@ def create_router(
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Delete a file in a live session through the owning Skuld broker."""
+        await authorize_session(request, session_service, session_id, "update")
         response = await _proxy_session_api(request, session_id, "files")
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
@@ -4982,7 +5362,9 @@ def create_router(
 
         principal = await extract_principal(request)
         session = await _message_target(session_id, principal)
-        frame = await _message_frame(principal, session, content, req_id, body)
+        frame = await _message_frame(
+            principal, session, content, req_id, body, vouched=vouched_session(request)
+        )
         return await _deliver_session_frame(request, session_id, session, req_id, frame)
 
     @router.post(
@@ -5141,14 +5523,23 @@ def create_router(
     ) -> dict[str, Any] | None:
         """Who is writing to a session, set from the path and never from the text.
 
-        A session credential is that session; otherwise the sender the caller names,
-        or ``None`` when it names none.
+        A session credential is that session, one on another Forge (vouched) included:
+        that sender is what its Forge signed. Otherwise the sender the caller names, or
+        ``None`` when it names none.
         """
         if principal is not None and principal.token_use == FORGE_SESSION_TOKEN_USE:
             if claimed is not None:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="A session's messages are sent as that session; omit sender",
+                )
+            vouched = vouched_session(request)
+            if vouched is not None:
+                return session_sender(
+                    session_id=vouched.claim.session_id,
+                    name=vouched.claim.session_name,
+                    host=vouched.forge_name,
+                    relayed=True,
                 )
             caller = await forge.get_session(UUID(principal.bound_session_id))
             if caller is None:
@@ -5217,6 +5608,8 @@ def create_router(
         content: str,
         req_id: str,
         body: dict,
+        *,
+        vouched: VouchedSession | None = None,
     ) -> dict[str, Any]:
         """The WebSocket frame for a message: an envelope from a session, a user turn otherwise.
 
@@ -5224,7 +5617,8 @@ def create_router(
         live session row; the sender is never read from the body. Anyone else sends a user
         turn labelled with its sender (LEX-1910): the body's ``sender`` (``user``,
         ``voice_call``, ``automation``, ``unknown`` or an object), else the user for a
-        request id a Lexi client mints and an unknown sender for any other.
+        request id a Lexi client mints and an unknown sender for any other. For a
+        session on another Forge (``vouched``) the sender is what that Forge signed.
         """
         if principal.token_use != FORGE_SESSION_TOKEN_USE:
             if "peer" in body:
@@ -5258,12 +5652,21 @@ def create_router(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="A session credential names the session it is bound to",
             )
-        caller = await forge.get_session(UUID(principal.bound_session_id))
-        if caller is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Calling session not found: {principal.bound_session_id}",
+        if vouched is not None:
+            caller_address = PeerAddress(
+                kind=PeerKind.SESSION,
+                id=vouched.claim.session_id,
+                name=vouched.claim.session_name,
+                node=vouched.forge_name,
             )
+        else:
+            caller = await forge.get_session(UUID(principal.bound_session_id))
+            if caller is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Calling session not found: {principal.bound_session_id}",
+                )
+            caller_address = _session_address(caller)
         in_reply_to = body.get("in_reply_to") or ""
         urgent = body.get("urgent", False)
         if not isinstance(in_reply_to, str) or not isinstance(urgent, bool):
@@ -5271,7 +5674,6 @@ def create_router(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="in_reply_to must be a string and urgent true or false",
             )
-        caller_address = _session_address(caller)
         recipient = _session_address(session)
         try:
             if "peer" in body:
@@ -5311,41 +5713,82 @@ def create_router(
         import ssl
 
         from websockets.asyncio.client import connect
+        from websockets.exceptions import InvalidStatus
 
-        ws_url = session.chat_endpoint
+        async def _unreachable(error: object) -> NoReturn:
+            # The endpoint looked live (chat_endpoint set) but the broker socket
+            # is unreachable — the pod is gone. Reconcile the row so its stale
+            # RUNNING/endpoint self-heals, then fail deterministically (409) so
+            # the caller never reads this as a successful send (no false 'sent').
+            reconciled = await forge.reconcile_session(session_id)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Session {session_id} is no longer reachable; "
+                    "reconciled to "
+                    f"{reconciled.status.value if reconciled else 'unknown'}. "
+                    f"Message not delivered: {error}"
+                ),
+            )
+
         # An instruction sender needs delivery ACKs, not the whole conversation.
         # Old proxies only forward history=recent, still avoiding full replay;
         # protocol2 gateways honor none and omit history entirely. Never resend.
-        endpoint = urlsplit(ws_url)
-        query = [
-            (k, v)
-            for k, v in parse_qsl(endpoint.query, keep_blank_values=True)
-            if k not in {"history", "history_protocol", "history_delivery"}
-        ]
-        query.extend(
-            (("history", "recent"), ("history_protocol", "2"), ("history_delivery", "none"))
+        negotiation = (
+            ("history", "recent"),
+            ("history_protocol", "2"),
+            ("history_delivery", "none"),
         )
-        ws_url = urlunsplit(endpoint._replace(query=urlencode(query)))
-
         connect_kwargs: dict[str, object] = {"open_timeout": 10}
+        headers: dict[str, str] = {}
         # The caller's bearer rides in the Authorization header, as for the history
         # proxy: Envoy reads JWTs from that header (and only a `token` query
         # parameter), so `?access_token=` reached a standalone Forge's /s route
         # unauthenticated and the broker socket was refused with 401.
         auth = request.headers.get("authorization", "")
         if auth.startswith("Bearer ") and auth.removeprefix("Bearer ").strip():
-            connect_kwargs["additional_headers"] = {"Authorization": auth}
-        if ws_url.startswith("wss://"):
-            ssl_ctx = ssl.create_default_context()
-            ssl_ctx.check_hostname = False
-            ssl_ctx.verify_mode = ssl.CERT_NONE
-            connect_kwargs["ssl"] = ssl_ctx
-        connect_kwargs.update(
-            _server_side_ws_connect_overrides(
-                ws_url,
-                gateway_url=openshell_internal_gateway_url,
+            headers["Authorization"] = auth
+        # A sender on another Forge brings no bearer to present at a public chat endpoint:
+        # reach the broker inside the cluster, as Forge's own background work does.
+        try:
+            target = await (
+                forge.get_server_broker_target(session)
+                if vouched_session(request) is not None
+                else forge.get_broker_target(session)
             )
-        )
+        except ValueError as e:
+            await _unreachable(e)
+        if target is not None:
+            # The chat endpoint of a VM or registered-host session is Forge's own public
+            # /s/{id}/session route. Dialling it leaves through the ingress and re-enters
+            # Forge's edge, which admits no session-bound credential there, so a message
+            # from another session was refused with 403. Reach the broker as the session
+            # proxy and the room route do; the caller was verified as the owner above.
+            ws_url, overrides = broker_target_websocket(target, "/session", urlencode(negotiation))
+            connect_kwargs.update(overrides)
+            headers[ROOM_ROLE_HEADER] = "owner"
+        else:
+            endpoint = urlsplit(session.chat_endpoint)
+            query = [
+                (k, v)
+                for k, v in parse_qsl(endpoint.query, keep_blank_values=True)
+                if k not in {"history", "history_protocol", "history_delivery"}
+            ]
+            query.extend(negotiation)
+            ws_url = urlunsplit(endpoint._replace(query=urlencode(query)))
+            if ws_url.startswith("wss://"):
+                ssl_ctx = ssl.create_default_context()
+                ssl_ctx.check_hostname = False
+                ssl_ctx.verify_mode = ssl.CERT_NONE
+                connect_kwargs["ssl"] = ssl_ctx
+            connect_kwargs.update(
+                _server_side_ws_connect_overrides(
+                    ws_url,
+                    gateway_url=openshell_internal_gateway_url,
+                )
+            )
+        if headers:
+            connect_kwargs["additional_headers"] = headers
 
         # INV-7: correlate this message with the broker's delivery ACK so the response
         # distinguishes DELIVERED from NOT-delivered — a 200 means the transport actually
@@ -5409,21 +5852,24 @@ def create_router(
                         "message": "Delivery is unconfirmed; check this request before retrying.",
                     },
                 )
-            # The endpoint looked live (chat_endpoint set) but the broker socket
-            # is unreachable — the pod is gone. Reconcile the row so its stale
-            # RUNNING/endpoint self-heals, then fail deterministically (409) so
-            # the caller never reads this as a successful send (no false 'sent').
-            reconciled = await forge.reconcile_session(session_id)
-            detail = (
-                f"Session {session_id} is no longer reachable; "
-                "reconciled to "
-                f"{reconciled.status.value if reconciled else 'unknown'}. "
-                f"Message not delivered: {e}"
-            )
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=detail,
-            )
+            refused = e.response.status_code if isinstance(e, InvalidStatus) else None
+            if refused in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
+                # The broker answered and refused the credential: the session is
+                # live, so this is no reason to reconcile it or call it unreachable.
+                logger.error(
+                    "Session %s broker refused Forge's message socket with HTTP %d",
+                    _sanitize_log(session_id),
+                    refused,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=(
+                        f"Session {session_id}'s broker refused the connection with HTTP "
+                        f"{refused}; the message was not delivered. The session is running: "
+                        "this is a Forge-to-broker authentication fault, not a dead session."
+                    ),
+                )
+            await _unreachable(e)
 
         if isinstance(delivery, dict) and delivery.get("type") == "error":
             code = delivery.get("code")
@@ -5748,6 +6194,8 @@ def create_router(
             limit = min(limit or history_max_turns, history_max_turns)
             max_bytes = min(max_bytes or history_max_bytes, history_max_bytes)
         shallow = detail == SHALLOW_DETAIL
+        # A protocol-2 page elides its turns whatever `detail` says (prepare_history_page).
+        elided_page = shallow or history_protocol == 2
         timings: dict[str, float] = {}
 
         def _maybe_elide(payload: dict, fetch_ms: float | None = None) -> dict:
@@ -5937,9 +6385,12 @@ def create_router(
                     headers["Authorization"] = auth
 
                 t_fetch = time.perf_counter()
+                vouched = vouched_session(request) is not None
                 proxy_url, routing_headers = await _broker_request(
-                    live_session, base_url, "api", "conversation", "history"
+                    live_session, base_url, "api", "conversation", "history", in_cluster=vouched
                 )
+                if vouched:
+                    routing_headers[ROOM_ROLE_HEADER] = "owner"
                 headers.update(routing_headers)
                 # WEDGE GRACE (2026-07-12): a huge session's broker can stall for seconds
                 # mid-append (it synchronously rewrites its whole conversation snapshot — a
@@ -5998,6 +6449,13 @@ def create_router(
                     # Broker round-trip: build + (source) elide + serialize + localhost transfer +
                     # JSON parse. For an old broker that ignores `detail` this is the FULL payload.
                     fetch_ms = (time.perf_counter() - t_fetch) * 1000.0
+                    if isinstance(live, dict) and live.get("history_incomplete"):
+                        # The broker restarted without rebuilding its conversation from the
+                        # durable log, so its turns are only what it saw since. The durable
+                        # log is the whole history: every client is served that one.
+                        raise BrokerHistoryIncompleteError(
+                            "the session's broker restarted without its full history"
+                        )
                     if isinstance(live, dict) and (
                         _live_transcript_is_renderable(live)
                         or live.get("history_protocol") == 2
@@ -6056,11 +6514,13 @@ def create_router(
                                 if seq > 0 and sid_str not in _DURABLE_WARMING:
                                     _DURABLE_WARMING.add(sid_str)
                                     asyncio.create_task(
-                                        _warm_durable_count(
-                                            forge, durable_transcripts, session_id, seq, sid_str
-                                        )
+                                        _warm_durable_count(forge, session_id, seq, sid_str)
                                     )
-                            elif durable_count > live_count and durable_tail != live_tail:
+                            elif (
+                                durable_count > live_count
+                                and durable_tail != live_tail
+                                and _FAULT_C_CLEARED.get(sid_str) != (durable_tail, live_tail)
+                            ):
                                 # WARM + desync: rebuild to return the fuller durable body (rare).
                                 #
                                 # TAIL-ID GATE (2026-07-12, the flip-flop fix): a higher durable
@@ -6078,7 +6538,7 @@ def create_router(
                                 try:
                                     durable = await (
                                         durable_transcripts.shallow(forge, session_id)
-                                        if shallow
+                                        if elided_page
                                         else durable_transcripts.full(forge, session_id)
                                     )
                                 except (RuntimeError, ValueError):
@@ -6111,6 +6571,10 @@ def create_router(
                                         _sanitize_log(rebuilt_tail),
                                     )
                                     return _maybe_elide(durable)
+                                if durable is not None:
+                                    # The rebuild says the live body is not behind: do not
+                                    # rebuild again for this pair of tails.
+                                    _fault_c_cleared_put(sid_str, (durable_tail, live_tail))
                             else:
                                 # Warm + live complete (durable not ahead, or same settled
                                 # tail = segmentation-only difference) — no rebuild, serve live.
@@ -6146,9 +6610,9 @@ def create_router(
             # tail=N reads only the end of the log (bounded windows), so it is not cached.
             if tail:
                 return _maybe_elide(await forge.get_transcript(session_id, tail_turns=tail))
-            # Shallow reads (every client poll) come from the per-seq cache; a stopped session
-            # rebuilds once, not on every poll. Full reads are single-flight per session.
-            if shallow and turn_id is None:
+            # Reads that answer elided turns (every client poll) come from the incremental
+            # shallow fold, never from a rebuild of the whole log. Full reads share one rebuild.
+            if elided_page and turn_id is None:
                 return _maybe_elide(await durable_transcripts.shallow(forge, session_id))
             return _maybe_elide(await durable_transcripts.full(forge, session_id))
         except RuntimeError as e:
@@ -6381,6 +6845,11 @@ def create_router(
                         payload = response.json()
                         if isinstance(payload, dict):
                             return payload, None
+                    if _broker_lacks_tool_result(response):
+                        # The broker has the per-id endpoint and simply does not hold this
+                        # result (a restart dropped it from memory). Its history cannot have
+                        # it either: go to the durable log, never the whole live history.
+                        raise _ToolResultNotLiveError(tool_use_id)
                     # (2) 404: an OLD broker that never had the per-id endpoint. Its FULL
                     # conversation-history still carries every tool_result inline (it ignores
                     # `detail`), and it is the ONLY live source for the large image results a
@@ -6402,6 +6871,8 @@ def create_router(
                             found = _scan(turns)
                             if found is not None:
                                 return found, turns
+            except _ToolResultNotLiveError:
+                pass
             except (ValueError, httpx.HTTPStatusError, httpx.RequestError) as e:
                 logger.info(
                     "Live tool-result fetch failed for session %s; trying durable log: %s",
@@ -6409,12 +6880,17 @@ def create_router(
                     _sanitize_log(e),
                 )
 
-        # (3) Durable-log rebuild → workspace fallback (stopped/seed-only sessions).
-        try:
-            transcript = await durable_transcripts.full(forge, session_id)
-        except (RuntimeError, ValueError):
-            transcript = _fallback_workspace_transcript(session) or {"turns": []}
-        turns = transcript.get("turns", []) if isinstance(transcript, dict) else []
+        # (3) The durable log: only the rows that hold this tool call, never a rebuild of the
+        # whole transcript (hundreds of MB on a big session). A session with no event log
+        # (seq 0: an archive or workspace transcript) still reads that stored transcript.
+        if await forge.durable_latest_seq(session_id) > 0:
+            turns = await forge.find_tool_turns(session_id, tool_use_id)
+        else:
+            try:
+                transcript = await durable_transcripts.full(forge, session_id)
+            except (RuntimeError, ValueError):
+                transcript = _fallback_workspace_transcript(session) or {"turns": []}
+            turns = transcript.get("turns", []) if isinstance(transcript, dict) else []
         found = _scan(turns)
         if found is not None:
             return found, turns
@@ -6897,9 +7373,11 @@ def create_router(
         },
     )
     async def get_session_transcript(
+        request: Request,
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Return the persisted session transcript directly from workspace storage."""
+        await _authorize_transcript_read(request, session_id)
         try:
             return await durable_transcripts.full(forge, session_id)
         except LookupError:
@@ -6929,10 +7407,12 @@ def create_router(
         },
     )
     async def download_session_transcript(
+        request: Request,
         session_id: UUID = Path(description="Unique session identifier"),
         format: str = Query(default="md", pattern="^(md|json)$"),
     ) -> FileResponse:
         """Download the persisted transcript as Markdown or JSON."""
+        await _authorize_transcript_read(request, session_id)
         try:
             path = await forge.get_transcript_download_path(session_id, format)
         except LookupError:
@@ -6987,9 +7467,11 @@ def create_router(
         },
     )
     async def get_session_archive_manifest(
+        request: Request,
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> dict:
         """Return the workspace-backed archive manifest for a session."""
+        await authorize_session(request, session_service, session_id, "read")
         try:
             return await forge.get_archive_manifest(session_id)
         except LookupError:

@@ -282,7 +282,7 @@ class TestValuesDefaults:
         broker = values_yaml["broker"]
         assert broker["cliBinary"] == "claude"
         assert broker["remoteControlPermissionMode"] == ""
-        assert broker["maxPresentedFileBytes"] == 52_428_800
+        assert broker["maxPresentedFileBytes"] == 0  # no limit unless an operator sets one
 
     def test_external_api_token_uses_secret_reference(self, values_yaml):
         """Outbound service credentials are references, never inline values."""
@@ -456,35 +456,29 @@ class TestDeploymentTemplate:
 
         assert pod_spec["securityContext"]["fsGroupChangePolicy"] == "OnRootMismatch"
 
-    @pytest.mark.parametrize("repo_url", ["", "https://github.com/org/repo"])
-    def test_services_setup_precreates_dynamic_nginx_include(self, tmp_path, repo_url):
-        """nginx must not wait on devrunner for the include it loads at startup."""
+    def test_pod_has_no_local_service_path(self, tmp_path):
+        """The terminal sidecar is served; no /svc/ route or services include is."""
+        rendered = _render_skuld_chart(tmp_path, {"session": {"id": "abc"}})
+        pod_spec = _deployment_from_rendered(rendered)["spec"]["template"]["spec"]
+
+        assert "initContainers" not in pod_spec
+        nginx = next(c for c in pod_spec["containers"] if c["name"] == "nginx")
+        assert [m["name"] for m in nginx["volumeMounts"]] == ["nginx-config"]
+        assert "devrunner" in [c["name"] for c in pod_spec["containers"]]
+        assert "location /terminal/" in rendered
+        assert ".services" not in rendered
+        assert "/svc" not in rendered
+
+    def test_retired_port_range_value_still_renders(self, tmp_path):
+        """Values written for the removed service runner must not break a release."""
         rendered = _render_skuld_chart(
-            tmp_path, {"session": {"id": "abc"}, "git": {"repoUrl": repo_url}}
+            tmp_path, {"localServices": {"portRange": {"start": 9001, "end": 9020}}}
         )
-        pod_spec = _deployment_from_rendered(rendered)["spec"]["template"]["spec"]
-        init_containers = pod_spec["initContainers"]
 
-        assert init_containers[-1]["name"] == "services-setup"
-        script = init_containers[-1]["args"][0]
-        assert 'WORKSPACE="/volundr/sessions/abc/workspace"' in script
-        assert 'mkdir -p "$WORKSPACE/.services"' in script
-        assert 'touch "$WORKSPACE/.services/nginx.conf"' in script
-        assert init_containers[-1]["securityContext"] == {
-            "runAsUser": 1000,
-            "allowPrivilegeEscalation": False,
-        }
-        assert init_containers[-1]["volumeMounts"] == [
-            {"name": "sessions", "mountPath": "/volundr/sessions"}
+        assert "devrunner" in [
+            c["name"]
+            for c in _deployment_from_rendered(rendered)["spec"]["template"]["spec"]["containers"]
         ]
-        assert not any(".services" in " ".join(c.get("args", [])) for c in init_containers[:-1])
-
-    def test_services_setup_omitted_without_local_services(self, tmp_path):
-        """No nginx include is rendered, so there is nothing to pre-create."""
-        rendered = _render_skuld_chart(tmp_path, {"localServices": {"enabled": False}})
-        pod_spec = _deployment_from_rendered(rendered)["spec"]["template"]["spec"]
-
-        assert "services-setup" not in [c["name"] for c in pod_spec.get("initContainers", [])]
 
     def test_has_no_reh_container(self, deployment_yaml):
         """Test deployment no longer contains the retired REH container."""
@@ -561,11 +555,8 @@ class TestDeploymentTemplate:
         deployment = _deployment_from_rendered(rendered)
         pod_spec = deployment["spec"]["template"]["spec"]
 
-        assert [container["name"] for container in pod_spec["initContainers"]] == [
-            "services-setup",
-            "write-config",
-        ]
-        assert pod_spec["initContainers"][1]["securityContext"] == {
+        assert [container["name"] for container in pod_spec["initContainers"]] == ["write-config"]
+        assert pod_spec["initContainers"][0]["securityContext"] == {
             "runAsUser": 1000,
             "runAsGroup": 1000,
             "runAsNonRoot": True,
@@ -1111,6 +1102,8 @@ def test_forge_controls_render_into_valid_skuld_configuration():
             "--set",
             "broker.codexReceiveMaxBytes=123456",
             "--set",
+            "broker.claudeSdkMaxMessageBytes=2097152",
+            "--set",
             "broker.pi.binary=/opt/pi",
         ],
         check=True,
@@ -1127,6 +1120,7 @@ def test_forge_controls_render_into_valid_skuld_configuration():
     assert settings.session.reasoning_effort == "high"
     assert settings.history_hydration_enabled is False
     assert settings.codex_receive_max_bytes == 123456
+    assert settings.claude_sdk_max_message_bytes == 2097152
     assert settings.pi.binary == "/opt/pi"
 
 
@@ -2274,3 +2268,41 @@ def test_claude_permission_mode_reaches_runtime_configuration(chart):
 @pytest.mark.parametrize("chart", ["skuld", "skuld-planner"])
 def test_no_claude_permission_mode_leaves_skulds_default(chart):
     assert "claude_permission_mode" not in _rendered_skuld_config(chart)
+
+
+class TestPresentedFileLimitRendering:
+    """0 means no limit: Helm's `default` treats 0 as empty, so the template must not use it."""
+
+    @staticmethod
+    def _broker_cfg(rendered: str) -> dict:
+        return next(
+            yaml.safe_load(doc["data"]["config.yaml"])
+            for doc in yaml.safe_load_all(rendered)
+            if isinstance(doc, dict)
+            and doc.get("kind") == "ConfigMap"
+            and "transport_adapter" in doc.get("data", {}).get("config.yaml", "")
+        )
+
+    def test_default_renders_no_limit(self, tmp_path):
+        assert self._broker_cfg(_render_skuld_chart(tmp_path, {}))["max_presented_file_bytes"] == 0
+
+    def test_an_explicit_zero_stays_zero(self, tmp_path):
+        rendered = _render_skuld_chart(tmp_path, {"broker": {"maxPresentedFileBytes": 0}})
+        assert self._broker_cfg(rendered)["max_presented_file_bytes"] == 0
+
+    def test_a_cap_set_on_purpose_renders_as_an_integer(self, tmp_path):
+        rendered = _render_skuld_chart(tmp_path, {"broker": {"maxPresentedFileBytes": 1073741824}})
+        assert self._broker_cfg(rendered)["max_presented_file_bytes"] == 1073741824
+
+
+def test_the_agent_container_is_resized_in_place_without_a_restart(tmp_path):
+    """Forge resizes the `skuld` container through the pod's resize subresource: the chart
+    says outright that neither cpu nor memory restarts it."""
+    rendered = _render_skuld_chart(tmp_path, {})
+    deployment = _deployment_from_rendered(rendered)
+    containers = deployment["spec"]["template"]["spec"]["containers"]
+    skuld = next(container for container in containers if container["name"] == "skuld")
+    assert skuld["resizePolicy"] == [
+        {"resourceName": "cpu", "restartPolicy": "NotRequired"},
+        {"resourceName": "memory", "restartPolicy": "NotRequired"},
+    ]

@@ -133,6 +133,16 @@ class FakeRuntime(VmRuntime):
     async def stop(self, lease, bootstrap):
         self.calls.append(("stop", bootstrap))
 
+    async def delete_preserved(self, session_id):
+        self.calls.append(("delete_preserved", session_id))
+
+    async def launch_lost(self, lease, bootstrap):
+        self.calls.append(("launch_lost", bootstrap))
+        return True
+
+    async def require_stoppable(self, lease, bootstrap):
+        self.calls.append(("require_stoppable", bootstrap))
+
     async def recycle(self, lease, bootstrap):
         self.calls.append(("recycle", bootstrap))
 
@@ -186,6 +196,7 @@ class BareRuntime(VmRuntime):
         return True
 
     async def stop(self, lease, bootstrap): ...
+    async def delete_preserved(self, session_id): ...
     async def close(self): ...
 
 
@@ -535,6 +546,8 @@ async def test_every_call_goes_to_the_hosts_platform_with_its_own_bootstrap():
     await runtime.start(lease, bootstrap)
     target = await runtime.target(lease, bootstrap)
     assert await runtime.ready(lease, bootstrap)
+    assert await runtime.launch_lost(lease, bootstrap)
+    await runtime.require_stoppable(lease, bootstrap)
     await runtime.stop(lease, bootstrap)
     await runtime.recycle(lease, bootstrap)
 
@@ -546,6 +559,8 @@ async def test_every_call_goes_to_the_hosts_platform_with_its_own_bootstrap():
         "start",
         "target",
         "ready",
+        "launch_lost",
+        "require_stoppable",
         "stop",
         "recycle",
     ]
@@ -606,6 +621,15 @@ async def test_stopping_on_a_refused_platform_reaches_the_child():
     await runtime.recycle(_lease(DARWIN), bootstrap)
 
     assert [call[0] for call in darwin.calls[-2:]] == ["stop", "recycle"]
+
+
+async def test_a_deleted_session_is_forgotten_on_every_platform():
+    linux, darwin = _both()
+    session_id = uuid4()
+
+    await _runtime(linux, darwin).delete_preserved(session_id)
+
+    assert linux.calls[-1] == darwin.calls[-1] == ("delete_preserved", session_id)
 
 
 async def test_a_platform_without_a_runtime_raises():

@@ -19,6 +19,13 @@ class UnitWorkspaceMissingError(RuntimeError):
     """A unit member was built before its unit root had a workspace to share."""
 
 
+#: Where a session's persistent scratch (/tmp per container and tool caches) lives.
+#: ``home``: the user's home claim (caches shared by the user's sessions; the home
+#: grows with every session's /tmp). ``workspace``: the session's own workspace
+#: claim, beside the workspace (one session's alone; it goes with the workspace).
+SCRATCH_VOLUMES = frozenset({"home", "workspace"})
+
+
 class StorageContributor(SessionContributor):
     """Provisions per-user home and per-session workspace PVCs."""
 
@@ -31,6 +38,7 @@ class StorageContributor(SessionContributor):
         admin_settings: dict | None = None,
         home_excluded_workload_types: list[str] | None = None,
         home_colocate: bool = False,
+        scratch_volume: str = "home",
         **_extra: object,
     ):
         """Create the contributor.
@@ -40,7 +48,14 @@ class StorageContributor(SessionContributor):
         home). ``home_colocate`` pins the pods
         that do mount a home to the node that already holds it; set it when the
         home claim is ReadWriteOnce, where a second node cannot attach it.
+        ``scratch_volume`` places the persistent scratch ``persistent_tmp``
+        asks for: on the ``home`` claim or on the session's ``workspace`` claim.
         """
+        if scratch_volume not in SCRATCH_VOLUMES:
+            raise ValueError(
+                f"scratch_volume must be one of {sorted(SCRATCH_VOLUMES)}, not {scratch_volume!r}"
+            )
+        self._scratch_volume = scratch_volume
         self._storage = storage
         self._default_home_enabled = home_enabled
         self._persistent_tmp = persistent_tmp
@@ -100,7 +115,7 @@ class StorageContributor(SessionContributor):
                 "enabled": True,
                 "existingClaim": home_pvc,
                 "mountPath": self._storage.home_mount_path,
-                "persistentTmp": self._persistent_tmp,
+                "persistentTmp": self._persistent_tmp and self._scratch_volume == "home",
             }
             if self._home_colocate:
                 values.update(_home_colocation_values(home_pvc))
@@ -114,6 +129,13 @@ class StorageContributor(SessionContributor):
                 "existingClaim": workspace_pvc,
                 "mountPath": self._storage.workspace_mount_path,
             }
+            if self._persistent_tmp and self._scratch_volume == "workspace":
+                values["persistence"]["scratch"] = True
+        elif self._persistent_tmp and self._scratch_volume == "workspace":
+            raise RuntimeError(
+                f"Session {session.id} has no workspace claim to hold its scratch "
+                "(scratch_volume: workspace)"
+            )
 
         return SessionContribution(values=values)
 

@@ -144,6 +144,25 @@ class FluxHelmReleases:
             _content_type="application/merge-patch+json",
         )
 
+    async def _json_patch_helmrelease(
+        self, name: str, operations: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Apply JSON patch operations to a HelmRelease.
+
+        Each replaces its subtree whole, so values the new one no longer sets are
+        dropped, without a resourceVersion to conflict with Flux's status writes.
+        """
+        api = await self._get_api()
+        return await api.patch_namespaced_custom_object(
+            group=HELMRELEASE_GROUP,
+            version=HELMRELEASE_VERSION,
+            namespace=self._namespace,
+            plural=HELMRELEASE_PLURAL,
+            name=name,
+            body=operations,
+            _content_type="application/json-patch+json",
+        )
+
     async def _replace_helmrelease(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
         """Replace a HelmRelease whole; its metadata.resourceVersion makes it a guarded write.
 

@@ -48,6 +48,16 @@ def _directory(tmp_path):
 
 
 class TestProvisioning:
+    def test_the_token_limit_must_be_positive(self, tmp_path) -> None:
+        with pytest.raises(ValueError, match="token_rate_limit_max"):
+            _target(tmp_path, token_rate_limit_max=0)
+
+    async def test_there_is_no_pinned_version_to_upgrade(self, tmp_path) -> None:
+        target = _target(tmp_path)
+        await target.provision_memory_system(TENANT)
+        await _settle(target)
+        assert await target.upgrade_memory_systems() == []
+
     async def test_the_first_call_starts_it_in_the_background(self, tmp_path) -> None:
         target = _target(tmp_path)
         record = await target.provision_memory_system(TENANT)
@@ -74,6 +84,8 @@ class TestProvisioning:
         assert env["GBRAIN_ADMIN_BOOTSTRAP_TOKEN"] == token
         runner = json.loads((directory / "runtime.json").read_text())
         assert runner["environment"]["GBRAIN_ADMIN_BOOTSTRAP_TOKEN"] == token
+        assert runner["environment"]["GBRAIN_OAUTH_TOKEN_RATE_LIMIT_MAX"] == "100000"
+        assert runner["environment"]["GBRAIN_OAUTH_TOKEN_RATE_LIMIT_WINDOW_MS"] == "900000"
         name, command, where = target._install.await_args.args
         assert name == KEY and where == directory
         assert command[-1] == str(directory / "runtime.json")

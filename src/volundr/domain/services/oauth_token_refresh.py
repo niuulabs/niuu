@@ -112,6 +112,57 @@ class OAuthTokenRefreshService:
             report.refreshed.append(label)
         return report
 
+    async def refresh_connection(
+        self, connection: IntegrationConnection, now: datetime | None = None
+    ) -> str | None:
+        """Refresh *connection*'s token now, whether or not it is due; None when it worked.
+
+        A session's MCP reconnect asks this first, so a token that went stale is renewed by
+        the reconnect itself. The answer is the reason the provider refused (and the
+        connection is flipped to sign-in needed, as the loop does), or None. A token the
+        secret engine renews (``renewal_owner``) is read through the engine, which renews it
+        when needed; a connection with nothing to refresh (no OAuth, no refresh token) is
+        left as it is (None).
+        """
+        now = now or datetime.now(UTC)
+        definition = self._registry.get_definition(connection.slug)
+        if definition is None:
+            return None
+        stored = await self._store.get(*credential_owner(connection), connection.credential_name)
+        if stored and stored.metadata.get("renewal_owner"):
+            try:
+                values = await self._store.get_value(
+                    *credential_owner(connection), connection.credential_name
+                )
+            except Exception as exc:
+                return f"the sign-in could not be renewed ({type(exc).__name__})"
+            return None if values else "the sign-in has no token"
+        team_spec = _client_credentials_spec(definition.team_install)
+        if team_spec is None and definition.oauth is None:
+            return None
+        await self._clients.load()
+        values = await self._store.get_value(
+            *credential_owner(connection), connection.credential_name
+        )
+        if not values:
+            return "the sign-in has no token"
+        mints = team_spec is not None and bool(values.get("client_id"))
+        if not mints and (definition.oauth is None or not values.get("refresh_token")):
+            return None
+        try:
+            if mints:
+                await self._mint(connection, team_spec, values, now)
+            else:
+                await self._refresh(connection, definition.oauth, values, now)
+        except Exception as exc:
+            label = f"{connection.slug}/{connection.owner_id}/{connection.credential_name}"
+            logger.error("Token refresh for %s failed: %s", label, exc)
+            await self._mark(
+                connection, state="auth_required", error_code=REFRESH_FAILED_ERROR_CODE
+            )
+            return "the provider refused the refresh"
+        return None
+
     def _mint_due(self, values: dict[str, str], now: datetime) -> bool:
         """A service account's token is due when absent or inside the skew window."""
         expires_at = _parse(values.get("expires_at"))

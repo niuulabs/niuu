@@ -302,6 +302,12 @@ iOS) wins the Dynamic Island.
   That changes the authentication model, so it is Jozef's and Damien's decision. The
   relay itself (option A) joins the stack after branch 19 once it is upstream-ready.
 
+  Built as `guild.peering` (`docs/operator/forge-peering.md`), with one difference: a
+  Forge does not `niuu join`. It keeps its own key in its credential store and the Guild
+  reads the public half from the Forge's registered URL, so no pairing code is handled
+  and requests may arrive out of order (replay is refused by nonce, not by timestamp
+  order).
+
 ## Left out
 
 These fork commits are records of the fork's own operation, not product changes:

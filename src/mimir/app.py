@@ -40,6 +40,7 @@ from mimir.mcp import MimirMcpServer
 from mimir.memory.systems import MemorySystems
 from mimir.registry import MimirRegistryStore
 from mimir.router import MimirRouter
+from niuu.cap_telemetry import health_counts
 from niuu.domain.services.token_scope import credential_allows_route
 from niuu.ports.identity import HeaderAuthenticationPort, InvalidTokenError
 from niuu.ports.mimir_facts import MimirFactPort
@@ -166,6 +167,9 @@ def create_app(config: MimirServiceConfig) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if memory_router is not None:
+            # Fatal when it cannot be done: the gateway must not run beside brains it
+            # was configured to upgrade and could not.
+            await memory_router.upgrade_provisioned_systems()
             memory_router.start()
         try:
             yield
@@ -310,6 +314,7 @@ def create_app(config: MimirServiceConfig) -> FastAPI:
             "status": "healthy",
             "name": config.name,
             "role": config.role,
+            "caps": health_counts(),
         }
         if memory_router is not None:
             body["memory"] = memory_router.systems_health()

@@ -2,10 +2,14 @@
   "name": "devrunner-cli-tools",
   "private": true,
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.325",
+    "@anthropic-ai/claude-code": "2.1.357",
     "@earendil-works/pi-coding-agent": "1.5.2",
-    "@openai/codex": "0.169.0",
+    "@openai/codex": "0.177.3",
     "@xai-official/grok": "1.0.85",
     "opencode-ai": "1.19.5"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.8"
   }
 }

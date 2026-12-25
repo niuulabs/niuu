@@ -104,6 +104,103 @@ def member_event_filters(snapshot: Mapping[str, Any], member: str) -> dict[str, 
     return next(iter(found.values()), {})
 
 
+def member_mcp_servers(snapshot: Mapping[str, Any], member: str) -> tuple[str, ...]:
+    """The MCP servers the member's session gets: its stages' ``mcpServers``, by catalogue name.
+
+    A run has one session per member, so stages that name different servers for the same
+    member are refused; a stage that names none (or an empty list) leaves the member to the
+    stages that do. Both spellings count, as for ``consumesEventTypes``.
+    """
+    found: dict[frozenset[str], tuple[str, ...]] = {}
+    for raw in _stage_members(snapshot):
+        if str(raw.get("personaId") or "") != member:
+            continue
+        declared = raw.get("mcpServers")
+        if declared is None:
+            declared = raw.get("mcp_servers")
+        if declared is None:
+            continue
+        if not isinstance(declared, list) or not all(
+            isinstance(name, str) and name.strip() for name in declared
+        ):
+            raise RunMemberError(
+                f"member {member!r} mcpServers must be a list of MCP server names, not {declared!r}"
+            )
+        names = tuple(dict.fromkeys(name.strip() for name in declared))
+        if names:
+            found.setdefault(frozenset(names), names)
+    if len(found) > 1:
+        raise RunMemberError(
+            f"member {member!r} is given different mcpServers by different stages but a "
+            "run has one session per member; give the member one set of mcpServers"
+        )
+    return next(iter(found.values()), ())
+
+
+#: The longest session definition key Forge takes (its ``SessionCreate.definition``).
+SESSION_DEFINITION_MAX_LENGTH = 100
+
+
+def member_effort(snapshot: Mapping[str, Any], member: str) -> str:
+    """The reasoning effort the member's session runs at: its stages' ``effort``.
+
+    ``reasoningEffort`` is the same field. A run has one session per member, so stages that
+    give the same member different efforts are refused; a stage that sets none leaves the
+    member to the stages that do. Empty when no stage sets one: the harness's own default.
+    """
+    return _member_setting(
+        snapshot, member, ("effort", "reasoningEffort"), "effort", "a reasoning effort level"
+    )
+
+
+def member_definition(snapshot: Mapping[str, Any], member: str) -> str:
+    """The Forge session definition (harness) the member's session runs on: its ``definition``.
+
+    One per member, as for ``effort``. Empty when no stage sets one: Forge then picks the
+    definition the member's model names in its catalogue.
+    """
+    definition = _member_setting(
+        snapshot, member, ("definition",), "definition", "a session definition key"
+    )
+    if len(definition) > SESSION_DEFINITION_MAX_LENGTH:
+        raise RunMemberError(
+            f"member {member!r} definition is {len(definition)} characters; Forge takes "
+            f"at most {SESSION_DEFINITION_MAX_LENGTH}"
+        )
+    return definition
+
+
+def _member_setting(
+    snapshot: Mapping[str, Any],
+    member: str,
+    keys: tuple[str, ...],
+    label: str,
+    description: str,
+) -> str:
+    """The one non-empty string the member's stages set under any of ``keys``, else empty."""
+    found: set[str] = set()
+    for raw in _stage_members(snapshot):
+        if str(raw.get("personaId") or "") != member:
+            continue
+        for key in keys:
+            value = raw.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise RunMemberError(
+                    f"member {member!r} {key} must be {description} (a non-empty string), "
+                    f"not {value!r}"
+                )
+            found.add(value.strip())
+    if len(found) > 1:
+        raise RunMemberError(
+            f"member {member!r} is given different {label} values by different stages "
+            f"({', '.join(sorted(found))}) but a run has one session per member; give the "
+            f"member one {label}"
+        )
+    return next(iter(found), "")
+
+
 def member_model(
     snapshot: Mapping[str, Any], member: str, *, launch_model: str, default_model: str
 ) -> str:

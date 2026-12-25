@@ -143,6 +143,7 @@ class TestReadAfter:
                 "role": None,
                 "request_id": "r1",
                 "payload": {"delta": {"text": "x"}},
+                "blob_refs": None,
                 "ts": ts,
             }
         ]
@@ -170,6 +171,7 @@ class TestReadAfter:
                 "role": "user",
                 "request_id": None,
                 "payload": '{"tool_use_id": "abc", "content": "ok"}',
+                "blob_refs": None,
                 "ts": datetime.now(UTC),
             }
         ]
@@ -192,6 +194,59 @@ class TestReadAfter:
         sql, *params = pool.fetch.call_args[0]
         assert "kind <> ALL($4::text[])" in sql and "ORDER BY seq ASC" in sql
         assert params == [sid, 7, 20, ["claude_hook", "terminal_frame"]]
+
+    async def test_read_after_kinds_keeps_only_those_kinds_in_the_query(self):
+        sid = uuid4()
+        pool = AsyncMock()
+        pool.fetch.return_value = []
+        log = PostgresSessionEventLog(pool)
+
+        await log.read_after_kinds(
+            sid, after_seq=3, limit=50, kinds=frozenset({"user", "peer_message"})
+        )
+
+        sql, *params = pool.fetch.call_args[0]
+        assert "kind = ANY($4::text[])" in sql and "ORDER BY seq ASC" in sql
+        assert params == [sid, 3, 50, ["peer_message", "user"]]
+
+    async def test_read_after_kinds_projects_payload_keys_in_the_query(self):
+        """Only the named keys leave Postgres; the blobs of the rest are not fetched."""
+        sid = uuid4()
+        kept_sha, dropped_sha = "a" * 64, "b" * 64
+        payload = json.dumps({"author": {"user_id": f"niuu-blob:v1:{kept_sha}"}})
+        pool = AsyncMock()
+        pool.fetch.side_effect = [
+            [
+                {
+                    "session_id": sid,
+                    "seq": 4,
+                    "kind": "user",
+                    "role": None,
+                    "request_id": None,
+                    "ts": datetime.now(UTC),
+                    "blob_refs": [dropped_sha, kept_sha],
+                    "payload": payload,
+                }
+            ],
+            [{"session_id": sid, "sha256": kept_sha, "encoding": "ascii", "data": b"u-ada"}],
+        ]
+        log = PostgresSessionEventLog(pool)
+
+        rows = await log.read_after_kinds(
+            sid,
+            after_seq=3,
+            limit=50,
+            kinds=frozenset({"user", "user_confirmed"}),
+            payload_keys=frozenset({"author"}),
+        )
+
+        sql, *params = pool.fetch.call_args_list[0][0]
+        assert "jsonb_each(l.payload)" in sql and "e.key = ANY($5::text[])" in sql
+        assert "WHERE payload IS NOT NULL" in sql and "ORDER BY seq ASC" in sql
+        assert params == [sid, 3, 50, ["user", "user_confirmed"], ["author"]]
+        _blob_sql, _sessions, hashes = pool.fetch.call_args_list[1][0]
+        assert hashes == [kept_sha]
+        assert [(row.seq, row.payload) for row in rows] == [(4, {"author": {"user_id": "u-ada"}})]
 
 
 class TestLatestSeq:
@@ -224,6 +279,7 @@ class TestDetectConflicts:
             "role": entry.role,
             "request_id": entry.request_id,
             "payload": entry.payload,
+            "blob_refs": None,
             "ts": entry.ts,
         }
 

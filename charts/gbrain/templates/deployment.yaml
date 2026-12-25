@@ -46,6 +46,11 @@ spec:
           env:
             - name: GBRAIN_HOME
               value: /data
+            # int: Helm reads a values number as a float, and 1e+06 would reach gbrain as 1.
+            - name: GBRAIN_OAUTH_TOKEN_RATE_LIMIT_MAX
+              value: {{ .Values.oauthTokenRateLimit.max | int | quote }}
+            - name: GBRAIN_OAUTH_TOKEN_RATE_LIMIT_WINDOW_MS
+              value: {{ .Values.oauthTokenRateLimit.windowMs | int | quote }}
             - name: GBRAIN_ADMIN_BOOTSTRAP_TOKEN
               valueFrom:
                 secretKeyRef:

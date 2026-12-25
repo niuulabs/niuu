@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from uuid import UUID
 
 from volundr.domain.project_ports import ProjectConflictError, ProjectRepository
-from volundr.domain.projects import ForgeProject, ProjectReceipt
+from volundr.domain.projects import ForgeProject, ProjectMember, ProjectReceipt
 
 
 class PostgresProjectRepository(ProjectRepository):
@@ -111,7 +112,9 @@ class PostgresProjectRepository(ProjectRepository):
         )
         return self._project(row) if row else None
 
-    async def register(self, project: ForgeProject) -> ForgeProject:
+    async def register(
+        self, project: ForgeProject, members: Sequence[ProjectMember] = ()
+    ) -> ForgeProject:
         # The project and its creator's `owner` membership are one transaction: a project
         # without an owner member could not be reached by anyone.
         async with self._pool.acquire() as connection:
@@ -134,6 +137,17 @@ class PostgresProjectRepository(ProjectRepository):
                         project.id,
                         project.owner_id,
                         project.tenant_id,
+                    )
+                for member in members if row else ():
+                    await connection.execute(
+                        "INSERT INTO project_members(project_id, user_id, tenant_id, role, "
+                        "added_by) VALUES($1,$2,$3,$4,$5) "
+                        "ON CONFLICT(project_id, user_id) DO UPDATE SET role = $4",
+                        project.id,
+                        member.user_id,
+                        member.tenant_id,
+                        member.role.value,
+                        member.added_by,
                     )
         if row:
             return self._project(row)

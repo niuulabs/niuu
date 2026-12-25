@@ -50,8 +50,18 @@ class RecordingRuntime(VmRuntime):
         self.calls.append("ready")
         return True
 
+    async def launch_lost(self, lease, bootstrap):
+        self.calls.append("launch_lost")
+        return True
+
+    async def require_stoppable(self, lease, bootstrap):
+        self.calls.append("require_stoppable")
+
     async def stop(self, lease, bootstrap):
         self.calls.append("stop")
+
+    async def delete_preserved(self, session_id):
+        self.calls.append(("delete_preserved", session_id))
 
     async def close(self):
         self.calls.append("close")
@@ -60,6 +70,17 @@ class RecordingRuntime(VmRuntime):
 @pytest.fixture(autouse=True)
 def _clear_instances():
     RecordingRuntime.instances.clear()
+
+
+async def test_a_deleted_session_is_forgotten_by_every_profile():
+    direct = RecordingRuntime(name="docker")
+    openshell = RecordingRuntime(name="openshell")
+    session_id = uuid4()
+
+    runtime = ProfiledVmRuntime(default=direct, profiles={"openshell": openshell})
+    await runtime.delete_preserved(session_id)
+
+    assert direct.calls[-1] == openshell.calls[-1] == ("delete_preserved", session_id)
 
 
 async def test_routes_session_and_lease_operations_by_profile():
@@ -100,6 +121,8 @@ async def test_routes_session_and_lease_operations_by_profile():
     await runtime.start(lease, bootstrap)
     assert (await runtime.target(lease, bootstrap)).connect_host == "openshell"
     assert await runtime.ready(lease, bootstrap)
+    assert await runtime.launch_lost(lease, bootstrap)
+    await runtime.require_stoppable(lease, bootstrap)
     await runtime.stop(lease, bootstrap)
     await runtime.close()
 
@@ -112,6 +135,8 @@ async def test_routes_session_and_lease_operations_by_profile():
         "start",
         "target",
         "ready",
+        "launch_lost",
+        "require_stoppable",
         "stop",
         "close",
     ]

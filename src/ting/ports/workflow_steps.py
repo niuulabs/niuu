@@ -36,13 +36,18 @@ class StepRunDefinition:
 
     ``graph`` is the portable graph with every ``include`` already resolved;
     ``persona_definitions`` maps each stage member alias to its persona document and
-    ``persona_refs`` to the pin the session must run.
+    ``persona_refs`` to the pin the session must run. ``owner_id``, ``run_slug`` and
+    ``run_name`` name whose run it is, for the progress the engine tells the owner about;
+    empty when the definition does not come from a run.
     """
 
     graph: Mapping[str, Any]
     persona_definitions: Mapping[str, Mapping[str, Any]]
     persona_refs: Mapping[str, PersonaRef]
     workflow_name: str = ""
+    owner_id: str = ""
+    run_slug: str = ""
+    run_name: str = ""
 
 
 @dataclass(frozen=True)

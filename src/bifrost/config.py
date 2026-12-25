@@ -259,8 +259,27 @@ def _default_models() -> list[ManagedModelConfig]:
             supports_thinking=True,
         ),
         ManagedModelConfig(
-            # Claude Opus 5.5 (released 2026-09-22) is the catalogue's Opus row, replacing
-            # Opus 4.8. The older Opus ids stay served by Anthropic, so a client that keeps
+            # Claude Opus 5.6 (released 2026-12-21, first in Claude Code 2.1.354) is listed
+            # beside Opus 5.5, which stays the default Claude model.
+            id="claude-opus-5-6",
+            name="Claude Opus 5.6",
+            vendor="anthropic",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#A855F7",
+            description=(
+                "Anthropic's newest Opus — for long-running agentic coding and knowledge "
+                "work; 1M-token context. Needs Claude Code 2.1.354 or newer."
+            ),
+            # Claude Opus 5.6 is $4 in / $20 out per 1M tokens (blended shown).
+            cost_per_million_tokens=12.0,
+            session_definition="skuldClaudeInteractive",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            # Claude Opus 5.5 (released 2026-09-22) replaced Opus 4.8 and stays the default
+            # Claude model. The older Opus ids stay served by Anthropic, so a client that keeps
             # sending one is not broken — it just no longer appears here.
             id="claude-opus-5-5",
             name="Claude Opus 5.5",
@@ -269,11 +288,31 @@ def _default_models() -> list[ManagedModelConfig]:
             tier=ManagedModelTier.FRONTIER,
             color="#8B5CF6",
             description=(
-                "Anthropic's newest Opus — close to Fable 5.1 on most work at a lower "
+                "Anthropic's previous Opus — close to Fable 5.1 on most work at a lower "
                 "price; 1M-token context. Needs Claude Code 2.1.280 or newer."
             ),
             # Claude Opus 5.5 is $4 in / $20 out per 1M tokens (blended shown).
             cost_per_million_tokens=12.0,
+            session_definition="skuldClaudeInteractive",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            # Claude Sonnet 5.6 (released 2026-12-21, first in Claude Code 2.1.354) is listed
+            # beside Sonnet 5, which running sessions and saved launch specs still name.
+            id="claude-sonnet-5-6",
+            name="Claude Sonnet 5.6",
+            vendor="anthropic",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.BALANCED,
+            color="#3B82F6",
+            description=(
+                "Anthropic's newest Sonnet — the best mix of speed and intelligence for "
+                "well-scoped coding and agent work; 1M-token context. Needs Claude Code "
+                "2.1.354 or newer."
+            ),
+            # Claude Sonnet 5.6 is $2 in / $10 out per 1M tokens (blended shown).
+            cost_per_million_tokens=6.0,
             session_definition="skuldClaudeInteractive",
             supports_tools=True,
             supports_thinking=True,
@@ -298,6 +337,47 @@ def _default_models() -> list[ManagedModelConfig]:
         # (released 2026-09-22, Codex CLI 0.157.0+) join it; GPT-5.6 Sol and Terra stay
         # listed because running sessions and saved launch specs still name them.
         ManagedModelConfig(
+            # GPT-6.3 Astra (released 2026-12-11; first in Codex CLI 0.177.3's bundled
+            # metadata, with low..max plus ultra) is listed beside GPT-6.2 Astra and
+            # GPT-6 Astra, which stays the default Codex model.
+            id="gpt-6.3-astra",
+            name="GPT-6.3 Astra",
+            vendor="openai",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#047857",
+            description=(
+                "OpenAI GPT-6.3 Astra — the newest Astra, for complex coding and "
+                "professional work; 1.05M-token context, 128k output; defaults to Ultra "
+                "reasoning. Needs Codex CLI 0.177.3 or newer."
+            ),
+            # GPT-6.3 Astra is $8 in / $40 out per 1M tokens; use the output rate.
+            cost_per_million_tokens=40.0,
+            session_definition="skuldCodex",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            # GPT-6.2 Astra (released 2026-11-17, Codex CLI 0.170.0+) is listed beside
+            # GPT-6 Astra, which stays the default Codex model.
+            id="gpt-6.2-astra",
+            name="GPT-6.2 Astra",
+            vendor="openai",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#065F46",
+            description=(
+                "OpenAI GPT-6.2 Astra — OpenAI's most capable model for complex coding "
+                "and professional work, at 20% below GPT-6 Astra; defaults to Ultra "
+                "reasoning. Needs Codex CLI 0.170.0 or newer."
+            ),
+            # GPT-6.2 Astra is $8 in / $40 out per 1M tokens; use the output rate.
+            cost_per_million_tokens=40.0,
+            session_definition="skuldCodex",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
             id="gpt-6-astra",
             name="GPT-6 Astra",
             vendor="openai",
@@ -311,6 +391,25 @@ def _default_models() -> list[ManagedModelConfig]:
             ),
             # GPT-6 Astra is $10 in / $50 out per 1M tokens; use the output rate.
             cost_per_million_tokens=50.0,
+            session_definition="skuldCodex",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            # GPT-6.2 Sol (released 2026-11-17 with GPT-6.2 Astra; in Codex CLI 0.172.0's
+            # bundled metadata with low..max plus ultra) is listed beside GPT-6 Sol.
+            id="gpt-6.2-sol",
+            name="GPT-6.2 Sol",
+            vendor="openai",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#0F766E",
+            description=(
+                "OpenAI GPT-6.2 Sol — fast, go-to model for coding and everyday agent "
+                "work at a quarter of GPT-6.2 Astra's price; defaults to Ultra reasoning"
+            ),
+            # GPT-6.2 Sol is $2 in / $10 out per 1M tokens; use the output rate.
+            cost_per_million_tokens=10.0,
             session_definition="skuldCodex",
             supports_tools=True,
             supports_thinking=True,
@@ -405,6 +504,48 @@ def _default_models() -> list[ManagedModelConfig]:
             description="xAI Grok 4.6 agentic coding model (ACP over stdio).",
             cost_per_million_tokens=None,
             session_definition="skuldGrok",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        # Google Gemini 4 through Antigravity CLI (`agy acp`). `agy models` lists each one
+        # per effort level (`gemini-4-neon-high`); the session sends the base id with the
+        # chosen effort, and the ids must match `agy models` exactly.
+        ManagedModelConfig(
+            id="gemini-4-neon",
+            name="Gemini 4 Neon",
+            vendor="google",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#4285F4",
+            description="Google Gemini 4 Neon through the Antigravity CLI (ACP over stdio).",
+            cost_per_million_tokens=None,
+            session_definition="skuldGemini",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            id="gemini-4-carbon",
+            name="Gemini 4 Carbon",
+            vendor="google",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.FRONTIER,
+            color="#4285F4",
+            description="Google Gemini 4 Carbon through the Antigravity CLI (ACP over stdio).",
+            cost_per_million_tokens=None,
+            session_definition="skuldGemini",
+            supports_tools=True,
+            supports_thinking=True,
+        ),
+        ManagedModelConfig(
+            id="gemini-4-hydrogen",
+            name="Gemini 4 Hydrogen",
+            vendor="google",
+            provider=ManagedModelProvider.CLOUD,
+            tier=ManagedModelTier.BALANCED,
+            color="#4285F4",
+            description="Google Gemini 4 Hydrogen through the Antigravity CLI (ACP over stdio).",
+            cost_per_million_tokens=None,
+            session_definition="skuldGemini",
             supports_tools=True,
             supports_thinking=True,
         ),

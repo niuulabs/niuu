@@ -410,8 +410,10 @@ systemctl enable --now openshell-gateway
             session, _ = self._session(bootstrap)
             manager = await self._manager(lease, bootstrap)
             await manager.stop(session)
-            # Do not release the VM until a complete, fsynced archive exists.
-            await self._archive_data(lease, bootstrap)
+            # Do not release the VM until a complete, fsynced archive exists, unless the
+            # session is being deleted.
+            if not lease.discard:
+                await self._archive_data(lease, bootstrap)
         manager = self._managers.pop(str(lease.id), None)
         if manager:
             await manager[1].close()

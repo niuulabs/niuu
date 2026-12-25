@@ -51,6 +51,10 @@ class ProfiledVmRuntime(VmRuntime):
     def _for_profile(self, profile: str) -> VmRuntime:
         return self._profiles.get(profile, self._default)
 
+    def runtime_for(self, session: Session) -> VmRuntime:
+        """The runtime that runs ``session``."""
+        return self._for_session(session)
+
     def _for_session(self, session: Session) -> VmRuntime:
         profile = str(session.workload_config.get("compute_profile") or "").strip()
         if not profile and self._default_profile is not None:
@@ -154,8 +158,19 @@ class ProfiledVmRuntime(VmRuntime):
     async def ready(self, lease: SlotLease, bootstrap: MachineBootstrap) -> bool:
         return await self._for_profile(lease.profile).ready(lease, bootstrap)
 
+    async def launch_lost(self, lease: SlotLease, bootstrap: MachineBootstrap) -> bool:
+        return await self._for_profile(lease.profile).launch_lost(lease, bootstrap)
+
+    async def require_stoppable(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
+        await self._for_profile(lease.profile).require_stoppable(lease, bootstrap)
+
     async def stop(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
         await self._for_profile(lease.profile).stop(lease, bootstrap)
+
+    async def delete_preserved(self, session_id: UUID) -> None:
+        # Any profile may have run the session: each deletes what it kept.
+        for runtime in (self._default, *self._profiles.values()):
+            await runtime.delete_preserved(session_id)
 
     async def close(self) -> None:
         seen: set[int] = set()

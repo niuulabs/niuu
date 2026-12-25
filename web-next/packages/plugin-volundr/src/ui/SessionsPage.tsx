@@ -608,14 +608,16 @@ function PodEntry({
                     {!invited && ownerName ? ` · ${ownerName}` : ''}
                   </span>
                 )}
-                <span
-                  className="forge-session-harness"
-                  data-harness={harness}
-                  title={originBadge ? `Imported from ${originBadge}` : session.model}
-                  data-testid={originBadge ? `session-origin-badge-${session.id}` : undefined}
-                >
-                  {modelLabel}
-                </span>
+                {modelLabel && (
+                  <span
+                    className="forge-session-harness"
+                    data-harness={harness}
+                    title={originBadge ? `Imported from ${originBadge}` : session.model}
+                    data-testid={originBadge ? `session-origin-badge-${session.id}` : undefined}
+                  >
+                    {modelLabel}
+                  </span>
+                )}
                 {unit && (
                   <span
                     className="forge-session-row__unit"
@@ -1311,7 +1313,10 @@ export function SessionsPage() {
     if (requestedSessionId) setOpenProjectId(null);
   }
   const openProjectGroup = sidebarGroups.find((group) => group.id === openProjectId);
-  const openProjectRecord = (projects.data ?? []).find((project) => project.id === openProjectId);
+  // Each Forge holding the project lists its own copy; open an active one, as the sidebar does.
+  const openProjectCopies = (projects.data ?? []).filter((project) => project.id === openProjectId);
+  const openProjectRecord =
+    openProjectCopies.find((project) => project.status === 'active') ?? openProjectCopies[0];
   const resolvedSelectedSessionId = useMemo(() => {
     if (allSessions.length === 0) return null;
     if (requestedSessionId) {
@@ -2153,6 +2158,11 @@ export function SessionsPage() {
                   onRoomWorkers={handleRoomWorkers}
                   workersInList
                   onDockOpenChange={setDockOpen}
+                  onBackToSessions={() => {
+                    setSelectedSessionId(null);
+                    setOpenProjectId(null);
+                    void navigate({ to: '/volundr/sessions' });
+                  }}
                   onBackToUnread={
                     filter === 'unread'
                       ? () => {

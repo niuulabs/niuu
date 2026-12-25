@@ -18,8 +18,10 @@ from niuu.adapters.http_integrations import (
     HTTPIntegrationRepository,
     UnsupportedIntegrationQueryError,
 )
+from niuu.domain.connection_adapters import ConnectionAdapters
 from tracker.ports import IssueTrackerProvider
 from volundr.adapters.inbound.rest_integrations import (
+    CredentialEnrollmentResponse,
     create_integrations_router,
 )
 from volundr.adapters.outbound.jira import JiraAdapter
@@ -243,9 +245,12 @@ class TestTrackerFactory:
 
     async def test_third_party_adapter_is_built_from_its_own_class(
         self,
-        tracker_factory: TrackerFactory,
+        mock_credential_store: AsyncMock,
         sample_connection: IntegrationConnection,
     ):
+        tracker_factory = TrackerFactory(
+            mock_credential_store, ConnectionAdapters(["acme.trackers.AcmeTracker"])
+        )
         conn = replace(sample_connection, adapter="acme.trackers.AcmeTracker")
         acme_class = MagicMock()
 
@@ -1298,3 +1303,37 @@ class TestIntegrationConnectionModel:
             updated_at=now,
         )
         assert conn.config["site_url"] == "https://test.com"
+
+
+@pytest.mark.parametrize(
+    ("method", "takes_code"),
+    [
+        ("claude_setup", True),
+        ("antigravity_login", True),
+        ("codex_device", False),
+        ("grok_device", False),
+    ],
+)
+def test_enrollment_response_asks_for_a_code_only_for_paste_code_sign_ins(method, takes_code):
+    now = datetime.now(UTC)
+    enrollment = CredentialEnrollment(
+        id=uuid4(),
+        connection_id=str(uuid4()),
+        owner_id="user-1",
+        tenant_id="tenant-1",
+        provider_slug="antigravity",
+        credential_name="antigravity-credentials",
+        method=method,
+        state=CredentialEnrollmentState.AWAITING_USER,
+        runner_ref={},
+        verification_uri="https://accounts.google.com/o/oauth2/auth?state=test-only",
+        user_code="",
+        expires_at=now + timedelta(minutes=15),
+        error_code="",
+        created_at=now,
+        updated_at=now,
+    )
+
+    response = CredentialEnrollmentResponse.from_domain(enrollment)
+
+    assert response.input_required is takes_code

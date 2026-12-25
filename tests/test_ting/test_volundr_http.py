@@ -196,6 +196,39 @@ class TestPortablePersonas:
 
 
 class TestSpawnSession:
+    @pytest.mark.parametrize(
+        ("persona", "expected"),
+        [("reviewer", {"persona_name": "reviewer"}), (None, {})],
+    )
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_a_persona_is_sent_as_a_persona_never_as_a_launch_spec(
+        self, adapter: VolundrHTTPAdapter, persona: str | None, expected: dict
+    ):
+        route = respx.post(SESSIONS_URL).mock(
+            return_value=httpx.Response(
+                200, json={"id": "ses-1", "name": "s", "status": "creating"}
+            )
+        )
+        await adapter.spawn_session(
+            SpawnRequest(
+                name="s",
+                repo="org/repo",
+                branch="feat/alpha",
+                model="m",
+                tracker_issue_id="ALPHA-1",
+                tracker_issue_url="",
+                system_prompt="",
+                initial_prompt="",
+                base_branch="dev",
+                persona=persona,
+            )
+        )
+
+        body = json.loads(route.calls.last.request.content)
+        assert "launch_spec" not in body
+        assert {k: v for k, v in body.items() if k == "persona_name"} == expected
+
     @pytest.mark.asyncio
     @respx.mock
     async def test_a_refusal_keeps_the_reason_forge_gave(self, adapter: VolundrHTTPAdapter):
@@ -1722,6 +1755,9 @@ class TestStepSessions:
         assert "persona_name" not in body
         assert body["source"]["branch"] == "feat/x"
         assert "system_prompt" not in body  # the member has no extra prompt
+        assert "mcp_servers" not in body  # the member asks for no MCP servers
+        assert "workload_config" not in body  # the member sets no effort
+        assert "definition" not in body  # Forge picks the model's session definition
         assert "coordination" not in body  # the run is in no project
         assert session.id == "ses-9"
         assert session.tracker_issue_id == "workflow:run"
@@ -1750,6 +1786,60 @@ class TestStepSessions:
         )
 
         assert json.loads(route.calls[0].request.content)["system_prompt"] == "Only touch probe/."
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_a_members_mcp_servers_are_sent_as_the_sessions_mcp_servers(
+        self, adapter: VolundrHTTPAdapter
+    ):
+        route = respx.post(SESSIONS_URL).mock(
+            return_value=httpx.Response(201, json={"id": "ses-9", "name": "n", "status": "created"})
+        )
+
+        await adapter.create_step_session(
+            StepSessionRequest(
+                name="n",
+                model="m",
+                persona_definition={},
+                tracker_issue_id="workflow:run",
+                run_id=contract.RUN_ID,
+                member="coder",
+                persona_alias="coder",
+                orchestration="engine",
+                mcp_servers=("example-mcp", "another-mcp"),
+            )
+        )
+
+        body = json.loads(route.calls[0].request.content)
+        assert body["mcp_servers"] == ["example-mcp", "another-mcp"]
+
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_a_members_effort_and_definition_are_sent_to_forge(
+        self, adapter: VolundrHTTPAdapter
+    ):
+        route = respx.post(SESSIONS_URL).mock(
+            return_value=httpx.Response(201, json={"id": "ses-9", "name": "n", "status": "created"})
+        )
+
+        await adapter.create_step_session(
+            StepSessionRequest(
+                name="n",
+                model="m",
+                persona_definition={},
+                tracker_issue_id="workflow:run",
+                run_id=contract.RUN_ID,
+                member="coder",
+                persona_alias="coder",
+                orchestration="engine",
+                reasoning_effort="high",
+                definition="skuldCodex",
+            )
+        )
+
+        body = json.loads(route.calls[0].request.content)
+        assert body["workload_config"] == {"reasoningEffort": "high"}
+        assert body["definition"] == "skuldCodex"
 
     @pytest.mark.asyncio
     @respx.mock

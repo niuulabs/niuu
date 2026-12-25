@@ -110,7 +110,7 @@ async function connections(page: Page, slug: string, failStart = false) {
 
 test('Codex shows startup, accepts keyboard activation, and completes', async ({ page }) => {
   const provider = await connections(page, 'codex');
-  const connect = page.getByRole('button', { name: 'Connect Codex' });
+  const connect = page.getByRole('button', { name: 'Connect OpenAI Codex (ChatGPT)' });
   await connect.focus();
   await page.keyboard.press('Enter');
   await expect(page.getByText('Preparing sign-in…')).toBeVisible();
@@ -120,12 +120,12 @@ test('Codex shows startup, accepts keyboard activation, and completes', async ({
     'https://auth.openai.com/codex/device',
   );
   provider.complete();
-  await expect(page.getByText('Codex account connected.')).toBeVisible();
+  await expect(page.getByText('OpenAI Codex (ChatGPT) account connected.')).toBeVisible();
 });
 
 test('Claude submits the authorization code and clears it', async ({ page }) => {
   await connections(page, 'claude-code');
-  await page.getByRole('button', { name: 'Connect Claude Code' }).click();
+  await page.getByRole('button', { name: 'Connect Claude Code (subscription)' }).click();
   const code = page.getByLabel('Authorization code');
   await expect(code).toHaveCSS('border-top-style', 'solid');
   await expect(code).toHaveCSS('border-top-width', '1px');
@@ -135,13 +135,13 @@ test('Claude submits the authorization code and clears it', async ({ page }) => 
   );
   await code.fill('test-browser-code');
   await page.getByRole('button', { name: 'Complete sign-in' }).click();
-  await expect(page.getByText('Claude Code account connected.')).toBeVisible();
+  await expect(page.getByText('Claude Code (subscription) account connected.')).toBeVisible();
   await expect(page.getByLabel('Authorization code')).toHaveCount(0);
 });
 
 test('a failed start stays retryable', async ({ page }) => {
   await connections(page, 'codex', true);
-  const connect = page.getByRole('button', { name: 'Connect Codex' });
+  const connect = page.getByRole('button', { name: 'Connect OpenAI Codex (ChatGPT)' });
   await connect.click();
   await expect(page.locator('.settings-shell__status--error')).toBeVisible();
   await expect(connect).toBeEnabled();
@@ -149,8 +149,8 @@ test('a failed start stays retryable', async ({ page }) => {
 
 test('cancelling a pending login stops the cached challenge', async ({ page }) => {
   await connections(page, 'codex');
-  await page.getByRole('button', { name: 'Connect Codex' }).click();
+  await page.getByRole('button', { name: 'Connect OpenAI Codex (ChatGPT)' }).click();
   await page.getByRole('button', { name: 'Cancel login' }).click();
   await expect(page.getByText('Login cancelled. Start it again to retry.')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Connect Codex' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Connect OpenAI Codex (ChatGPT)' })).toBeEnabled();
 });

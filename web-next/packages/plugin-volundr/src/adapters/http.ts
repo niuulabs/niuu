@@ -72,6 +72,7 @@ import type {
   SessionStartup,
   StartupStageState,
   ForgeProject,
+  ProjectTeamState,
   ParticipantRole,
   ParticipantStatus,
   ProjectRole,
@@ -666,6 +667,7 @@ function buildStartSessionBody(
     workspace_id: config.workspaceId,
     credential_names: config.credentialNames,
     integration_ids: config.integrationIds,
+    mcp_servers: config.mcpServers?.length ? config.mcpServers : undefined,
     resource_config: config.resourceConfig,
     system_prompt: config.systemPrompt,
     initial_prompt: config.initialPrompt,
@@ -2335,17 +2337,28 @@ export function buildVolundrHttpAdapter(
         projectMembersPath(project, `members/${encodeURIComponent(userId)}`),
       );
     },
+    getProjectTeamState: async (project) => {
+      try {
+        return await forgeClient.get<ProjectTeamState>(projectMembersPath(project, 'team'));
+      } catch (error) {
+        // A Forge from before shared teams has no such route: its team is its own.
+        if (error instanceof ApiClientError && error.status === 404) return null;
+        throw error;
+      }
+    },
     getTeamIntegrationCatalog: (project) =>
       forgeClient.get(projectMembersPath(project, 'integrations/catalog')),
     getTeamIntegrations: (project) => forgeClient.get(projectMembersPath(project, 'integrations')),
     connectTeamServiceAccount: (project, connect) =>
       forgeClient.post(projectMembersPath(project, 'integrations'), connect),
     startTeamOAuth: (project, slug, config) =>
-      forgeClient.post('/integrations/oauth/authorize-team', {
-        slug,
-        project_id: project.id,
-        config,
-      }),
+      forgeClient.post(
+        // The install starts on the Forge the project is shown from, or its home.
+        `/integrations/oauth/authorize-team${
+          project.instance_id ? `?instance_id=${encodeURIComponent(project.instance_id)}` : ''
+        }`,
+        { slug, project_id: project.id, config },
+      ),
     updateTeamIntegration: (project, connectionId, change) =>
       forgeClient.patch(
         projectMembersPath(project, `integrations/${encodeURIComponent(connectionId)}`),
@@ -2547,7 +2560,12 @@ export function buildVolundrHttpAdapter(
         : catalogClient.post<VolundrLaunchSpec>('/launch-specs', spec),
     deleteLaunchSpec: (id) => catalogClient.delete<void>(`/launch-specs/${id}`),
 
-    getAvailableMcpServers: () => forgeClient.get<McpServerConfig[]>('/mcp-servers'),
+    getAvailableMcpServers: (options) =>
+      forgeClient.get<McpServerConfig[]>(
+        options?.instanceId
+          ? `/mcp-servers?instance_id=${encodeURIComponent(options.instanceId)}`
+          : '/mcp-servers',
+      ),
     getAvailableSecrets: () => client.get<string[]>('/secrets'),
     createSecret: (name, data) =>
       client.post<{ name: string; keys: string[] }>('/secrets', { name, data }),
@@ -2720,11 +2738,12 @@ export function buildVolundrHttpAdapter(
       return turn;
     },
     getMessages: (sessionId) => loadMessages(sessionId),
-    sendMessage: async (sessionId, content) =>
+    sendMessage: async (sessionId, content, options) =>
       normalizeMessageDelivery(
         sessionId,
         await forgeClient.post<SessionMessageDeliveryPayload>(sessionPath(sessionId, '/messages'), {
           content,
+          ...(options?.requestId ? { request_id: options.requestId } : {}),
         }),
       ),
     subscribeMessages: (sessionId, callback) => {

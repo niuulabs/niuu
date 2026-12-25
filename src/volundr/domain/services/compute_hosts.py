@@ -35,6 +35,8 @@ from volundr.domain.compute import (
     ComputeLeaseBusyError,
     ComputeLeaseRepository,
     ComputeSlot,
+    HostSelector,
+    LeaseState,
 )
 from volundr.domain.compute_hosts import (
     EndpointKey,
@@ -51,6 +53,7 @@ from volundr.domain.compute_hosts import (
 )
 from volundr.domain.services.compute_pool import ComputePoolService
 from volundr.domain.session_runtimes import SessionRuntimeKind
+from volundr.domain.session_size import SlotSize
 from volundr.domain.vm_runtime import SlotLimits
 
 logger = logging.getLogger(__name__)
@@ -469,6 +472,37 @@ class ComputeHostService:
             if binding.state in LIVE_SLOT_STATES
         ]
 
+    def slot_size(self, host: RegisteredHost) -> SlotSize:
+        """What one session gets on ``host``."""
+        limits = _limits(self._executions.get(host.execution), host.platform)
+        return SlotSize(
+            machine=host.name,
+            tags=tuple(host.tags),
+            cpu=limits.cpu if limits else None,
+            memory_mib=limits.memory_mib if limits else None,
+            machine_cpus=host.facts.get("cpus"),
+            machine_memory_mib=host.facts.get("memory_mib"),
+        )
+
+    async def slot_sizes(
+        self, *, profile: str | None = None, selector: HostSelector | None = None
+    ) -> list[SlotSize]:
+        """:meth:`slot_size` of every machine a session may be placed on.
+
+        Those are the machines of ``profile`` carrying the selector's tags, with a slot
+        count, that take sessions now. When none of them does (all drained or unreachable),
+        all of them, so a size is not accepted only because its machine is away.
+        """
+        eligible = [
+            host
+            for host in await self.hosts()
+            if host.slots is not None
+            and (profile is None or host.profile == profile)
+            and (selector is None or selector.accepts(host.tags))
+        ]
+        accepting = [host for host in eligible if host.accepting]
+        return [self.slot_size(host) for host in accepting or eligible]
+
     def suggestion(self, host: RegisteredHost) -> tuple[int, tuple[str, ...]] | None:
         execution = self._executions.get(host.execution)
         return suggest_slots(
@@ -502,23 +536,62 @@ class ComputeHostService:
                 raise ComputeHostError("The host name must be a hostname label")
             changes["name"] = name
         if slots is not None and slots != host.slots:
-            if host.allocation_id is not None:
+            # A held host only grows: its sessions sit in slots 0..n-1 and keep them, and the
+            # new slots are made by the sessions placed in them. Lowering it would strand a
+            # live session above the new count, so that still waits for a drain.
+            if host.allocation_id is not None and (host.slots is None or slots < host.slots):
                 raise ComputeHostStateError(
-                    "Drain the host before changing its slots: sessions are placed by them"
+                    "Drain the host before lowering its slots: its sessions are placed by them"
                 )
             execution = self._execution(host.execution)
             self._require_slot_count(execution, slots)
             _platform_slots(host.platform, slots, execution)
             self._require_capacity(host, slots)
             changes["slots"] = slots
-        if not changes:
+        # A held host's allocation is grown too, also when an earlier grow saved the host
+        # but not its allocation: the allocation's count is what placement reads.
+        grow = slots is not None and host.allocation_id is not None
+        if not changes and not grow:
             return host
         updated = host.model_copy(update=changes)
-        try:
-            await self._repository.save(updated)
-        except HostConflictError as exc:
-            raise ComputeHostStateError(str(exc)) from exc
+        if changes:
+            try:
+                await self._repository.save(updated)
+            except HostConflictError as exc:
+                raise ComputeHostStateError(str(exc)) from exc
+        if grow:
+            await self._grow_allocation(updated.allocation_id, slots)
         return updated
+
+    async def _grow_allocation(self, allocation_id: UUID, slots: int) -> None:
+        """Raise a held host's allocation to ``slots`` while its sessions run.
+
+        The allocation's slot count is fixed when the host is claimed, so a grown host
+        would otherwise offer its new slots only after its next claim. Under the
+        allocation's operation lock (the one a bind holds) only the count grows: the live
+        bindings and their slot indices are untouched. The host is saved first, so a host
+        never has fewer slots than its allocation offers.
+        """
+        current = await self._compute.get(allocation_id)
+        if current is None or current.slots >= slots:
+            return  # nothing to grow: no lock taken, so a same-count save never waits
+        try:
+            async with self._compute.operation(allocation_id):
+                lease = await self._compute.get(allocation_id)
+                if (
+                    lease is None
+                    or lease.state in {LeaseState.DRAINING, LeaseState.RELEASED}
+                    or lease.slots >= slots
+                ):
+                    return
+                update: dict = {"slots": slots}
+                if lease.machine is not None and lease.machine.slots is not None:
+                    update["machine"] = lease.machine.model_copy(update={"slots": slots})
+                await self._compute.save(lease.model_copy(update=update))
+        except ComputeLeaseBusyError as exc:
+            raise ComputeHostStateError(
+                f"The host's allocation is busy ({exc}); set its slots again in a moment"
+            ) from exc
 
     async def drain(self, principal: Principal, host_id: UUID, *, remove: bool) -> RegisteredHost:
         """No new sessions. A held host leaves service once its allocation empties and is
@@ -695,9 +768,14 @@ class ComputeHostService:
                 pruned: tuple[str, ...] = ()
             except (RuntimeError, OSError) as exc:
                 pruned = (f"Forge could not prune the host's image cache: {_reason(exc)}",)
-            findings = await self._inspector.audit(
-                host, live_slots=[binding.slot for binding in live], clean=False
-            )
+            # Reached already here too: an audit that runs out of time is a finding. It
+            # proved nothing about the slots, so the host takes no sessions.
+            try:
+                findings = await self._inspector.audit(
+                    host, live_slots=[binding.slot for binding in live], clean=False
+                )
+            except TimeoutError as exc:
+                findings = (f"Forge could not finish the host's audit: {_reason(exc)}",)
             findings = (*pruned, *findings)
             observed = facts.get("platform")
             if observed != platform.value:

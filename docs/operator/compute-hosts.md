@@ -502,6 +502,22 @@ next check (`check_interval_seconds`, or **Check now**).
 
 ## Slots and reuse
 
+### What one session gets
+
+A session on a host gets its slot's limits (`computeHosts.slot` for Linux; a Mac's slot
+has none), whatever the machine's totals are. `GET /api/v1/forge/machines` and the
+`list_machines` tool report them per machine as `session_limits`. A launch's
+`resource_config` within them is accepted. One asking for more CPU or memory than a
+machine it may land on can give is refused, naming the machine and its limit: a slot's
+limit is never raised for one session, because Forge does not track how the sessions of
+a machine share its memory. The same applies to resizing a stopped session. A session
+stored with a larger size before this check must be resized down before it starts again.
+To give sessions more, raise `computeHosts.slot` and lower the hosts' slot counts to
+match. A runtime that gives each session a whole VM (no `slot_isolation`) has no slot
+limit to check, and `resource_config` changes nothing there.
+
+### Reuse
+
 A stopped session's slot is torn down at stop: its processes, units, namespace, rules,
 slice, user and directories go, and the stop fails, naming what is left, unless nothing
 of the slot remains. With `reuse_policy: reuse` (the built-in pool's), the slot then
@@ -528,7 +544,9 @@ host whose last check was clean is claimed:
   checks that no slot user is in `sudo`, `wheel`, `docker` or `adm`, that Nix
   `trusted-users` is root only, and that free space on `/` is at least
   `min_free_disk_mib`. When an allocation ends, the audit first clears that
-  allocation's bootstrap markers.
+  allocation's bootstrap markers. A Mac's audit looks for files in one walk of each
+  folder for all its free slots, and does not enter the storage of slots that run
+  sessions (`/var/lib/niuu/slots/<n>`): it goes with its session.
 
 A finding is an error log, a count on `volundr.compute.host.quarantined` (or
 `volundr.compute.host.unreachable`), and a red row with the finding. There is no
@@ -543,7 +561,7 @@ is retried. Capacity is never freed on a host nobody checked.
 | `compute.hosts.pairing_code_ttl_seconds` | 600 | How long a minted code can be used. Also bounded by the workload token's own lifetime | The join is refused (401); mint a new code |
 | `compute.hosts.check_interval_seconds` | 300 | How often every host is audited | — |
 | `compute.hosts.pending_check_interval_seconds` | 5 | How often a pending or unreachable host is retried; also the maintenance tick | — |
-| `compute.hosts.command_timeout_seconds` | 120 | One facts read or audit on a host | The check fails: the host is unreachable, with the reason |
+| `compute.hosts.command_timeout_seconds` | 120 | One facts read or audit on a host | The host ends the check and everything it started. An audit that runs out of time quarantines the host with that finding (it answered, so it is not unreachable); a facts read makes it unreachable, with the reason |
 | `compute.hosts.reserved_cpu` / `reserved_memory_mib` | required | What slot sizing leaves for the host itself | Too many slots is refused (422) or quarantines the host, with the arithmetic |
 | `compute.hosts.min_free_disk_mib` | required | Free space on `/` | Quarantined until space is freed |
 | `context` / `contexts` (CLI) | `local` | The Niuu host every CLI command talks to (`niuu context`); `--url` per run on `niuu remote` | An unconfigured active context fails every such command, naming `niuu context use` |
@@ -656,7 +674,8 @@ so the only boundary is a user. With shared slots (below) it runs several. Desig
 **Shared slots.** `computeHosts.darwin.sharedSlots: true` (the built-in catalog's
 `darwin_shared_slots`, the runtime's `shared_slots`) lets every Mac of this Forge run
 as many sessions as its slots, set per host like a Linux host's (Hosts → Edit slots,
-after a drain). Each slot `n` is its own user `niuu-slot-<n>` (uid `uid_base + n`) with
+after a drain to lower them; raising them works on a busy host too, from Edit slots or
+`niuu remote slots <host> <n>`: the new slots join beside the running sessions). Each slot `n` is its own user `niuu-slot-<n>` (uid `uid_base + n`) with
 its own home, workspace, launchd jobs and credential files, and the audit proves each
 slot clean on its own. What separates them is the user and nothing else, which is the
 operator's decision this setting records:
@@ -722,7 +741,9 @@ tmux (built from source, for the interactive Claude transport), OpenBao's agent 
 every download pinned by SHA-256. Forge fetches it onto the Mac
 with an anonymous registry pull, checks both digests, and unpacks it once per digest
 under `/var/lib/niuu/host-bundles`; it removes older ones when no session runs. The
-bundle is about 1 GB.
+bundle is about 1 GB. Every start runs Skuld and the agent CLIs from this release's bundle, a
+session started again in place after a release (or a restart of the Mac) included; a session
+that keeps running keeps the bundle it started with.
 
 **A session**, step by step (slot 0; slot `n` with shared slots has `n` in each name):
 
@@ -743,6 +764,40 @@ runs, removes its launchd domains, IPC objects, crontab, Nix profile, temporary 
 (including `/private/var/folders`) and directories, deletes the user and group, and then
 runs the darwin audit for the slot: anything left fails the stop, naming it, and the
 Mac is not offered again until it is clean.
+
+macOS keeps some of a user's files even from root over SSH: app containers TCC guards
+(`~/Library/Group Containers`, `~/Library/Containers`) and data vaults, which macOS
+daemons and the iOS Simulator create in the slot user's home. The archive leaves out
+the files root cannot open and archives the rest. Each such stop is an error log naming
+the folders left out and a count on `ravn.degraded` (`compute.host.archive.unreadable`),
+and those files are not restored. Give `sshd-keygen-wrapper` Full Disk Access on the Mac
+to archive what TCC guards; data-vault files stay unreadable. Any other error tar reports
+fails the stop with tar's own words.
+
+The archive is written to Forge's sessions volume (`computeHosts.dataDir`, sized by the
+chart's `storage.sessions.size`). A Mac's archive is measured before it is taken: one the
+volume cannot hold fails the stop with `Forge's sessions volume has N free …, and the
+workspace archive … needs at least M; raise the chart's storage.sessions.size`, counted on
+`ravn.cap.hits`. Forge does not retry that stop on its own: raise the volume, then start
+the session, and the start finishes the stop.
+
+Forge never removes what a session keeps in `/Users/Shared`: the archive holds only the
+session's own storage, and the slot's user (whose uid the next session gets) goes with the
+session. A stop of a session whose user owns files there is refused before anything of the
+session ends, naming them (`Session … was not stopped: its user niuu-slot-0 owns files on
+the Mac …`). Move what to keep into the session's workspace or give it to another account
+(`sudo chown -R <user> <path>`), delete the rest, then stop the session again.
+
+**When the Mac restarts**, macOS clears `/var/run`, and with it what a session's launchd
+job runs from; the session's storage in `/var/lib/niuu/slots/<n>` stays. Once Forge reaches
+the Mac again it starts the session again in place, with the files as they were: nothing is
+archived or restored. Each one is a warning log (`… lost its launch …`) and a count on
+`volundr.compute.launches_lost`. With FileVault on, macOS accepts no SSH login after a
+restart until someone unlocks the disk, so the sessions wait for that.
+
+A start of a session whose earlier stop did not finish (its archive or teardown failed)
+finishes that stop first, then starts the session in a slot of its own with the
+workspace restored. If the stop still fails, the start fails with its reason.
 
 **Paths.** A Mac has no mount namespaces, so the container paths a session and its
 agents are given (`/workspace`, `/home/skuld`, `/run/secrets`, an agent's home) are

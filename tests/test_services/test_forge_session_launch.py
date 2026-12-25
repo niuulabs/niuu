@@ -27,6 +27,7 @@ from volundr.domain.services.forge_session_launch import (
     with_forge_mcp,
     without_forge_mcp,
 )
+from volundr.domain.services.launch_spec import LaunchSpecNotFoundError
 from volundr.domain.services.session import SessionService
 
 
@@ -132,11 +133,13 @@ class TestMintAtStart:
         restarted = await forge.start(session)  # default spec, no grants of its own
         assert set(restarted.grants) == {ForgeMcpGrant.LIFECYCLE, ForgeMcpGrant.MESSAGE}
 
-    async def test_unknown_launch_spec_falls_to_the_default_spec(self) -> None:
+    async def test_unknown_launch_spec_refuses_the_start_and_changes_nothing(self) -> None:
         specs = StaticLaunchSpecs(default=_spec("default", "message"))
         forge = build_forge_app(launch_spec_provider=specs)
-        credential = await forge.start(await forge.session(), launch_spec="missing")
-        assert credential.grants == (ForgeMcpGrant.MESSAGE,)
+        session = await forge.session()
+        with pytest.raises(LaunchSpecNotFoundError):
+            await forge.session_service.start_session(session.id, launch_spec="missing")
+        assert await forge.sessions.get(session.id) == session
 
     async def test_bad_launch_spec_grant_fails_the_start(self) -> None:
         forge = build_forge_app(launch_spec_provider=StaticLaunchSpecs(_spec("bad", "root")))

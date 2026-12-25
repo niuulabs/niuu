@@ -235,6 +235,19 @@ class TestResolving:
         with pytest.raises(MimirConfigurationError, match="positive"):
             ProvisionedSystems(FakeMemoryDeployment(), build=gbrain_backend, retry_after_seconds=0)
 
+    async def test_upgrading_counts_each_system_changed(self, systems, deployment) -> None:
+        deployment.outdated = ["memory-a", "memory-b"]
+        assert await systems.upgrade_provisioned() == ["memory-a", "memory-b"]
+        assert systems.health()["provisioning"] == {"upgraded": 2}
+
+    async def test_an_upgrade_that_cannot_be_asked_for_raises(self, systems, deployment) -> None:
+        deployment.error = "Forbidden"
+        with pytest.raises(MemoryProvisioningFailedError, match="Forbidden"):
+            await systems.upgrade_provisioned()
+
+    async def test_without_provisioning_there_is_nothing_to_upgrade(self) -> None:
+        assert await MemorySystems({}, {}).upgrade_provisioned() == []
+
     async def test_closing_closes_the_target(self, brains, deployment) -> None:
         built = MemorySystems({}, {}, provisioned=_provisioned(deployment))
         deployment.make_ready("initech")
@@ -438,6 +451,19 @@ class TestRoutes:
             deployment.make_ready("initech")
             assert client.get("/mimir/memory/tools", headers=auth).status_code == 200
         assert deployment.created == 1
+
+    def test_starting_the_gateway_upgrades_the_provisioned_systems(self, tmp_path, forge) -> None:
+        client = self._client(tmp_path)
+        deployment = FakeMemoryDeployment.instances["app"]
+        assert deployment.upgrade_calls == 0
+        with client:
+            assert deployment.upgrade_calls == 1
+
+    def test_a_gateway_that_cannot_upgrade_does_not_start(self, tmp_path, forge) -> None:
+        client = self._client(tmp_path)
+        FakeMemoryDeployment.instances["app"].error = "Forbidden"
+        with pytest.raises(MemoryProvisioningFailedError, match="Forbidden"), client:
+            pass
 
     def test_a_failed_provisioning_is_a_502_naming_the_cause(self, tmp_path, forge) -> None:
         auth = {"Authorization": f"Bearer {session_token()}"}

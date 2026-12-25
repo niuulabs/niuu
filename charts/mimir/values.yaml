@@ -336,8 +336,10 @@ config:
     # `namespace`, database-only on its own CloudNativePG database, with its owner token
     # and signing key in Secrets there. Only orgs not in `tenants` are provisioned. Until
     # one answers, its org's requests get a 503 with Retry-After. The chart grants the
-    # gateway's ServiceAccount a Role in `namespace` (HelmReleases get/list/create,
-    # Secrets get/create, Services get), so give brains a namespace of their own.
+    # gateway's ServiceAccount a Role in `namespace` (HelmReleases
+    # get/list/create/patch, Secrets get/create, Services get), so give brains a namespace
+    # of their own. When the gateway starts it upgrades the brains it made to
+    # chartVersion, image and values; hand edits to their HelmReleases are replaced.
     provisioning:
       # -- Provision memory systems. When on, `systems` may be empty.
       enabled: false

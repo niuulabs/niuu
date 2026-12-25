@@ -3,33 +3,22 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import time
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from niuu.domain.models import RegisteredNode
+from niuu.domain.node_auth import signing_message
 from niuu.ports.node_verifier import NodeSignatureError, RegisteredNodeVerifier
 from niuu.ports.nodes import NodeRepository
+
+__all__ = ["Ed25519NodeVerifier", "signing_message"]
 
 #: Generic, uniform message for every rejection reason — an unknown node id
 #: and a bad signature must be indistinguishable to the caller, or a probe
 #: of node ids becomes an oracle for which ones exist.
 _AUTH_FAILED = "Node authentication failed"
-
-
-def signing_message(method: str, path: str, timestamp_ms: int, body: bytes) -> bytes:
-    """The exact bytes a node signs, and Guild re-derives, for one request.
-
-    ``timestamp_ms`` is Unix time in MILLISECONDS (not seconds) — a heartbeat
-    and a leave issued within the same second must both be able to advance
-    the strictly-increasing replay watermark. Shared between the adapter and
-    the CLI's node-signing code so the two sides can never silently drift
-    apart.
-    """
-    body_hash = hashlib.sha256(body).hexdigest()
-    return f"{method.upper()}\n{path}\n{timestamp_ms}\n{body_hash}".encode()
 
 
 class Ed25519NodeVerifier(RegisteredNodeVerifier):

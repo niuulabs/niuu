@@ -176,3 +176,53 @@ def test_the_policy_by_type() -> None:
     assert presented_file_safety_headers("image/svg+xml")["content-security-policy"] == "sandbox"
     assert presented_file_safety_headers("application/pdf") == {"x-content-type-options": "nosniff"}
     assert presented_file_safety_headers(None)["content-security-policy"] == "sandbox"
+
+
+def _unlimited_guild(tmp_path):
+    store = LocalPresentedFileStore(root=str(tmp_path))
+    forge = build_forge_app(presented_file_store=store, presented_file_max_bytes=0)
+    local = _instance(
+        "local",
+        base_url="embedded://local-forge",
+        tenant_id=TENANT,
+        is_default=True,
+        config={"transport": "embedded"},
+    )
+    app = FastAPI()
+    app.state.identity = AllowAllIdentityAdapter(user_repository=AsyncMock())
+    app.include_router(
+        create_volundr_router(
+            StubInstanceService([local]), embedded_forge_app=forge.app, presented_file_max_bytes=0
+        )
+    )
+    return TestClient(app), forge
+
+
+async def test_no_cap_by_default_a_large_file_goes_up_and_comes_back_whole(tmp_path) -> None:
+    from niuu.domain.presented_files import PRESENTED_FILE_DEFAULT_MAX_BYTES
+
+    assert PRESENTED_FILE_DEFAULT_MAX_BYTES == 0
+    client, forge = _unlimited_guild(tmp_path)
+    session = await forge.session("self")
+    credential = await forge.start(session)
+    auth = bearer(credential.token)
+    payload = bytes(range(256)) * 40_000  # 10 MB, well past the old 50 MB-style tiny test caps
+    put = client.put(
+        _url(session.id),
+        content=iter([payload[i : i + 65_536] for i in range(0, len(payload), 65_536)]),
+        headers={**auth, "content-type": "application/octet-stream"},
+    )
+    assert put.status_code == 200, put.text
+    assert put.json()["size"] == len(payload)
+    got = client.get(_url(session.id), headers=OWNER_HEADERS)
+    assert got.status_code == 200
+    assert got.content == payload
+    assert got.headers["content-length"] == str(len(payload))
+
+
+async def test_a_refusal_still_comes_back_through_the_streamed_download(guild) -> None:
+    """Nothing is kept under this id and no broker runs: Forge's error (not a hang, not an
+    empty 200) reaches the client, and the connection is closed."""
+    client, _, session, _, _ = guild
+    got = client.get(_url(session.id, "pf_" + "c" * 32), headers=OWNER_HEADERS)
+    assert got.status_code == 502

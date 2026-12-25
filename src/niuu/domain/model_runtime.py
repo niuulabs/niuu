@@ -37,6 +37,8 @@ def normalize_model_vendor(value: str | None) -> str:
         "claude": "anthropic",
         "openai": "openai",
         "codex": "openai",
+        "google": "google",
+        "gemini": "google",
         "ollama": "local",
         "vllm": "local",
         "local": "local",
@@ -52,6 +54,8 @@ def infer_model_vendor(model_id: str) -> str:
         return "anthropic"
     if normalized.startswith(("gpt-", "o1", "o3", "o4", "codex")):
         return "openai"
+    if normalized.startswith("gemini-"):
+        return "google"
     if ":" in normalized:
         return "local"
     return ""

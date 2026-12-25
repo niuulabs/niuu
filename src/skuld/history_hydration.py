@@ -2,14 +2,14 @@
 
 import asyncio
 import json
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
 import httpx
 
+from niuu.cap_telemetry import record_cap_hit
 from niuu.domain.text_projection import REPAIR_KEY, projection_digest, repair_legacy_turn
-from niuu.domain.transcript_rebuild import rebuild_turns
+from niuu.domain.transcript_rebuild import REBUILD_KINDS, rebuild_turns
 
 
 @dataclass(frozen=True)
@@ -22,17 +22,199 @@ class _HistoryFrame:
     request_id: str | None = None
 
 
-async def _read_json(client: httpx.AsyncClient, path: str, *, remaining: int, params=None):
+#: The settings that bound a durable-history read, named when a read reaches them.
+MAX_BYTES_KNOB = "history_hydration_max_bytes"
+MAX_FRAMES_KNOB = "history_hydration_max_frames"
+TIMEOUT_KNOB = "history_hydration_timeout_seconds"
+
+#: Sentinels Forge writes where frames were lost or a sequence was reused.
+_GAP_KINDS = frozenset({"log_gap", "log_conflict"})
+
+
+class HistoryBudgetExceededError(ValueError):
+    """A durable-history read reached the configured byte or frame budget."""
+
+    def __init__(self, knob: str, what: str) -> None:
+        self.knob = knob
+        message = f"{what} exceeds the configured {knob}; raise {knob} to read it"
+        record_cap_hit(knob, message)
+        super().__init__(message)
+
+
+class HistoryReadTimeoutError(TimeoutError):
+    """A durable-history read did not finish within the configured time."""
+
+    def __init__(self, timeout_seconds: float, what: str) -> None:
+        self.knob = TIMEOUT_KNOB
+        message = (
+            f"{what} could not be read within {TIMEOUT_KNOB}={timeout_seconds:g}; "
+            f"raise {TIMEOUT_KNOB} to wait longer"
+        )
+        record_cap_hit(TIMEOUT_KNOB, message)
+        super().__init__(message)
+
+
+class HistoryDeadline:
+    """The one time limit of a durable-history read, all its pages together.
+
+    Every read in this module runs inside one: the reads switch off the HTTP client's
+    own per-request timeout, so a slow page is bounded by
+    ``history_hydration_timeout_seconds`` and by nothing else.
+    """
+
+    def __init__(self, timeout_seconds: float, what: str) -> None:
+        self._timeout_seconds = timeout_seconds
+        self._what = what
+        self._timeout = asyncio.timeout(timeout_seconds)
+
+    async def __aenter__(self) -> None:
+        await self._timeout.__aenter__()
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        try:
+            await self._timeout.__aexit__(exc_type, exc, traceback)
+        except TimeoutError as expired:
+            # Raised only when this deadline passed; a TimeoutError of the body propagates.
+            raise HistoryReadTimeoutError(self._timeout_seconds, self._what) from expired
+
+
+async def _read_json(
+    client: httpx.AsyncClient, path: str, *, remaining: int, params=None, what: str
+):
     chunks = []
     size = 0
-    async with client.stream("GET", path, params=params) as response:
+    # The caller's HistoryDeadline is the only time limit, not the client's default.
+    async with client.stream("GET", path, params=params, timeout=None) as response:
         response.raise_for_status()
         async for chunk in response.aiter_bytes():
             size += len(chunk)
             if size > remaining:
-                raise ValueError("Durable history exceeds the configured byte budget")
+                raise HistoryBudgetExceededError(MAX_BYTES_KNOB, what)
             chunks.append(chunk)
     return json.loads(b"".join(chunks)), size
+
+
+async def read_durable_head(client: httpx.AsyncClient, *, path: str, max_bytes: int) -> int:
+    """The highest stored seq: the frozen horizon a restart reads up to.
+
+    Sets no time limit itself: call it inside a :class:`HistoryDeadline`.
+    """
+    head_data, _ = await _read_json(
+        client, path + "/head", remaining=max_bytes, what="Durable history head"
+    )
+    head = head_data.get("latest_seq") if isinstance(head_data, dict) else None
+    if type(head) is not int or head < 0:
+        raise ValueError("Durable history returned an invalid head")
+    return head
+
+
+def _row_seq(row, *, session_id: str, previous: int) -> int:
+    if not isinstance(row, dict):
+        raise ValueError("Durable history frame must be an object")
+    seq = row.get("seq")
+    if type(seq) is not int or seq <= previous:
+        raise ValueError("Durable history cursor must increase monotonically")
+    if str(row.get("session_id")) != session_id:
+        raise ValueError("Durable history contains a foreign session frame")
+    return seq
+
+
+def _history_frame(row: dict, *, session_id: str) -> _HistoryFrame:
+    kind, payload = row.get("kind"), row.get("payload")
+    if not isinstance(kind, str) or not isinstance(payload, dict):
+        raise ValueError("Durable history frame has an invalid kind or payload")
+    if kind in _GAP_KINDS:
+        raise ValueError("Durable history contains a capture gap or sequence conflict")
+    return _HistoryFrame(
+        session_id=session_id,
+        seq=row["seq"],
+        kind=kind,
+        payload=payload,
+        ts=datetime.fromisoformat(row["ts"]),
+        request_id=row.get("request_id"),
+    )
+
+
+async def fetch_durable_state_frames(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    path: str,
+    kinds: frozenset[str],
+    head: int,
+    timeout_seconds: float,
+    page_size: int,
+    max_frames: int,
+    max_bytes: int,
+    collapse_terminal_runs: bool = False,
+    payload_keys: frozenset[str] = frozenset(),
+    what: str = "Durable session state",
+) -> list[_HistoryFrame]:
+    """Every frame of *kinds* up to *head*, read with Forge's kind filter.
+
+    The state a broker owns (its peer inbox, controls, workflow steps, follows, seats,
+    voice calls) lives in a few frame kinds, while an interactive session's log is
+    mostly terminal frames. Asking for only these kinds keeps a restart's state read
+    the size of that state, not of the whole conversation. Gap and conflict sentinels
+    are read too: a lost frame of one of these kinds must not look like none.
+
+    With *payload_keys*, Forge returns only the rows of *kinds* that carry one of those
+    keys, each payload reduced to them: the author of a ``user`` frame without the tool
+    output that makes up the rest of it. Such a read leaves out the gap and conflict
+    sentinels (they carry none of the keys), so it is only ever made alongside a whole
+    read of the same horizon that includes them.
+    """
+    wanted = kinds if payload_keys else kinds | _GAP_KINDS
+    params = [("show_internal", "true"), *(("kind", k) for k in sorted(wanted))]
+    params.extend(("payload_key", key) for key in sorted(payload_keys))
+    if collapse_terminal_runs:
+        # A Forge without the option returns every terminal frame: the same turns, larger.
+        params.append(("collapse_terminal_runs", "true"))
+    async with HistoryDeadline(timeout_seconds, what):
+        frames: list[_HistoryFrame] = []
+        consumed = 0
+        cursor = 0
+        while cursor < head:
+            page, size = await _read_json(
+                client,
+                path,
+                remaining=max_bytes - consumed,
+                params=[*params, ("after", cursor), ("limit", page_size)],
+                what=what,
+            )
+            consumed += size
+            if not isinstance(page, list):
+                raise ValueError("Durable history page must be an array")
+            if not page:
+                return frames
+            for row in page:
+                cursor = _row_seq(row, session_id=session_id, previous=cursor)
+                if cursor > head:
+                    return frames
+                if row.get("kind") not in wanted:
+                    raise ValueError(
+                        f"Forge answered a kind-filtered log read with a {row.get('kind')!r} "
+                        "frame; it predates the kind filter. Upgrade Forge to this broker's "
+                        "release"
+                    )
+                if payload_keys:
+                    _require_projected(row, payload_keys)
+                frames.append(_history_frame(row, session_id=session_id))
+                if len(frames) > max_frames:
+                    raise HistoryBudgetExceededError(MAX_FRAMES_KNOB, what)
+        return frames
+
+
+def _require_projected(row: dict, payload_keys: frozenset[str]) -> None:
+    """Refuse a row Forge did not reduce to *payload_keys*: it predates the projection."""
+    payload = row.get("payload")
+    if isinstance(payload, dict) and payload and payload.keys() <= payload_keys:
+        return
+    raise ValueError(
+        f"Forge answered a projected log read (payload_key={sorted(payload_keys)}) with a "
+        f"{row.get('kind')!r} frame it did not reduce to those keys; it predates the "
+        "projection. Upgrade Forge to this broker's release"
+    )
 
 
 async def fetch_durable_history(
@@ -40,81 +222,36 @@ async def fetch_durable_history(
     *,
     session_id: str,
     path: str,
+    head: int,
     timeout_seconds: float,
     page_size: int,
     max_frames: int,
     max_bytes: int,
-    on_frames: Callable[[list[_HistoryFrame]], None] | None = None,
 ) -> list[dict]:
-    """Fold a frozen log horizon; filtered pages never imply end-of-log.
+    """The conversation of the log up to a frozen *head*, folded with Forge's rebuild.
 
-    Reads the reducer seeds too and folds with Forge's own ``rebuild_turns``:
-    a room participant's reply is stored only as a ``conversation.turn`` seed,
-    so the public wire view alone loses every Ravn answer a session gave.
-
-    Raw rows are paged before the server removes per-connect frames.
-    An empty page can safely advance by the requested raw page size: its rows
-    were all excluded and strictly increasing integer seqs bound their end.
-    A short visible page must likewise be followed until the frozen head.
+    Reads only the kinds ``rebuild_turns`` folds (``REBUILD_KINDS``, the reducer seeds
+    included: a room participant's reply is stored only as a ``conversation.turn`` seed)
+    and asks Forge to drop the terminal frames the next row repaints over, which fold to
+    the same turns. An interactive session's log is mostly pane repaints, and reading
+    them all is what overran ``history_hydration_max_bytes`` on a restart. These are the
+    rows Forge folds for its own conversation reads, so a restarted broker and Forge
+    hold one history.
     """
-    async with asyncio.timeout(timeout_seconds):
-        head_data, consumed = await _read_json(client, path + "/head", remaining=max_bytes)
-        head = head_data.get("latest_seq") if isinstance(head_data, dict) else None
-        if type(head) is not int or head < 0:
-            raise ValueError("Durable history returned an invalid head")
-        frames = []
-        cursor = 0
-        while cursor < head:
-            page, size = await _read_json(
-                client,
-                path,
-                remaining=max_bytes - consumed,
-                params={
-                    "after": cursor,
-                    "limit": page_size,
-                    "show_internal": "true",
-                    "include_seeds": "true",
-                },
-            )
-            consumed += size
-            if not isinstance(page, list):
-                raise ValueError("Durable history page must be an array")
-            if not page:
-                cursor += page_size
-                continue
-            previous = cursor
-            for row in page:
-                if not isinstance(row, dict):
-                    raise ValueError("Durable history frame must be an object")
-                seq = row.get("seq")
-                if type(seq) is not int or seq <= previous:
-                    raise ValueError("Durable history cursor must increase monotonically")
-                previous = seq
-                if str(row.get("session_id")) != session_id:
-                    raise ValueError("Durable history contains a foreign session frame")
-                if seq > head:
-                    continue
-                kind, payload = row.get("kind"), row.get("payload")
-                if not isinstance(kind, str) or not isinstance(payload, dict):
-                    raise ValueError("Durable history frame has an invalid kind or payload")
-                if kind in {"log_gap", "log_conflict"}:
-                    raise ValueError("Durable history contains a capture gap or sequence conflict")
-                frames.append(
-                    _HistoryFrame(
-                        session_id=session_id,
-                        seq=seq,
-                        kind=kind,
-                        payload=payload,
-                        ts=datetime.fromisoformat(row["ts"]),
-                        request_id=row.get("request_id"),
-                    )
-                )
-                if len(frames) > max_frames:
-                    raise ValueError("Durable history exceeds the configured frame budget")
-            cursor = previous
-        if on_frames is not None:
-            on_frames(frames)
-        return rebuild_turns(frames).turns
+    frames = await fetch_durable_state_frames(
+        client,
+        session_id=session_id,
+        path=path,
+        kinds=REBUILD_KINDS,
+        head=head,
+        timeout_seconds=timeout_seconds,
+        page_size=page_size,
+        max_frames=max_frames,
+        max_bytes=max_bytes,
+        collapse_terminal_runs=True,
+        what="Durable conversation history",
+    )
+    return rebuild_turns(frames).turns
 
 
 def merge_history_turns(durable: list[dict], local: list[dict]) -> list[dict]:

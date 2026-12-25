@@ -11,17 +11,25 @@ import logging
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Path, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.alias_generators import to_camel
 
+from volundr.adapters.inbound.auth import extract_principal
 from volundr.config import SessionDefinitionConfig
-from volundr.domain.models import LaunchScope, LaunchSpec, require_workload_type_available
+from volundr.domain.models import (
+    LaunchScope,
+    LaunchSpec,
+    Principal,
+    require_workload_type_available,
+)
 from volundr.domain.services.launch_spec import (
+    LaunchSpecAccessDeniedError,
     LaunchSpecDuplicateNameError,
     LaunchSpecNotFoundError,
     LaunchSpecService,
 )
+from volundr.domain.services.session_mcp_servers import refuse_own_programs
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +64,12 @@ class LaunchSpecCreate(BaseModel):
     workspace_layout: dict = Field(default_factory=dict)
     workload_config: dict = Field(default_factory=dict)
 
+    @field_validator("mcp_servers")
+    @classmethod
+    def _programs_come_from_the_catalogue(cls, value: list[dict]) -> list[dict]:
+        refuse_own_programs(value)
+        return value
+
     @field_validator("workload_type")
     @classmethod
     def _workload_type_still_exists(cls, value: str) -> str:
@@ -88,6 +102,12 @@ class LaunchSpecUpdate(BaseModel):
     setup_scripts: list[str] | None = None
     workspace_layout: dict | None = None
     workload_config: dict | None = None
+
+    @field_validator("mcp_servers")
+    @classmethod
+    def _programs_come_from_the_catalogue(cls, value: list[dict] | None) -> list[dict] | None:
+        refuse_own_programs(value or [])
+        return value
 
     @field_validator("workload_type")
     @classmethod
@@ -135,18 +155,34 @@ def create_launch_specs_router(
     router = APIRouter(prefix=prefix)
     _definitions = session_definitions or {}
 
+    async def _reader(request: Request) -> Principal | None:
+        # Without a store there are only config specs, and nobody's to protect.
+        if not service.has_store:
+            return None
+        return await extract_principal(request)
+
+    async def _writer(request: Request) -> Principal:
+        if not service.has_store:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                detail="User launch specs are not available (no store)",
+            )
+        return await extract_principal(request)
+
     @router.get("/launch-specs", response_model=list[LaunchSpec], tags=["Launch Specs"])
     async def list_launch_specs(
         scope: LaunchScope | None = Query(default=None),
         workload_type: str | None = Query(default=None),
         cli_tool: str | None = Query(default=None),
         is_default: bool | None = Query(default=None),
+        principal: Principal | None = Depends(_reader),
     ) -> list[LaunchSpec]:
         return await service.list_all(
             scope=scope,
             workload_type=workload_type,
             cli_tool=cli_tool,
             is_default=is_default,
+            principal=principal,
         )
 
     @router.get(
@@ -157,14 +193,15 @@ def create_launch_specs_router(
     )
     async def get_launch_spec(
         ref: str = Path(description="Launch spec id (user) or name (system)"),
+        principal: Principal | None = Depends(_reader),
     ):
         try:
             spec_id = UUID(ref)
         except ValueError:
             spec_id = None
-        if spec_id is not None:
+        if spec_id is not None and principal is not None:
             try:
-                return await service.get_user(spec_id)
+                return await service.get_user(spec_id, principal)
             except LaunchSpecNotFoundError:
                 pass
         system = service.get_system(ref)
@@ -179,26 +216,36 @@ def create_launch_specs_router(
         responses={409: {"model": ErrorResponse}},
         tags=["Launch Specs"],
     )
-    async def create_launch_spec(data: LaunchSpecCreate) -> LaunchSpec:
+    async def create_launch_spec(
+        data: LaunchSpecCreate,
+        principal: Principal = Depends(_writer),
+    ) -> LaunchSpec:
         spec = LaunchSpec(scope=LaunchScope.USER, **data.model_dump())
         try:
-            return await service.create(spec)
+            return await service.create(spec, principal)
         except LaunchSpecDuplicateNameError as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     @router.put(
         "/launch-specs/{spec_id}",
         response_model=LaunchSpec,
-        responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+        responses={
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+        },
         tags=["Launch Specs"],
     )
     async def update_launch_spec(
         spec_id: UUID = Path(description="User launch spec id"),
         data: LaunchSpecUpdate = ...,
+        principal: Principal = Depends(_writer),
     ) -> LaunchSpec:
         updates: dict[str, Any] = data.model_dump(exclude_unset=True)
         try:
-            return await service.update(spec_id, updates)
+            return await service.update(spec_id, updates, principal)
+        except LaunchSpecAccessDeniedError as exc:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         except LaunchSpecNotFoundError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except LaunchSpecDuplicateNameError as exc:
@@ -207,12 +254,17 @@ def create_launch_specs_router(
     @router.delete(
         "/launch-specs/{spec_id}",
         status_code=status.HTTP_204_NO_CONTENT,
-        responses={404: {"model": ErrorResponse}},
+        responses={403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
         tags=["Launch Specs"],
     )
-    async def delete_launch_spec(spec_id: UUID = Path(description="User launch spec id")) -> None:
+    async def delete_launch_spec(
+        spec_id: UUID = Path(description="User launch spec id"),
+        principal: Principal = Depends(_writer),
+    ) -> None:
         try:
-            await service.delete(spec_id)
+            await service.delete(spec_id, principal)
+        except LaunchSpecAccessDeniedError as exc:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         except LaunchSpecNotFoundError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 

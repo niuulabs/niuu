@@ -63,6 +63,8 @@ def test_normalize_model_vendor_maps_aliases_and_unknowns() -> None:
     assert normalize_model_vendor("claude") == "anthropic"
     assert normalize_model_vendor("codex") == "openai"
     assert normalize_model_vendor("ollama") == "local"
+    assert normalize_model_vendor("gemini") == "google"
+    assert normalize_model_vendor("Google") == "google"
     assert normalize_model_vendor("custom") == "custom"
     assert normalize_model_vendor(None) == ""
 
@@ -72,6 +74,7 @@ def test_infer_model_vendor_uses_model_id_shapes() -> None:
     assert infer_model_vendor("gpt-5.5") == "openai"
     assert infer_model_vendor("o3") == "openai"
     assert infer_model_vendor("llama3.2:latest") == "local"
+    assert infer_model_vendor("gemini-4-neon") == "google"
     assert infer_model_vendor("mystery-model") == ""
     assert infer_model_vendor("") == ""
 

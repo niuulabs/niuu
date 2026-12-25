@@ -452,7 +452,7 @@ STATUS/DEPLOY-REQUEST docs, 16e0e48de (exp renumber, superseded by 000093).
   `LocalPresentedFileStore(root="~/.niuu/presented-files")`; layout
   `{root}/{session_id}/{file_id}/content` + `meta.json` (name, mime, size, sha256,
   stored_at), directories 0700, atomic write-then-rename; one file at most
-  `presented_files.max_bytes` (50 MiB, = Skuld's limit). Same id + same bytes is a no-op,
+  `presented_files.max_bytes` (0, no limit, unless an operator sets one; = Skuld's limit). Same id + same bytes is a no-op,
   different bytes is a 409.
 - **Off by default** (`presented_files.enabled: false`): the store needs a persistent,
   single-writer directory. Until B3 sets it, nothing changes on either host.
@@ -983,8 +983,8 @@ sections; B1c and B1d add none.
    it. Leave, or route them through it?
 2. **`activity_heartbeat.stale_output_seconds`** (Skuld, default 600) is config-only; the
    Skuld session config template does not render it (B1a.6.3).
-3. **Durable presented files: retention and quota.** No TTL or total quota (50 MiB per
-   file); disk grows until sessions are deleted. Keep "until delete", or add a knob in
+3. **Durable presented files: retention and quota.** No TTL or total quota (no per-file
+   cap by default); disk grows until sessions are deleted. Keep "until delete", or add a knob in
    B3? (B1b.7.1)
 4. **Publication feed filter.** Cursor feed, oldest first, no `session_id`/`project_id`
    filter; "latest per session" means paging from `after=0`. Add a filtered read if

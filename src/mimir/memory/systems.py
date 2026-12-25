@@ -45,7 +45,8 @@ _SYSTEMS = "memory.systems"
 _TENANTS = "memory.tenants"
 _PROVISIONING = "memory.provisioning"
 
-#: Counter of provisioning outcomes, by ``outcome`` (started, preparing, ready, failed).
+#: Counter of provisioning outcomes, by ``outcome`` (started, preparing, ready, failed,
+#: upgraded).
 PROVISIONING_COUNTER = "mimir.memory.provisioning"
 
 
@@ -120,7 +121,8 @@ class ProvisionedSystems:
             description=(
                 "Requests that met an org's provisioned memory system, by outcome: started "
                 "(this request began provisioning), preparing (refused while it is "
-                "prepared), ready (first use after it became ready), failed."
+                "prepared), ready (first use after it became ready), failed, upgraded "
+                "(set to the configured version and values at startup)."
             ),
         )
         if outcome == "failed":
@@ -201,6 +203,21 @@ class ProvisionedSystems:
         logger.info("memory: org %r uses its provisioned memory system %s", tenant_id, record.name)
         self._backends[tenant_id] = (record.name, backend)
         return record.name, backend
+
+    async def upgrade(self) -> list[str]:
+        """Bring every provisioned system up to what is configured; the names changed.
+
+        Raises MemoryProvisioningFailedError when the target cannot do it.
+        """
+        try:
+            upgraded = await self._deployment.upgrade_memory_systems()
+        except MemoryProvisioningError as exc:
+            raise MemoryProvisioningFailedError(
+                f"the provisioned memory systems could not be upgraded: {exc}"
+            ) from exc
+        for name in upgraded:
+            self._count("upgraded", name)
+        return upgraded
 
     async def ready(
         self, reserved: Sequence[str] = ()
@@ -324,6 +341,13 @@ class MemorySystems:
     def items(self) -> list[tuple[str, MemoryBackend]]:
         """Every configured (static) system, by name."""
         return list(self._systems.items())
+
+    async def upgrade_provisioned(self) -> list[str]:
+        """Upgrade the provisioned systems (see :meth:`ProvisionedSystems.upgrade`).
+        Empty without provisioning."""
+        if self._provisioned is None:
+            return []
+        return await self._provisioned.upgrade()
 
     async def provisioned(
         self,

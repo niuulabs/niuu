@@ -77,6 +77,14 @@ data:
 
     guild:
       url: {{ .Values.guild.url | quote }}
+      {{- if .Values.guild.peering.enabled }}
+      peering:
+        enabled: true
+        signature_max_age_seconds: {{ .Values.guild.peering.signatureMaxAgeSeconds }}
+        request_timeout_seconds: {{ .Values.guild.peering.requestTimeoutSeconds }}
+      {{- end }}
+    {{- else if .Values.guild.peering.enabled }}
+    {{- fail "guild.peering.enabled needs guild.url" }}
     {{- end }}
 
     workload_identity:

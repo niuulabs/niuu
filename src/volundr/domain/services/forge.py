@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -28,8 +28,11 @@ from volundr.domain.services.session import (
     SessionNotFoundError,
     SessionStateError,
 )
+from volundr.domain.services.session_mcp_servers import MCP_SERVERS_KEY
 from volundr.domain.session_broker import broker_base_url
 from volundr.domain.session_connections import without_resolved_connections
+from volundr.domain.session_launch_spec import without_launch_spec
+from volundr.domain.session_resize import ResizeRequest, ResizeResult
 from volundr.domain.workflow_session import (
     PERSONA_DEFINITION_KEY,
     PERSONA_NAME_KEY,
@@ -58,6 +61,7 @@ if TYPE_CHECKING:
     )
     from volundr.domain.ports import PersonaPlayabilityPort, Playability, PricingProvider
     from volundr.domain.services.chronicle import ChronicleService
+    from volundr.domain.services.durable_turn_tail import DurableTurnTail
     from volundr.domain.services.repo import ProviderInfo, RepoService
     from volundr.domain.services.session_archive import SessionArchiveService
     from volundr.domain.services.session_participants import SessionParticipantService
@@ -241,7 +245,9 @@ class ForgeService:
         *,
         principal: Principal | None = None,
     ) -> Session:
-        # Refuse an escalating create before a dispatch claim or session row exists.
+        # Refuse an unknown spec or an escalating create before a dispatch claim or
+        # session row exists.
+        self._session_service.require_launch_spec(data.launch_spec)
         coordination = getattr(data, "coordination", None)
         forge_mcp = getattr(data, "forge_mcp", None)
         self._session_service.check_forge_mcp_grants(
@@ -250,6 +256,12 @@ class ForgeService:
             launch_spec=data.launch_spec,
             role=coordination.role if coordination is not None else None,
         )
+        mcp_servers = getattr(data, "mcp_servers", None)
+        placement = getattr(data, "workload_config", None) or {}
+        if isinstance(mcp_servers, list) and mcp_servers:
+            self._session_service.check_mcp_servers(mcp_servers)
+            placement = self._session_service.with_mcp_server_hosts(mcp_servers, placement)
+        self._session_service.require_host_placement(placement)
         hosted_by = getattr(data, "hosted_by", None)
         if isinstance(hosted_by, UUID):
             await self._require_open_unit(hosted_by, data, principal)
@@ -274,6 +286,17 @@ class ForgeService:
         # No slot, no record: a session created only to fail would sit in the
         # list as an error the person did not ask for.
         await self._session_service.ensure_capacity()
+        if existing is None and data.resource_config:
+            unit_id = getattr(data, "hosted_by", None)
+            if isinstance(unit_id, UUID):
+                await self._session_service.ensure_member_size(unit_id, dict(data.resource_config))
+            else:
+                await self._session_service.ensure_launch_size(
+                    model=data.model,
+                    workload_config=without_resolved_connections(data.workload_config or {}),
+                    mcp_servers=list(getattr(data, "mcp_servers", None) or []),
+                    resource_config=dict(data.resource_config),
+                )
         session = existing or await self._session_service.create_session(
             name=data.name,
             model=data.model,
@@ -287,8 +310,11 @@ class ForgeService:
             description=_seeded_description(data),
             **(project_options or {}),
         )
-        # The record of a launch's connections is written by the launch, never by a caller.
-        workload_config = without_resolved_connections(data.workload_config or {})
+        # The records of a launch's connections and spec are written by the launch, never by
+        # a caller.
+        workload_config = without_launch_spec(
+            without_resolved_connections(data.workload_config or {})
+        )
         persona_name = getattr(data, "persona_name", "")
         if persona_name:
             workload_config[PERSONA_NAME_KEY] = persona_name
@@ -318,6 +344,13 @@ class ForgeService:
         orchestration = getattr(data, "workflow_orchestration", None)
         if isinstance(orchestration, str):
             workload_config[WORKFLOW_ORCHESTRATION_KEY] = orchestration
+        mcp_servers = getattr(data, "mcp_servers", None)
+        if isinstance(mcp_servers, list) and mcp_servers:
+            workload_config[MCP_SERVERS_KEY] = list(mcp_servers)
+            # A tool only some hosts have puts the session on one of them.
+            workload_config = self._session_service.with_mcp_server_hosts(
+                mcp_servers, workload_config
+            )
         if requested_grants:
             workload_config[FORGE_MCP_KEY] = {
                 GRANTS_KEY: [grant.value for grant in normalize_grants(requested_grants)]
@@ -829,6 +862,7 @@ class ForgeService:
         principal: Principal | None = None,
         integration_ids: list[str] | None = None,
     ) -> Session:
+        self._session_service.require_launch_spec(launch_spec)
         session = await self._session_service.get_session(session_id)
         if isinstance(session, Session) and session.hosted_by is not None:
             return await self._start_member(session, launch_spec=launch_spec, principal=principal)
@@ -862,6 +896,15 @@ class ForgeService:
                 await self._end_member(member, principal, unit_running=False)
             return stopped
         return await self._session_service.stop_session(session_id, principal=principal)
+
+    async def resize_session(
+        self,
+        session_id: UUID,
+        request: ResizeRequest,
+        *,
+        principal: Principal | None = None,
+    ) -> ResizeResult:
+        return await self._session_service.resize_session(session_id, request, principal=principal)
 
     async def update_activity(
         self,
@@ -1083,6 +1126,10 @@ class ForgeService:
         """The broker target Forge dials for ``session``; None means its chat endpoint."""
         return await self._session_service.broker_target(session)
 
+    async def get_server_broker_target(self, session: Session) -> SessionProxyTarget | None:
+        """The in-cluster broker target for work with no user credential to present."""
+        return await self._session_service.server_broker_target(session)
+
     async def get_transcript(self, session_id: UUID, *, tail_turns: int = 0) -> dict:
         """The persisted transcript; ``tail_turns > 0`` lets the durable rebuild read only
         the newest turns (LEX-1345)."""
@@ -1092,11 +1139,33 @@ class ForgeService:
             return await self._archive_service.get_transcript(session_id, tail_turns=tail_turns)
         return await self._archive_service.get_transcript(session_id)
 
+    async def find_tool_turns(self, session_id: UUID, tool_use_id: str) -> list[dict]:
+        """The durable turns holding one tool call, read without a transcript rebuild."""
+        if self._archive_service is None:
+            raise RuntimeError("Session archive service not available")
+        return await self._archive_service.find_tool_turns(session_id, tool_use_id)
+
+    async def get_shallow_transcript(
+        self, session_id: UUID, *, elide_turn: Callable[[Any], Any]
+    ) -> dict:
+        """The persisted transcript with every turn elided, folded incrementally from the
+        event log: the read for a client that pages or polls."""
+        if self._archive_service is None:
+            raise RuntimeError("Session archive service not available")
+        return await self._archive_service.get_shallow_transcript(session_id, elide_turn=elide_turn)
+
     async def get_attachments(self, session_id: UUID) -> dict:
         """The session's document/image index (LEX-1259), from the durable rebuild."""
         if self._archive_service is None:
             raise RuntimeError("Session archive service not available")
         return await self._archive_service.get_attachments(session_id)
+
+    async def durable_turn_tail(self, session_id: UUID) -> DurableTurnTail | None:
+        """The durable log's turn count and last settled turn id, folded incrementally (the
+        FAULT-C desync gate), ``None`` when the session has no durable log."""
+        if self._archive_service is None:
+            raise RuntimeError("Session archive service not available")
+        return await self._archive_service.durable_turn_tail(session_id)
 
     async def durable_latest_seq(self, session_id: UUID) -> int:
         """Cheap durable-freshness signal (event-log MAX(seq), 0 when unavailable). Lets the read

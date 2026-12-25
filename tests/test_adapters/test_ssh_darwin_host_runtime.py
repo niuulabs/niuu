@@ -6,6 +6,7 @@ Skuld; the programs that need root and macOS (users, launchd) are proven on a Ma
 """
 
 import ast
+import base64
 import hashlib
 import io
 import json
@@ -42,7 +43,11 @@ from volundr.domain.models import GitSource, PodSpecAdditions, Session, SessionS
 from volundr.domain.ports import HostedUnitError
 from volundr.domain.services.host_access_key import generate_host_access_key
 from volundr.domain.session_runtimes import SessionRuntimeKind
-from volundr.domain.vm_runtime import SessionImages, VmRuntimeStageError
+from volundr.domain.vm_runtime import (
+    SessionImages,
+    UnarchivedFilesError,
+    VmRuntimeStageError,
+)
 
 DIGEST = "b" * 64
 BUNDLE = f"ghcr.io/niuulabs/skuld-darwin@sha256:{DIGEST}"
@@ -137,12 +142,22 @@ def mac(tmp_path):
     bootstrap = runtime.bootstrap(session, spec, MachineBootstrap())
     lease = SlotView(allocation, session.id, 0, _machine(allocation))
 
-    runtime._guest_access.execute = AsyncMock(
-        return_value=GuestCommandResult(0, json.dumps(DESCRIPTION).encode())
-    )
+    runtime._guest_access.execute = _answering()
     runtime._guest_access.open_tunnel = AsyncMock()
     runtime._guest_access.close_tunnel = AsyncMock()
     return runtime, bootstrap, lease
+
+
+def _answering(*, shared: tuple[str, ...] = (), exit_code: int = 0) -> AsyncMock:
+    """A Mac whose slot user owns ``shared`` in the shared folder."""
+
+    async def execute(_lease, _bootstrap, command, **_kwargs):
+        if "/Users/Shared" in command:
+            return GuestCommandResult(0, json.dumps(list(shared)).encode())
+        # The bundle's description, and the archive's measured size: both read as JSON.
+        return GuestCommandResult(exit_code, json.dumps({**DESCRIPTION, "bytes": 1024}).encode())
+
+    return AsyncMock(side_effect=execute)
 
 
 def _calls(runtime):
@@ -245,10 +260,11 @@ def test_guest_programs_run_under_the_bundles_isolated_python_as_root(tmp_path):
 
 
 def test_every_guest_program_parses_and_install_runs_on_apples_python():
-    for name in ("INSTALL", "PRUNE", "SLOT", "START", "INIT", "STOP"):
+    for name in ("INSTALL", "PRUNE", "SLOT", "START", "INIT", "STOP", "SHARED_FILES"):
         ast.parse(getattr(programs, name))
-    # INSTALL runs before the bundle exists, under the Command Line Tools' Python 3.9.
+    # These run before the bundle exists, under the Command Line Tools' Python 3.9.
     ast.parse(programs.INSTALL, feature_version=(3, 9))
+    ast.parse(programs.LAUNCH_LOST, feature_version=(3, 9))
 
 
 PORTS = {"broker_port": 8081, "platform_port": 18080}
@@ -663,7 +679,9 @@ async def test_stop_ends_the_jobs_archives_then_removes_the_slot_verified(mac):
     calls = _calls(runtime)
     commands = [_program(call) for call in calls]
     assert BUNDLE_MEDIA_TYPE in commands[0]
-    calls, commands = calls[1:], commands[1:]
+    # Asked before anything of the session ends.
+    assert commands[1] == runtime._python(programs.SHARED_FILES, "/Users/Shared", "61000")
+    calls, commands = calls[2:], commands[2:]
     assert commands[0] == runtime._python(
         programs.STOP,
         json.dumps(
@@ -678,9 +696,85 @@ async def test_stop_ends_the_jobs_archives_then_removes_the_slot_verified(mac):
         ),
     )
     assert calls[0].kwargs["expected_exit_codes"] == (0, 42)
-    assert "-C /var/lib/niuu/slots/0/session" in commands[1]
-    assert commands[2] == runtime._python(programs.SLOT, "down")
+    assert calls[0].kwargs["safe_error_prefix"] == STAGE_PREFIX
+    spec = {
+        "root": "/var/lib/niuu/slots/0/session",
+        "excludes": [".allocation", "home/.codex/tmp", "home/.cache/niuu/programs"],
+        "report": "/var/run/niuu/host-sessions/0/archive-unreadable.json",
+    }
+    # Measured first, so an archive Forge's volume cannot hold is refused before it starts.
+    assert commands[1] == runtime._python(programs.ARCHIVE, json.dumps({**spec, "measure": True}))
+    assert commands[2] == runtime._python(programs.ARCHIVE, json.dumps(spec))
+    assert calls[2].kwargs["expected_exit_codes"] == (0, programs.ARCHIVE_SKIPPED)
+    assert calls[2].kwargs["safe_detail_prefix"] == DETAIL_PREFIX
+    assert commands[3] == runtime._python(programs.SLOT, "down")
     runtime._guest_access.close_tunnel.assert_awaited_once_with(str(lease.id))
+
+
+async def test_a_deleted_sessions_stop_removes_the_slot_without_an_archive(mac):
+    runtime, bootstrap, lease = mac
+    lease.discard = True
+
+    await runtime.stop(lease, bootstrap)
+
+    commands = [_program(call) for call in _calls(runtime)]
+    # Files the archive never held are still asked about before anything ends.
+    assert commands[1] == runtime._python(programs.SHARED_FILES, "/Users/Shared", "61000")
+    assert not any(programs.ARCHIVE in command for command in commands)
+    assert commands[-1] == runtime._python(programs.SLOT, "down")
+
+
+async def test_a_stop_that_left_files_root_may_not_read_out_of_the_archive_says_so(
+    mac, monkeypatch
+):
+    runtime, bootstrap, lease = mac
+    left_out = ["./home/Library/Group Containers/group.com.apple.x/a", "./home/Library/Biome"]
+
+    archive = runtime._python(
+        programs.ARCHIVE,
+        json.dumps(
+            {
+                "root": "/var/lib/niuu/slots/0/session",
+                "excludes": [".allocation", "home/.codex/tmp", "home/.cache/niuu/programs"],
+                "report": "/var/run/niuu/host-sessions/0/archive-unreadable.json",
+            }
+        ),
+    )
+
+    async def execute(_lease, _bootstrap, command, **kwargs):
+        if command == archive:
+            return GuestCommandResult(programs.ARCHIVE_SKIPPED, b"")
+        if "stdout" in kwargs:
+            raise AssertionError("only the archive streams")
+        if command == runtime._python(
+            programs.ARCHIVE_REPORT, "/var/run/niuu/host-sessions/0/archive-unreadable.json"
+        ):
+            return GuestCommandResult(0, json.dumps(left_out).encode())
+        if command == runtime._python(programs.SHARED_FILES, "/Users/Shared", "61000"):
+            return GuestCommandResult(0, b"[]")
+        return GuestCommandResult(0, json.dumps({**DESCRIPTION, "bytes": 1024}).encode())
+
+    runtime._guest_access.execute = AsyncMock(side_effect=execute)
+    degraded = []
+    monkeypatch.setattr(
+        "volundr.adapters.outbound.ssh_darwin_host_runtime.record_degraded",
+        lambda path, message: degraded.append((path, message)),
+    )
+
+    await runtime.stop(lease, bootstrap)
+
+    commands = [_program(call) for call in _calls(runtime)]
+    report = commands.index(
+        runtime._python(
+            programs.ARCHIVE_REPORT, "/var/run/niuu/host-sessions/0/archive-unreadable.json"
+        )
+    )
+    # Read before the slot (and the report with it) is removed.
+    assert commands[report + 1] == runtime._python(programs.SLOT, "down")
+    [(path, message)] = degraded
+    assert path == "compute.host.archive.unreadable"
+    assert "leaves out 2 paths" in message
+    assert "home/Library/Biome (1); home/Library/Group Containers (1)" in message
 
 
 async def test_a_stop_fetches_the_bundle_before_running_its_programs(mac):
@@ -699,6 +793,191 @@ async def test_a_stop_fetches_the_bundle_before_running_its_programs(mac):
     assert runtime._python_binary in commands[1]
 
 
+async def test_a_session_with_files_in_the_shared_folder_is_not_stopped(mac):
+    """No archive holds them: ending the slot's user would only delete them."""
+    runtime, bootstrap, lease = mac
+    runtime._guest_access.execute = _answering(
+        shared=("/Users/Shared/site-data", "/Users/Shared/site-keys")
+    )
+
+    with pytest.raises(UnarchivedFilesError) as raised:
+        await runtime.stop(lease, bootstrap)
+
+    message = str(raised.value)
+    assert "/Users/Shared/site-data, /Users/Shared/site-keys" in message
+    assert "niuu-slot-0" in message
+    assert "chown" in message
+    commands = [_program(call) for call in _calls(runtime)]
+    # Neither the session, its archive nor its slot was touched.
+    assert commands[1:] == [
+        runtime._python(programs.SHARED_FILES, "/Users/Shared", "61000"),
+    ]
+    runtime._guest_access.close_tunnel.assert_not_awaited()
+
+
+def test_slot_down_never_removes_from_the_shared_folder():
+    """``down`` asks what the user keeps there before it removes anything, and fails on it."""
+    layout = DarwinSlotLayout(allocation_id=uuid4(), slot=0, uid_base=61000, **PORTS)
+
+    assert layout.spec(stop_timeout=30, poll=2)["shared_root"] == "/Users/Shared"
+    assert "/Users/Shared" not in programs.SLOT
+    asked = programs.SLOT.index("kept = shared_files(s['shared_root'], uid)")
+    assert asked < programs.SLOT.index("remove_owned(base, uid)\nfor path in")
+    assert asked < programs.SLOT.index("ds('-delete', '/Users/' + user)")
+
+
+def _shared_files(root, env=None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-I", "-c", programs.SHARED_FILES, str(root), str(os.getuid())],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="find -flags is macOS's")
+def test_the_shared_folder_is_listed_by_its_topmost_paths(tmp_path):
+    shared = tmp_path / "Shared"
+    (shared / "site data" / "db").mkdir(parents=True)
+    (shared / "site data" / "db" / "table").write_text("rows")
+    (shared / "notes.txt").write_text("notes")
+
+    # The folder itself is this user's here, and root's on a Mac: ask below it.
+    result = _shared_files(shared / "site data")
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [str(shared / "site data")]
+    assert (shared / "site data" / "db" / "table").read_text() == "rows"
+
+
+def test_an_absent_shared_folder_holds_nothing(tmp_path):
+    result = _shared_files(tmp_path / "missing")
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == []
+
+
+def test_every_path_found_in_the_shared_folder_is_named(tmp_path):
+    fake = tmp_path / "bin" / "find"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\nprintf '/s/b\\0/s/a b\\0'\n")
+    fake.chmod(0o755)
+
+    result = _shared_files(
+        tmp_path, env={**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"}
+    )
+
+    assert json.loads(result.stdout) == ["/s/a b", "/s/b"]
+
+
+def test_a_shared_folder_that_cannot_be_searched_fails_the_question(tmp_path):
+    fake = tmp_path / "bin" / "find"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\necho 'find: fts_read: Input/output error' >&2\nexit 1\n")
+    fake.chmod(0o755)
+
+    result = _shared_files(
+        tmp_path, env={**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"}
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+
+
+# -- a Mac that restarted ----------------------------------------------------------------------
+
+
+def _launch_lost(state, data, marker="allocation") -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-I", "-c", programs.LAUNCH_LOST, str(state), str(data), marker],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_a_launch_is_lost_when_the_mac_cleared_its_spec_but_kept_the_storage(tmp_path):
+    state, data = tmp_path / "run", tmp_path / "session"
+    data.mkdir()
+    (data / ".allocation").write_text("allocation")
+
+    assert json.loads(_launch_lost(state, data).stdout) is True
+    state.mkdir()
+    (state / "session.json").write_text("{}")
+    assert json.loads(_launch_lost(state, data).stdout) is False
+
+
+def test_a_launch_is_never_called_lost_without_its_own_storage(tmp_path):
+    data = tmp_path / "session"
+    data.mkdir()
+
+    assert "was not prepared" in _launch_lost(tmp_path / "run", data).stderr
+    (data / ".allocation").write_text("another")
+    result = _launch_lost(tmp_path / "run", data)
+    assert result.returncode != 0
+    assert "mismatch" in result.stderr
+
+
+async def test_the_mac_is_asked_about_this_slots_launch(mac):
+    runtime, bootstrap, lease = mac
+    runtime._guest_access.execute = AsyncMock(return_value=GuestCommandResult(0, b"true\n"))
+
+    assert await runtime.launch_lost(lease, bootstrap) is True
+
+    [call] = _calls(runtime)
+    # Under the Mac's own python3: a new release's bundle is not there yet.
+    assert _program(call) == SshGuestAccess.python_command(
+        programs.LAUNCH_LOST,
+        "/var/run/niuu/host-sessions/0",
+        "/var/lib/niuu/slots/0/session",
+        str(lease.id),
+    )
+
+
+async def test_a_session_of_an_earlier_release_is_started_again_with_this_ones_bundle(tmp_path):
+    """Its launch names the bundle and the agent image it was made with, weeks ago."""
+    earlier = _runtime(tmp_path)
+    session = _session()
+    spec = SessionSpec(values=SPEC.values, pod_spec=OPENBAO_POD)
+    bootstrap = earlier.bootstrap(session, spec, MachineBootstrap())
+    [launch] = [f for f in bootstrap.files if f.path == "/etc/niuu/session-launch.json"]
+    payload = json.loads(launch.content)
+    # As ``MetadataCredentialDelivery`` adds its agent: from the release's own bundle.
+    payload["sidecars"].append(
+        {**payload["sidecars"][0], "name": "niuu-guest-agent", "image": BUNDLE}
+    )
+    bootstrap = bootstrap.model_copy(
+        update={
+            "files": tuple(
+                f.model_copy(update={"content": json.dumps(payload)}) if f is launch else f
+                for f in bootstrap.files
+            )
+        }
+    )
+    release = _runtime(
+        tmp_path,
+        skuld_bundle=f"ghcr.io/niuulabs/skuld-darwin@sha256:{'e' * 64}",
+        session_images=SessionImages(native=("quay.io/openbao/openbao@sha256:" + "f" * 64,)),
+    )
+    release._guest_access.execute = _answering()
+    release._guest_access.open_tunnel = AsyncMock()
+    allocation = uuid4()
+
+    await release.start(SlotView(allocation, session.id, 0, _machine(allocation)), bootstrap)
+
+    started = _calls(release)[-1]
+    assert _program(started) == release._python(programs.START)
+    placed = json.loads(started.kwargs["data"])
+    sidecars = [item["name"] for item in placed["sidecars"]]
+    assert sidecars == ["openbao-agent", "niuu-guest-agent"]
+    # Skuld and the agents it starts are this release's too, not only what launches them.
+    root = f"/var/lib/niuu/host-bundles/{'e' * 64}"
+    assert placed["environment"]["NIUU_SKULD_PYTHON"] == f"{root}/libexec/python"
+    path = placed["environment"]["PATH"].split(":")
+    assert path[0] == f"{root}/bin"
+    assert path[-1] == f"{root}/fallback"
+    assert DIGEST not in json.dumps(placed["environment"])
+
+
 async def test_a_stop_whose_bundle_cannot_be_fetched_raises_and_leaves_the_slot(mac):
     runtime, bootstrap, lease = mac
     runtime._guest_access.execute = AsyncMock(side_effect=RuntimeError("HTTP 404"))
@@ -712,7 +991,7 @@ async def test_a_stop_whose_bundle_cannot_be_fetched_raises_and_leaves_the_slot(
 
 async def test_a_stop_before_storage_was_prepared_keeps_the_previous_archive(mac):
     runtime, bootstrap, lease = mac
-    runtime._guest_access.execute = AsyncMock(return_value=GuestCommandResult(42, b""))
+    runtime._guest_access.execute = _answering(exit_code=42)
     delivery = AsyncMock()
     runtime._credential_delivery = delivery
 
@@ -1078,3 +1357,146 @@ def test_the_slot_programs_find_every_job_of_the_slot_on_the_mac(tmp_path):
         "world.niuu.slot.0.agent",
         "world.niuu.slot.0.left",
     ]
+
+
+# -- the archive program, against a real tree --------------------------------------------------
+
+
+def _archive(tmp_path, root, *, env=None):
+    spec = {
+        "root": str(root),
+        "excludes": [".allocation", "home/.codex/tmp", "home/.cache/niuu/programs"],
+        "report": str(tmp_path / "state" / "archive-unreadable.json"),
+    }
+    return subprocess.run(
+        [sys.executable, "-I", "-c", programs.ARCHIVE, json.dumps(spec)],
+        capture_output=True,
+        env=env,
+    )
+
+
+def _storage(tmp_path) -> Path:
+    root = tmp_path / "session"
+    (root / "workspace" / "src").mkdir(parents=True)
+    (root / "workspace" / "src" / "main.py").write_text("print('hi')\n")
+    (root / "home" / ".codex" / "tmp").mkdir(parents=True)
+    (root / "home" / ".codex" / "tmp" / "scratch").write_text("x")
+    program = root / "home" / ".cache" / "niuu" / "programs" / "abc"
+    program.mkdir(parents=True)
+    (program / "solidcraft-cli").write_text("x")
+    (root / "home" / "notes").symlink_to("../workspace/src/main.py")
+    (root / ".allocation").write_text("marker")
+    return root
+
+
+def test_the_archive_program_archives_the_storage_but_its_exclusions(tmp_path):
+    root = _storage(tmp_path)
+
+    result = _archive(tmp_path, root)
+
+    assert result.returncode == 0, result.stderr
+    with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+        names = set(archive.getnames())
+        assert archive.getmember("./home/notes").issym()
+    assert {"./workspace/src/main.py", "./home/notes", "./home/.codex"} <= names
+    left_out = ("./home/.codex/tmp", "./home/.cache/niuu/programs", "./.allocation")
+    assert not any(n.startswith(left_out) for n in names)
+    assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads files whatever their mode")
+def test_the_archive_program_leaves_out_what_it_may_not_read_and_lists_it(tmp_path):
+    root = _storage(tmp_path)
+    guarded = root / "home" / "Library" / "Group Containers" / "group.com.apple.x"
+    guarded.mkdir(parents=True)
+    (guarded / "cache").write_text("x")
+    (root / "home" / "Library" / "vault").write_text("x")
+    (root / "home" / "Library" / "vault").chmod(0)
+    guarded.chmod(0)
+    try:
+        result = _archive(tmp_path, root)
+    finally:
+        guarded.chmod(0o700)
+
+    assert result.returncode == programs.ARCHIVE_SKIPPED, result.stderr
+    with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+        names = set(archive.getnames())
+    assert "./workspace/src/main.py" in names
+    assert not any("group.com.apple.x" in n or n.endswith("vault") for n in names)
+    report = tmp_path / "state" / "archive-unreadable.json"
+    assert json.loads(report.read_text()) == [
+        "./home/Library/Group Containers/group.com.apple.x",
+        "./home/Library/vault",
+    ]
+    shown = subprocess.run(
+        [sys.executable, "-I", "-c", programs.ARCHIVE_REPORT, str(report)],
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(shown.stdout) == [
+        "./home/Library/Group Containers/group.com.apple.x",
+        "./home/Library/vault",
+    ]
+    assert not report.exists()
+
+
+def test_the_archive_program_fails_with_tars_own_words(tmp_path):
+    root = _storage(tmp_path)
+    shims = tmp_path / "bin"
+    shims.mkdir()
+    (shims / "tar").write_text("#!/bin/sh\necho 'tar: ./workspace/big: Read error' >&2\nexit 1\n")
+    (shims / "tar").chmod(0o755)
+
+    result = _archive(tmp_path, root, env={"PATH": f"{shims}:/usr/bin:/bin"})
+
+    assert result.returncode == 1
+    stage, detail = _reported(result.stderr.decode())
+    assert stage == "host-archive"
+    assert detail == (
+        f"tar exited with status 1 archiving {root}: tar: ./workspace/big: Read error"
+    )
+
+
+def _reported(stderr: str) -> tuple[str, str]:
+    lines = stderr.splitlines()
+    stage = next(line for line in lines if line.startswith(STAGE_PREFIX))
+    detail = next(line for line in lines if line.startswith(DETAIL_PREFIX))
+    return (
+        stage.removeprefix(STAGE_PREFIX),
+        base64.b64decode(detail.removeprefix(DETAIL_PREFIX)).decode(),
+    )
+
+
+def test_an_unforeseen_failure_of_the_stop_program_names_its_stage(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", programs.STOP, "not json"],
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 1
+    stage, detail = _reported(result.stderr)
+    assert stage == "host-stop"
+    assert detail.startswith("JSONDecodeError while stopping the session")
+
+
+def test_the_archive_program_measures_at_least_what_it_would_archive(tmp_path):
+    root = _storage(tmp_path)
+    (root / "workspace" / "big").write_bytes(b"x" * 5000)
+    spec = {
+        "root": str(root),
+        "excludes": [".allocation", "home/.codex/tmp", "home/.cache/niuu/programs"],
+        "report": str(tmp_path / "state" / "archive-unreadable.json"),
+    }
+
+    measured = subprocess.run(
+        [sys.executable, "-I", "-c", programs.ARCHIVE, json.dumps({**spec, "measure": True})],
+        capture_output=True,
+        text=True,
+    )
+    archived = _archive(tmp_path, root)
+
+    assert measured.returncode == 0, measured.stderr
+    size = json.loads(measured.stdout)["bytes"]
+    # A lower bound of what tar writes (bsdtar may add extended headers), never above it.
+    assert 5000 < size <= len(archived.stdout)

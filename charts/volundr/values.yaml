@@ -39,9 +39,11 @@ fullnameOverride: ""
 # Raw model windows when the native usage stream omits one; unknown models stay unknown.
 sessionUsage:
   model_windows:
+    claude-opus-5-6: 1000000
     claude-opus-5-5: 1000000
     claude-fable-5-2: 1000000
     claude-fable-5-1: 1000000
+    claude-sonnet-5-6: 1000000
     claude-sonnet-5-5: 1000000
 # -- Base domain for auto-generated hostnames (overridden by global.domain)
 domain: ""
@@ -192,6 +194,11 @@ storage:
     # ReadWriteOnce home, every pod that mounts it must share one node;
     # leaving a workload type out lets it schedule anywhere.
     excludeWorkloadTypes: []
+  # -- Where a session's persistent scratch (/tmp per container and tool
+  # caches) lives: "home" (the user's home claim, shared by all of the user's
+  # sessions) or "workspace" (the session's own workspace claim, beside the
+  # workspace; it is deleted with the workspace).
+  scratchVolume: home
 
 # Tool-result image preview cache (config.preview_cache_dir). The root
 # filesystem is read-only, so this needs a writable mount; previews are
@@ -676,8 +683,10 @@ presentedFiles:
   # volume: Forge refuses to start when the volume's free space cannot hold it. A copy
   # that would pass it is refused (HTTP 507) and counted; nothing is evicted.
   maxTotalBytes: null
-  # -- Largest single copy (keep equal to the Skuld chart's broker.maxPresentedFileBytes)
-  maxBytes: 52428800
+  # -- Largest single copy, or 0 for no limit (the default: the volume and maxTotalBytes
+  # bound what is kept). A copy over a cap set here is refused with HTTP 413. Keep it equal
+  # to the Skuld chart's broker.maxPresentedFileBytes.
+  maxBytes: 0
   # -- Absolute origin presented-file links name, e.g. https://forge.example.com. Empty
   # keeps the relative route (/api/v1/forge/sessions/<id>/files/presented/<file>),
   # which clients open on the origin they already talk to.
@@ -850,6 +859,23 @@ chronicle:
   summaryMaxTokens: 2000
   # -- Retention period in days (0 = keep forever)
   retentionDays: 0
+
+# -- MCP servers sessions ask for by name (`mcp_servers` on session create, or a launch
+# spec's `mcpServers: [{name: ...}]`). `program` pins a program no session image carries: the
+# session installs it when it starts, on whatever it runs, and does not start without it.
+# Keys are the Forge config's (snake_case). See docs/operator/session-tools.md.
+mcpServers: []
+#  - name: solidcraft
+#    description: "Parametric CAD."
+#    args: ["mcp", "--headless"]
+#    default_tools_approval_mode: approve
+#    program:
+#      version: "0.46.0"
+#      platforms:
+#        linux-x86_64:
+#          url: https://github.com/tangency-labs/solidcraft/releases/download/v0.46.0/solidcraft-0.46.0-linux-x86_64.tar.gz
+#          sha256: 27b3b8334fbf99ab376d0bea176afaf55ef83b7aff822eb731eddb8d632b9112
+#          command: solidcraft-0.46.0-linux-x86_64/bin/solidcraft-cli
 
 # System launch catalog preloaded by config.
 launchSpecs:
@@ -1152,6 +1178,20 @@ guild:
   instanceName: ""
   # -- This Forge's instance slug in that Guild (required with url)
   instanceSlug: ""
+  # -- Requests between the Guild's Forges on behalf of their sessions
+  # (docs/operator/forge-peering.md). This changes how Forges authenticate each other.
+  peering:
+    # -- Sign requests for this Forge's sessions and accept other Forges' signed requests.
+    # Needs url, instanceId, instanceName, instanceSlug and a credential store that can
+    # keep this Forge's signing key (owner "forge").
+    enabled: false
+    # -- Refuse a signed request whose timestamp differs more than this from this host's clock.
+    signatureMaxAgeSeconds: 30
+    # -- How long one request to another Forge, through the Guild, may take.
+    requestTimeoutSeconds: 60
+    # -- How long a Guild-wide listing or session search waits for each other Forge before
+    # naming it unavailable. Keep it below the Forge MCP's request timeout (20 s).
+    discoveryTimeoutSeconds: 10
 
 # Memory a project owns (see docs/operator/project-memory.md). Its mounts are resolved
 # against a Mimir registry when they are added and at every launch.
@@ -1601,9 +1641,16 @@ oauth:
 
 # Application configuration
 config:
+  # -- Workspace retention (config.workspace_retention): delete the workspace
+  # volumes of sessions stopped, failed or archived for `stopped_for_days`.
+  # Empty keeps it off. Keys: enabled, stopped_for_days, orphaned_for_days,
+  # check_interval_seconds, max_deletions_per_sweep.
+  workspaceRetention: {}
   # Project checkout roots are paths mounted in the Forge API container.
   projects:
     enabled: true
+    # -- The name this Forge gives itself in project links; unique among the Forges of a
+    # Guild. Empty: guild.instanceId, else config.serverPublicHost.
     instance_id: ""
     workspace_adapter: volundr.adapters.outbound.project_workspace.GitProjectWorkspace
     workspace_kwargs: {}
@@ -1611,12 +1658,26 @@ config:
     git_timeout_seconds: 15
     dispatch_wait_seconds: 30
     dispatch_poll_seconds: 0.05
+    # -- How old a copied project team may be before a read copies it from the Guild again
+    team_refresh_after_seconds: 15
+    # -- How long one exchange with the Guild about a project's team may take
+    team_guild_timeout_seconds: 60
   conversationRecentMaxTurns: 15
   conversationRecentMaxBytes: 262144
   # -- First durable event-log window (frames) for a `?tail=N` conversation read
   conversationTailInitialFrames: 2000
   # -- Factor by which that window widens until it holds more than N turns
   conversationTailGrowth: 2
+  # -- Running sessions whose incremental durable turn-count fold (FAULT-C desync check) is kept
+  conversationDurableFoldSessions: 256
+  # -- Raw frames that fold holds while a log has no assistant turn row to settle on
+  conversationDurableFoldMaxPending: 50000
+  # -- Sessions whose shallow durable transcript is kept in memory between polls
+  conversationShallowSessions: 16
+  # -- Durable turn rows decoded at a time while a conversation is folded
+  conversationTurnPageSize: 50
+  # -- Durable conversation reads that decode the event log at once; others wait their turn
+  conversationRebuildConcurrency: 1
   # -- Timeout (seconds) for the runtime-version health probe against a session's runtime
   runtimeHealthTimeoutSeconds: 3.0
   # -- Log level (debug, info, warning, error)
@@ -1730,13 +1791,16 @@ sessionDefinitions:
         # -- Session image tag
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       # -- Image pull secrets for session pods
       imagePullSecrets:
@@ -1863,13 +1927,16 @@ sessionDefinitions:
         # -- Session image tag
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       # -- Image pull secrets for session pods
       imagePullSecrets:
@@ -1980,13 +2047,16 @@ sessionDefinitions:
         repository: ghcr.io/niuulabs/skuld
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       imagePullSecrets:
         - ghcr-pull-secret
@@ -2077,13 +2147,16 @@ sessionDefinitions:
         repository: ghcr.io/niuulabs/skuld
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       imagePullSecrets:
         - ghcr-pull-secret
@@ -2167,13 +2240,16 @@ sessionDefinitions:
         repository: ghcr.io/niuulabs/skuld
         tag: "latest"
 
+      # The agent CLI (Claude Code, Codex, ...), its MCP servers and every command it runs live
+      # in the Skuld container, so it carries the session's budget; devrunner only hosts the
+      # web terminal. 1Gi OOM-killed sessions mid-turn (2026-09-27, 2026-11-28).
       resources:
         requests:
           memory: "256Mi"
           cpu: "100m"
         limits:
-          memory: "1Gi"
-          cpu: "500m"
+          memory: "4Gi"
+          cpu: "2"
 
       imagePullSecrets:
         - ghcr-pull-secret
@@ -2421,6 +2497,12 @@ webNext:
     # (hosts, sessions, metrics and resources of that node only, which names its
     # own Guild registry entry at GET /api/v1/forge/guild). The default, `guild`,
     # expects the Guild's Forge facade and covers every registered Forge.
+    # A service the chart points at this host by default may be another host's: the
+    # umbrella chart's `ting.enabled: false` only says no Ting is deployed here, so set
+    # `ting.baseUrl` to the Ting this host uses (its /api/v1/ting; the browser calls it, so
+    # it must allow this UI's origin). Its tracker browser is then read beside it.
+    # `<service>.enabled: false` says there is none at all: the UI leaves out what only that
+    # service knows instead of calling it. A service that is on and fails shows its error.
     services: {}
 
   resources:

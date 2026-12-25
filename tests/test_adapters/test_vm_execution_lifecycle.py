@@ -88,6 +88,9 @@ class RecordingPlanRuntime(VmRuntime):
     async def stop(self, lease, bootstrap):
         self.calls.append("stop")
 
+    async def delete_preserved(self, session_id):
+        self.calls.append("delete_preserved")
+
     async def close(self):
         self.calls.append("close")
 

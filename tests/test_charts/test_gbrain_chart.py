@@ -37,10 +37,13 @@ def test_persistent_server_and_secret_reference():
         docs["PersistentVolumeClaim"]["metadata"]["annotations"]["helm.sh/resource-policy"]
         == "keep"
     )
+    env = {item["name"]: item for item in pod["containers"][0]["env"]}
     assert (
-        pod["containers"][0]["env"][1]["valueFrom"]["secretKeyRef"]["key"]
+        env["GBRAIN_ADMIN_BOOTSTRAP_TOKEN"]["valueFrom"]["secretKeyRef"]["key"]
         == "GBRAIN_ADMIN_BOOTSTRAP_TOKEN"
     )
+    assert env["GBRAIN_OAUTH_TOKEN_RATE_LIMIT_MAX"]["value"] == "100000"
+    assert env["GBRAIN_OAUTH_TOKEN_RATE_LIMIT_WINDOW_MS"]["value"] == "900000"
     assert "CronJob" not in docs
     assert "--no-embedding" in docs["ConfigMap"]["data"]["start.sh"]
 
@@ -260,3 +263,21 @@ def test_connection_bootstrap_uses_native_scoped_token_and_one_secret():
     ]
     assert pod["serviceAccountName"] == "brain-gbrain-connection"
     assert pod["automountServiceAccountToken"] is False
+
+
+def test_a_large_token_limit_reaches_gbrain_as_an_integer():
+    """gbrain reads "1e+06" as 1, so the number must not be rendered as a float."""
+    result = render("--set-json", "oauthTokenRateLimit.max=5000000")
+    assert result.returncode == 0, result.stderr
+    docs = {d["kind"]: d for d in yaml.safe_load_all(result.stdout)}
+    env = docs["Deployment"]["spec"]["template"]["spec"]["containers"][0]["env"]
+    values = {item["name"]: item.get("value") for item in env}
+    assert values["GBRAIN_OAUTH_TOKEN_RATE_LIMIT_MAX"] == "5000000"
+
+
+@pytest.mark.parametrize("setting", ["max", "windowMs"])
+def test_a_token_limit_gbrain_would_ignore_is_refused(setting):
+    """gbrain silently uses its own default for anything that is not positive."""
+    result = render("--set", f"oauthTokenRateLimit.{setting}=0")
+    assert result.returncode != 0
+    assert setting in result.stderr

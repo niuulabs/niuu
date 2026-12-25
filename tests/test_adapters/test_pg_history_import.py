@@ -280,8 +280,14 @@ async def real_history_pool():
             """CREATE TABLE session_event_log (
                 session_id uuid NOT NULL, seq bigint NOT NULL, kind text NOT NULL,
                 role text, request_id text, payload jsonb NOT NULL, ts timestamptz NOT NULL,
-                usage_key text, usage jsonb,
+                usage_key text, usage jsonb, blob_refs text[],
                 PRIMARY KEY (session_id, seq)
+            )"""
+        )
+        await pool.execute(
+            """CREATE TABLE session_event_blobs (
+                session_id uuid NOT NULL, sha256 char(64) NOT NULL, encoding text NOT NULL,
+                data bytea NOT NULL, PRIMARY KEY (session_id, sha256)
             )"""
         )
         yield pool
@@ -429,10 +435,10 @@ async def test_real_import_rolls_back_all_frames_when_marker_fails(real_history_
     original = repo._entry_to_args
 
     def poison_marker(entry):
-        args = original(entry)
+        args, blobs = original(entry)
         if entry.kind == "history_import":
-            return (*args[:5], "invalid JSON", args[6])
-        return args
+            return (*args[:5], "invalid JSON", *args[6:]), blobs
+        return args, blobs
 
     monkeypatch.setattr(repo, "_entry_to_args", poison_marker)
     with pytest.raises(asyncpg.InvalidTextRepresentationError):
@@ -453,7 +459,7 @@ async def test_real_import_waits_for_inflight_append_then_refuses_merge(real_his
     repo = PostgresSessionEventLog(pool)
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await conn.executemany(_INSERT_SQL, [repo._entry_to_args(_entry(sid))])
+            await conn.executemany(_INSERT_SQL, [repo._entry_to_args(_entry(sid))[0]])
             importing = asyncio.create_task(repo.import_history(sid, _SOURCE, [_entry(sid)]))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(importing), timeout=0.1)

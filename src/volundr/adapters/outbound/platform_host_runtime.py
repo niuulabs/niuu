@@ -252,10 +252,22 @@ class PlatformHostRuntime(VmRuntime):
         child, routed = self._routed(lease, bootstrap)
         return await child.ready(lease, routed)
 
+    async def launch_lost(self, lease: SlotLease, bootstrap: MachineBootstrap) -> bool:
+        child, routed = self._routed(lease, bootstrap)
+        return await child.launch_lost(lease, routed)
+
+    async def require_stoppable(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
+        child = self._child(lease)
+        await child.require_stoppable(lease, platform_bootstrap(bootstrap, lease.machine.platform))  # type: ignore[union-attr]
+
     async def stop(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
         # A refused platform never started anything; its stop is the child's no-op stop.
         child = self._child(lease)
         await child.stop(lease, platform_bootstrap(bootstrap, lease.machine.platform))  # type: ignore[union-attr]
+
+    async def delete_preserved(self, session_id: UUID) -> None:
+        for runtime in self._all():
+            await runtime.delete_preserved(session_id)
 
     async def recycle(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
         child = self._child(lease)

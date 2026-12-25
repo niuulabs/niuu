@@ -193,4 +193,4 @@ class TestQuestionEvents:
         client, _ = _app(questions=False)
         response = client.get(f"{PREFIX}/notifications/questions/events", headers=headers())
         assert response.status_code == 503
-        assert "000123" in response.json()["detail"]
+        assert "000129" in response.json()["detail"]

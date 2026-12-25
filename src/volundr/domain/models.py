@@ -26,6 +26,7 @@ from identity.models import (  # noqa: F401
     UserStatus,
 )
 from niuu.domain import models as shared_models
+from niuu.domain.credential_names import require_credential_name
 from niuu.domain.services.forge_session_token import IssuedForgeSessionToken
 from tracker.models import ProjectMapping, TrackerConnectionStatus, TrackerIssue  # noqa: F401
 from volundr.domain.projects import SessionCoordination
@@ -1454,6 +1455,12 @@ class OAuthSpec:
             object.__setattr__(self, "extra_token_params", dict(self.extra_token_params))
 
 
+#: Enrollment methods whose sign-in ends with the user pasting a code (or the page
+#: URL it is shown on) back into Niuu: the CLI waits on stdin for it. Every runner,
+#: the service and the API read this one set, so a new paste-code login is one entry.
+CODE_ENTRY_ENROLLMENT_METHODS = frozenset({"claude_setup", "antigravity_login"})
+
+
 @dataclass(frozen=True)
 class CredentialEnrollmentSpec:
     """Config-driven interactive credential enrollment contract."""
@@ -1608,6 +1615,7 @@ class CredentialMapping:
     provider: dict | None = None
 
     def __post_init__(self) -> None:
+        require_credential_name(self.credential_name)
         if not isinstance(self.env_mappings, dict):
             object.__setattr__(self, "env_mappings", dict(self.env_mappings))
         if not isinstance(self.file_mappings, dict):
@@ -1746,6 +1754,11 @@ class LaunchSpec(BaseModel):
     name: str = Field(..., min_length=1, max_length=255, description="Reference key")
     scope: LaunchScope = Field(default=LaunchScope.SYSTEM, description="Ownership scope")
     id: UUID | None = Field(default=None, description="Stable id (user scope; DB)")
+    owner_id: str = Field(
+        default="",
+        description="Who saved it; empty on system specs and on specs saved before owners",
+    )
+    tenant_id: str = Field(default="", description="The owner's tenant; empty as owner_id is")
     description: str = Field(default="", description="Human-readable description")
     is_default: bool = Field(default=False, description="Default within its scope")
     session_definition: str | None = Field(

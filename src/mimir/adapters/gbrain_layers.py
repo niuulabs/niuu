@@ -72,6 +72,7 @@ from mimir.memory.models import (
     RecordNotFoundError,
     RevisionConflictError,
 )
+from niuu.cap_telemetry import record_cap_hit
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +131,14 @@ def parse_namespace(namespace: str) -> Address:
             "(org, project-<id>, run-<id> or session-<id>, or their _proposals/ and _decided/)"
         )
     return Address(layer=layer, held=held)
+
+
+#: The gbrain chart value bounding token requests; names the hit on the cap counter.
+_TOKEN_LIMIT_KNOB = "oauthTokenRateLimit"
+
+
+class GBrainRateLimitedError(MemoryBackendError):
+    """gbrain's token endpoint answered 429. The message already says what to change."""
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +277,17 @@ class _Gbrain:
             )
         except httpx.HTTPError as exc:
             raise GBrainTransportError(f"gbrain token request failed: {exc}") from exc
+        if response.status_code == httpx.codes.TOO_MANY_REQUESTS:
+            message = (
+                f"gbrain rate limited the token request for client {client_id} (HTTP 429): "
+                "too many token requests from this address in one window. Raise "
+                f"{_TOKEN_LIMIT_KNOB}.max on the gbrain chart "
+                "(local_memory.gbrain.token_rate_limit_max in mini mode, "
+                "GBRAIN_OAUTH_TOKEN_RATE_LIMIT_MAX on a gbrain run otherwise). The client "
+                "itself is fine; do not revoke it or remove its source"
+            )
+            record_cap_hit(f"{_TOKEN_LIMIT_KNOB}.max", message)
+            raise GBrainRateLimitedError(message)
         if response.status_code != httpx.codes.OK:
             raise GBrainTransportError(
                 f"gbrain refused a token for client {client_id} (HTTP {response.status_code}): "
@@ -462,6 +482,8 @@ class GBrainLayers:
                 "sources_add",
                 {"id": source_id, "name": layer, "federated": False},
             )
+        except GBrainRateLimitedError:
+            raise  # nothing about the source or its layer is wrong
         except MemoryStoreError as exc:
             if await self._source_exists(layer):
                 return False  # another gateway replica added it between our check and our add

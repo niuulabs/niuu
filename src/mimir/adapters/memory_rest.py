@@ -684,6 +684,11 @@ class MemoryRouter:
         if self._sweeper is not None and self._sweep_task is None:
             self._sweep_task = asyncio.create_task(self._sweeper.run(), name="memory-retention")
 
+    async def upgrade_provisioned_systems(self) -> None:
+        """Bring the provisioned memory systems up to what is configured, at startup."""
+        systems = self._systems if self._systems is not None else self._gateway.systems
+        await systems.upgrade_provisioned()
+
     def systems_health(self) -> dict[str, Any]:
         """The memory systems' counts for the service's health surface."""
         systems = self._systems if self._systems is not None else self._gateway.systems

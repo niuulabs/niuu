@@ -17,6 +17,7 @@ from uuid import UUID
 import asyncpg
 
 from niuu.domain.artifact_reports import REPORT_ARTIFACT_TOOL_NAME
+from volundr.adapters.outbound._event_blobs import fetch_blobs, hydrate_row
 from volundr.adapters.outbound._jsonb import scrub_text
 from volundr.adapters.outbound.postgres_notifications import (
     _UNAVAILABLE_ERRORS,
@@ -137,7 +138,7 @@ WHERE burst_id = $1 AND notification_id IS NULL AND suppressed_by IS NULL
 
 # The internal backfill: stored rows that can carry a publication, in (session, seq)
 # order. It reads the durable table directly; the public /log hides conversation turns.
-SCAN_LOG_SQL = f"""SELECT session_id, seq, kind, role, request_id, payload, ts
+SCAN_LOG_SQL = f"""SELECT session_id, seq, kind, role, request_id, payload, ts, blob_refs
 FROM session_event_log
 WHERE ($1::uuid IS NULL OR (session_id, seq) > ($1::uuid, $2::bigint))
   AND ($3::uuid IS NULL OR session_id = $3::uuid)
@@ -473,12 +474,13 @@ class PostgresArtifactPublicationRepository(ArtifactPublicationRepository):
         rows = await self._pool.fetch(
             SCAN_LOG_SQL, cursor.session_id, cursor.seq, session_id, since, until, limit
         )
+        blobs = await fetch_blobs(self._pool, rows)
         return [
             SessionLogEntry(
                 session_id=row["session_id"],
                 seq=row["seq"],
                 kind=row["kind"],
-                payload=_payload(row["payload"]),
+                payload=_payload(hydrate_row(row, blobs)),
                 ts=row["ts"],
                 role=row["role"],
                 request_id=row["request_id"],

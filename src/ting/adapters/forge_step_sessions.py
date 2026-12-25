@@ -43,7 +43,10 @@ import httpx
 from ting.domain.models import WorkflowCampaign
 from ting.domain.run_members import (
     RunMemberError,
+    member_definition,
+    member_effort,
     member_event_filters,
+    member_mcp_servers,
     member_model,
     member_topics,
     member_values,
@@ -143,6 +146,9 @@ class _MemberPlan:
     model: str
     document: dict[str, Any]
     extra_prompt: str
+    mcp_servers: tuple[str, ...]
+    effort: str
+    definition: str
     event_filters: dict[str, str]
     topics: tuple[str, ...]
 
@@ -385,6 +391,9 @@ class ForgeStepSessions(StepSessionPort):
             model=self._model_of(campaign, member),
             document=document,
             extra_prompt=self._extra_prompt_of(campaign, member),
+            mcp_servers=self._mcp_servers_of(campaign, member),
+            effort=self._effort_of(campaign, member),
+            definition=self._definition_of(campaign, member),
             event_filters=self._event_filters_of(campaign, member),
             topics=member_topics(campaign.workflow_snapshot, member),
         )
@@ -484,6 +493,9 @@ class ForgeStepSessions(StepSessionPort):
                     branch=str(campaign.metadata.get("branch") or ""),
                     base_branch=str(campaign.metadata.get("base_branch") or ""),
                     system_prompt=plan.extra_prompt,
+                    mcp_servers=plan.mcp_servers,
+                    reasoning_effort=plan.effort,
+                    definition=plan.definition,
                     membership=membership,
                     hosted_by=root.id,
                 )
@@ -572,6 +584,27 @@ class ForgeStepSessions(StepSessionPort):
     def _event_filters_of(campaign: WorkflowCampaign, member: str) -> dict[str, str]:
         try:
             return member_event_filters(campaign.workflow_snapshot, member)
+        except RunMemberError as exc:
+            raise StepSessionError(str(exc)) from exc
+
+    @staticmethod
+    def _mcp_servers_of(campaign: WorkflowCampaign, member: str) -> tuple[str, ...]:
+        try:
+            return member_mcp_servers(campaign.workflow_snapshot, member)
+        except RunMemberError as exc:
+            raise StepSessionError(str(exc)) from exc
+
+    @staticmethod
+    def _effort_of(campaign: WorkflowCampaign, member: str) -> str:
+        try:
+            return member_effort(campaign.workflow_snapshot, member)
+        except RunMemberError as exc:
+            raise StepSessionError(str(exc)) from exc
+
+    @staticmethod
+    def _definition_of(campaign: WorkflowCampaign, member: str) -> str:
+        try:
+            return member_definition(campaign.workflow_snapshot, member)
         except RunMemberError as exc:
             raise StepSessionError(str(exc)) from exc
 

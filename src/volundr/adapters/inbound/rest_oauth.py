@@ -14,10 +14,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from niuu.domain.credential_names import OptionalCredentialName
 from niuu.http_compat import LegacyRouteNotice, warn_on_legacy_route
 from niuu.ports.credentials import CredentialRefreshLockPort
 from volundr.adapters.inbound.auth import extract_principal
 from volundr.adapters.inbound.rest_project_integrations import team_http_errors
+from volundr.adapters.inbound.rest_project_team import bearer_of, team_reply, team_service
 from volundr.adapters.outbound.oauth2_provider import OAuth2Provider
 from volundr.config import OAuthConfig
 from volundr.domain.models import (
@@ -64,7 +66,7 @@ class AuthorizeResponse(BaseModel):
 class AuthorizeRequest(BaseModel):
     """Per-account values retained across the browser authorization redirect."""
 
-    credential_name: str = Field(default="", max_length=253)
+    credential_name: OptionalCredentialName = Field(default="", max_length=253)
     oauth_app: str = Field(default="", max_length=64)
     config: dict[str, Any] = Field(default_factory=dict)
 
@@ -219,7 +221,7 @@ def _build_oauth_router(
         slug: str,
         user_id: str,
         tenant_id: str,
-        credential_name: str = "",
+        credential_name: OptionalCredentialName = "",
         oauth_app: str = "",
         config: dict[str, Any] | None = None,
         request_base_url: str = "",
@@ -273,7 +275,7 @@ def _build_oauth_router(
         slug: str,
         request: Request,
         response: Response,
-        credential_name: str = "",
+        credential_name: OptionalCredentialName = "",
         oauth_app: str = "",
         principal: Principal = Depends(extract_principal),
     ) -> AuthorizeResponse:
@@ -318,9 +320,19 @@ def _build_oauth_router(
         data: TeamAuthorizeRequest,
         request: Request,
         principal: Principal = Depends(extract_principal),
-    ) -> AuthorizeResponse:
-        """Start a provider's app install for a project's team; project owners only."""
+    ) -> Any:
+        """Start a provider's app install for a project's team; project owners only.
+
+        On a copy of the project it starts at the home, which checks the caller and is
+        where the provider comes back to.
+        """
         assert team_integrations is not None
+        teams = team_service(request)
+        copy = await teams.copy_of(data.project_id) if teams is not None else None
+        if teams is not None and copy is not None:
+            return await team_reply(
+                teams.start_install(copy, body=await request.body(), bearer=bearer_of(request))
+            )
         with team_http_errors():
             await team_integrations.owner_project(data.project_id, principal)
             team_integrations.definition(data.slug)

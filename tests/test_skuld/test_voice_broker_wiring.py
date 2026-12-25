@@ -62,7 +62,10 @@ def _frame(event: str, call_id: str = "C1", at_ms: int = 1_000, **fields):
 
 
 def _history_frames(*payloads: dict, kind: str = VOICE_CALL_FRAME) -> list[SimpleNamespace]:
-    return [SimpleNamespace(kind=kind, payload=payload) for payload in payloads]
+    return [
+        SimpleNamespace(seq=seq, kind=kind, payload=payload)
+        for seq, payload in enumerate(payloads, start=1)
+    ]
 
 
 class TestStartVoiceChannel:
@@ -168,21 +171,37 @@ class TestHistoryUnrestored:
         assert degraded_counts() == {}
 
 
+def _patch_history(monkeypatch, fetch_state):
+    """Serve the broker's restart reads: *fetch_state* answers the whole state read.
+
+    The projected reads (authors, turn ends) find nothing: these logs hold no human
+    messages or turn ends.
+    """
+    module = importlib.import_module("skuld.broker")
+
+    async def state_reads(client, **kwargs):
+        if kwargs.get("payload_keys"):
+            return []
+        return await fetch_state(client, **kwargs)
+
+    monkeypatch.setattr(module, "read_durable_head", AsyncMock(return_value=1))
+    monkeypatch.setattr(module, "fetch_durable_state_frames", state_reads)
+    monkeypatch.setattr(module, "fetch_durable_history", AsyncMock(return_value=[]))
+
+
 class TestHydration:
     async def test_runs_when_only_voice_is_enabled(self, tmp_path, monkeypatch):
         broker = _broker(tmp_path)
         broker._start_voice_channel()
         calls = {"n": 0}
 
-        async def fetch(client, *, on_frames, **kwargs):
+        async def fetch(client, **kwargs):
             calls["n"] += 1
-            on_frames(
-                _history_frames(_frame("started", persona="sidekick", provider="xai", metadata={}))
+            return _history_frames(
+                _frame("started", persona="sidekick", provider="xai", metadata={})
             )
-            return []
 
-        module = importlib.import_module("skuld.broker")
-        monkeypatch.setattr(module, "fetch_durable_history", fetch)
+        _patch_history(monkeypatch, fetch)
         monkeypatch.setattr(broker, "_get_session_http_client", AsyncMock())
 
         await broker._hydrate_conversation_history()
@@ -194,7 +213,7 @@ class TestHydration:
     async def test_does_not_run_when_nothing_needs_it(self, tmp_path, monkeypatch):
         broker = _broker(tmp_path, voice=False)
         fetch = AsyncMock(return_value=[])
-        monkeypatch.setattr(importlib.import_module("skuld.broker"), "fetch_durable_history", fetch)
+        _patch_history(monkeypatch, fetch)
 
         await broker._hydrate_conversation_history()
 
@@ -206,14 +225,13 @@ class TestHydration:
         broker = _broker(tmp_path)
         broker._start_voice_channel()
         fetch = AsyncMock(side_effect=RuntimeError("forge down"))
-        monkeypatch.setattr(importlib.import_module("skuld.broker"), "fetch_durable_history", fetch)
+        _patch_history(monkeypatch, fetch)
         monkeypatch.setattr(broker, "_get_session_http_client", AsyncMock())
 
         await broker._hydrate_conversation_history()
 
         assert broker._voice_channel.history_unavailable == "RuntimeError: forge down"
-        assert degraded_counts() == {"skuld.voice.history": 1}
-        assert "Durable history hydration skipped" in caplog.text
+        assert degraded_counts() == {"skuld.voice.history": 1, "skuld.history.state": 1}
 
     async def test_a_malformed_call_frame_in_the_log_marks_the_channel_too(
         self, tmp_path, monkeypatch
@@ -221,18 +239,17 @@ class TestHydration:
         broker = _broker(tmp_path)
         broker._start_voice_channel()
 
-        async def fetch(client, *, on_frames, **kwargs):
-            on_frames(_history_frames(_frame("ended", call_id="UNSEEN")))
-            return []
+        async def fetch(client, **kwargs):
+            return _history_frames(_frame("ended", call_id="UNSEEN"))
 
-        monkeypatch.setattr(importlib.import_module("skuld.broker"), "fetch_durable_history", fetch)
+        _patch_history(monkeypatch, fetch)
         monkeypatch.setattr(broker, "_get_session_http_client", AsyncMock())
 
         await broker._hydrate_conversation_history()
 
         assert "names an unknown call UNSEEN" in broker._voice_channel.history_unavailable
         assert broker._voice_channel.calls.calls() == []
-        assert degraded_counts() == {"skuld.voice.history": 1}
+        assert degraded_counts() == {"skuld.voice.history": 1, "skuld.history.state": 1}
 
 
 async def _forge_log_client() -> tuple[httpx.AsyncClient, InMemoryLog]:
@@ -283,30 +300,23 @@ async def test_a_call_survives_a_restart_through_forges_real_log_route(tmp_path)
 
 
 async def test_startup_starts_the_channel_before_it_hydrates(tmp_path, monkeypatch):
-    module = importlib.import_module("skuld.broker")
     broker = _broker(tmp_path)
     seen: dict[str, object] = {}
 
-    async def fetch(client, *, on_frames, **kwargs):
+    async def fetch(client, **kwargs):
         seen["channel_at_hydration"] = broker._voice_channel
-        on_frames(
-            _history_frames(_frame("started", persona="sidekick", provider="xai", metadata={}))
-        )
-        return []
+        return _history_frames(_frame("started", persona="sidekick", provider="xai", metadata={}))
 
     def create_transport():
         seen["calls_at_transport"] = [c.call_id for c in broker._voice_channel.calls.calls()]
         return broker._transport
 
-    monkeypatch.setattr(module, "fetch_durable_history", fetch)
+    _patch_history(monkeypatch, fetch)
     monkeypatch.setattr(broker, "_get_session_http_client", AsyncMock())
     monkeypatch.setattr(broker, "_create_transport", create_transport)
     monkeypatch.setattr(broker, "_auto_start_transport", AsyncMock())
     for name in ("_ensure_session_trace_started", "_init_telegram_channel", "_init_event_log"):
         monkeypatch.setattr(broker, name, AsyncMock())
-    manager = MagicMock()
-    manager.init = AsyncMock()
-    monkeypatch.setattr(module, "ServiceManager", MagicMock(return_value=manager))
 
     await broker.startup()
 
@@ -315,15 +325,11 @@ async def test_startup_starts_the_channel_before_it_hydrates(tmp_path, monkeypat
 
 
 async def test_startup_with_voice_off_has_no_channel(tmp_path, monkeypatch):
-    module = importlib.import_module("skuld.broker")
     broker = _broker(tmp_path, voice=False)
     monkeypatch.setattr(broker, "_create_transport", lambda: broker._transport)
     monkeypatch.setattr(broker, "_auto_start_transport", AsyncMock())
     for name in ("_ensure_session_trace_started", "_init_telegram_channel", "_init_event_log"):
         monkeypatch.setattr(broker, name, AsyncMock())
-    manager = MagicMock()
-    manager.init = AsyncMock()
-    monkeypatch.setattr(module, "ServiceManager", MagicMock(return_value=manager))
 
     await broker.startup()
 

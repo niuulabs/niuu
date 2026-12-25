@@ -85,6 +85,10 @@ unit (see skuld.memberValues). Every line is indented four spaces, to sit under 
       {{- end }}
 
     mcp_servers: {{ .Values.mcpServers | default list | toJson }}
+    programs:
+      cache_dir: {{ .Values.programs.cacheDir | default "" | quote }}
+      connect_timeout_seconds: {{ .Values.programs.connectTimeoutSeconds }}
+      read_timeout_seconds: {{ .Values.programs.readTimeoutSeconds }}
     transport: {{ .Values.broker.transport | default "sdk" | quote }}
     transport_adapter: {{ .Values.broker.transportAdapter | default "skuld.transports.sdk.SDKTransport" | quote }}
     cli_binary: {{ .Values.broker.cliBinary | default "claude" | quote }}
@@ -111,6 +115,7 @@ unit (see skuld.memberValues). Every line is indented four spaces, to sit under 
     conversation_snapshot_max_bytes: {{ .Values.broker.conversationSnapshotMaxBytes | toJson }}
     live_frame_max_bytes: {{ .Values.broker.liveFrameMaxBytes | toJson }}
     codex_receive_max_bytes: {{ .Values.broker.codexReceiveMaxBytes | toJson }}
+    claude_sdk_max_message_bytes: {{ .Values.broker.claudeSdkMaxMessageBytes | toJson }}
     event_log_enabled: {{ .Values.broker.eventLogEnabled | toJson }}
     activity_reporting_enabled: {{ .Values.broker.activityReportingEnabled | toJson }}
     history_hydration_enabled: {{ .Values.broker.historyHydrationEnabled | toJson }}
@@ -142,7 +147,7 @@ unit (see skuld.memberValues). Every line is indented four spaces, to sit under 
     {{- if .Values.homeVolume.enabled }}
     persistent_home_path: {{ .Values.homeVolume.mountPath | quote }}
     {{- end }}
-    max_presented_file_bytes: {{ .Values.broker.maxPresentedFileBytes | default 52428800 }}
+    max_presented_file_bytes: {{ int64 (.Values.broker.maxPresentedFileBytes | default 0) }}
 
     {{- if .Values.volundr.apiUrl }}
     volundr_api_url: {{ .Values.volundr.apiUrl | quote }}

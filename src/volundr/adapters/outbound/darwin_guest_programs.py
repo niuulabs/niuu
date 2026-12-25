@@ -184,20 +184,30 @@ def processes(uid):
 #: What find says of a directory root may not read: TCC keeps some per-user caches from
 #: root over SSH unless sshd has Full Disk Access. The slot user cannot write there either.
 UNREADABLE = ('Operation not permitted', 'Permission denied')
-def remove_owned(base, uid):
-    # Remove what uid owns under base, but not the folder skeleton macOS keeps for every
-    # user (flagged sunlnk: not even root may remove it); what is in the skeleton goes. A
-    # directory root may not read is no failure: the darwin audit that follows lists
-    # anything uid still owns. Any other error is.
+def find_owned(base, uid, doing, *action):
+    # Run action on what uid owns under base (the topmost paths), but not on the folder
+    # skeleton macOS keeps for every user (flagged sunlnk: not even root may remove it);
+    # what is in the skeleton counts. A directory root may not read is no failure: the
+    # darwin audit that follows a slot's end lists anything uid still owns. Any other is.
     r = subprocess.run(['find', base, '-xdev', '-uid', str(uid), '!', '-flags', '+sunlnk',
-        '-prune', '-exec', 'rm', '-rf', '{}', '+'], capture_output=True, text=True)
+        '-prune', *action], capture_output=True)
     if r.returncode == 0:
-        return
-    errors = [line for line in r.stderr.splitlines() if line.strip()]
+        return r.stdout
+    errors = [line for line in r.stderr.decode(errors='replace').splitlines() if line.strip()]
     other = [line for line in errors if not line.rstrip().endswith(UNREADABLE)]
     if other or not errors:
-        fail('slot-down', 'removing what uid ' + str(uid) + ' owns in ' + base + ' failed: '
+        fail('slot-down', doing + ' what uid ' + str(uid) + ' owns in ' + base + ' failed: '
             + ('; '.join(other) or 'find exited ' + str(r.returncode)))
+    return r.stdout
+def remove_owned(base, uid):
+    find_owned(base, uid, 'removing', '-exec', 'rm', '-rf', '{}', '+')
+def shared_files(base, uid):
+    # What uid keeps where every user of the Mac may: no archive holds it, so no stop may
+    # remove it.
+    if not os.path.isdir(base):
+        return []
+    found = find_owned(base, uid, 'listing', '-print0')
+    return sorted(path.decode(errors='replace') for path in found.split(b'\0') if path)
 def write_plist(path, job):
     path = pathlib.Path(path)
     temporary = path.with_name('.' + path.name)
@@ -211,11 +221,16 @@ def write_plist(path, job):
 
 #: The slot's user, group and directories. argv: ``up`` or ``down``. Stdin: the slot spec.
 #: ``down`` ends everything the user ran, removes everything it owned and the user itself,
-#: then runs the darwin audit for the slot and fails naming whatever is left.
+#: then runs the darwin audit for the slot and fails naming whatever is left. It removes
+#: nothing while the user owns files in ``shared_root``: they are in no archive.
 SLOT = (
     _SLOT_COMMON
     + r"""
 action, s = sys.argv[1], json.load(sys.stdin)
+def unforeseen(kind, value, trace):
+    # What these commands say names slot paths, users and ids, never a credential.
+    report('slot-' + action, kind.__name__ + ': ' + str(value))
+sys.excepthook = unforeseen
 user, uid = s['name'], s['uid']
 def ds(*args, check=True):
     return subprocess.run(['dscl', '.', *args], check=check, capture_output=True, text=True)
@@ -279,6 +294,10 @@ left = processes(uid)
 if left:
     fail('slot-down', 'processes ' + ', '.join(map(str, left)) + ' of uid ' + str(uid)
         + ' survived SIGKILL')
+kept = shared_files(s['shared_root'], uid)
+if kept:
+    fail('slot-down', 'uid ' + str(uid) + ' owns files no archive holds, so the slot was not '
+        'removed: ' + ', '.join(kept))
 ipcs = subprocess.run(['ipcs', '-a'], check=True, capture_output=True, text=True).stdout
 for line in ipcs.splitlines():
     fields = line.split()
@@ -292,7 +311,7 @@ for link in s['links']:
     path = pathlib.Path(link)
     if path.is_symlink():
         path.unlink()
-for base in ('/private/tmp', '/private/var/tmp', '/private/var/folders', '/Users/Shared'):
+for base in ('/private/tmp', '/private/var/tmp', '/private/var/folders'):
     # Per-user temporary directories and caches outlive the user.
     if os.path.isdir(base):
         remove_owned(base, uid)
@@ -516,11 +535,38 @@ os.chdir(spec['workdir'])
 os.execve('/bin/sh', ['/bin/sh', '-c', spec['boot']], spec['environment'])
 """
 
+#: Print, as a JSON list, what the slot's user owns in the Mac's shared folder. argv: the
+#: folder, the uid.
+SHARED_FILES = (
+    _SLOT_COMMON
+    + r"""
+print(json.dumps(shared_files(sys.argv[1], int(sys.argv[2]))))
+"""
+)
+
+#: Print ``true`` when the Mac lost what ``START`` launched the slot's session from while its
+#: storage is still there. macOS clears /var/run at every boot, and with it the session job's
+#: spec and program: launchd then runs the job once and it fails. Only ``STOP`` removes the
+#: spec otherwise. argv: the slot's state root, its storage, its marker.
+LAUNCH_LOST = r"""
+import json, pathlib, sys
+state, data, marker = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+found = data / '.allocation'
+if not found.exists():
+    raise RuntimeError('Session storage was not prepared')
+if found.read_text() != marker:
+    raise RuntimeError('Workspace allocation mismatch')
+print(json.dumps(not (state / 'session.json').exists()))
+"""
+
 #: Stop the slot's session and its sidecars. argv: the stop spec (JSON). Exit 42: the
 #: session was cancelled before its storage was prepared.
 STOP = (
     _SLOT_COMMON
     + r"""
+def unforeseen(kind, value, trace):
+    report('host-stop', kind.__name__ + ' while stopping the session: ' + str(value))
+sys.excepthook = unforeseen
 h = json.loads(sys.argv[1])
 stop_jobs(h['label'], h['stop_timeout'], h['poll'])
 pathlib.Path(h['state_root'], 'session.json').unlink(missing_ok=True)
@@ -531,3 +577,90 @@ if marker.read_text() != h['marker']:
     raise RuntimeError('Workspace allocation mismatch')
 """
 )
+
+#: Exit status of ``ARCHIVE`` when it left out files root may not read; ``report`` names them.
+ARCHIVE_SKIPPED = 43
+
+#: Archive the slot's storage as root, to stdout. argv: the archive spec (JSON): ``root``,
+#: ``excludes`` (paths relative to it) and ``report`` (a root-only file). macOS keeps some
+#: per-user files from root itself: TCC-guarded app containers and data vaults that root
+#: over SSH may not open (bsdtar fails the whole archive on them). Those are left out and
+#: listed in ``report``, and the program exits ``ARCHIVE_SKIPPED`` so the runtime reports
+#: them; anything else tar cannot archive fails the stop with tar's own words.
+#: With ``measure`` set it archives nothing and prints ``{"bytes": n}``: at least how
+#: large the archive is (a 512-byte header per entry, contents in 512-byte blocks).
+ARCHIVE = (
+    _SLOT_COMMON
+    + "SKIPPED = "
+    + repr(ARCHIVE_SKIPPED)
+    + "\n"
+    + r"""
+import stat, tempfile
+def unforeseen(kind, value, trace):
+    report('host-archive', kind.__name__ + ' while archiving the session: ' + str(value))
+sys.excepthook = unforeseen
+a = json.loads(sys.argv[1])
+root = a['root']
+excluded = {'./' + p for p in a['excludes']}
+device = os.lstat(root).st_dev
+names, unreadable = ['.'], []
+pending = ['.']
+# tar's own layout: a header block per entry, contents in whole blocks, two end blocks.
+size = 512 + 1024
+while pending:
+    relative = pending.pop()
+    try:
+        entries = sorted(os.listdir(os.path.join(root, relative)))
+    except PermissionError:
+        unreadable.append(relative)
+        names.remove(relative)
+        continue
+    for entry in entries:
+        child = relative + '/' + entry
+        if child in excluded:
+            continue
+        path = os.path.join(root, child)
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode):
+            try:
+                os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+            except PermissionError:
+                unreadable.append(child)
+                continue
+            size += -(-info.st_size // 512) * 512
+        size += 512
+        names.append(child)
+        # tar --one-file-system: a mount point is archived, not what is mounted on it.
+        if stat.S_ISDIR(info.st_mode) and info.st_dev == device:
+            pending.append(child)
+if a.get('measure'):
+    print(json.dumps({'bytes': size}))
+    sys.exit(0)
+with tempfile.NamedTemporaryFile(prefix='niuu-archive-') as listed:
+    listed.write(b''.join(name.encode('utf-8', 'surrogateescape') + b'\0' for name in names))
+    listed.flush()
+    sys.stdout.flush()
+    result = subprocess.run(['tar', '-c', '-f', '-', '--no-recursion', '--null', '-T', listed.name],
+        cwd=root, stdout=sys.stdout.buffer, stderr=subprocess.PIPE)
+if result.returncode:
+    errors = [line for line in result.stderr.decode(errors='replace').splitlines()
+        if line.strip() and 'Error exit delayed' not in line]
+    fail('host-archive', 'tar exited with status ' + str(result.returncode) + ' archiving '
+        + root + ': ' + '; '.join(errors))
+if unreadable:
+    report_path = pathlib.Path(a['report'])
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(report_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as out:
+        json.dump(sorted(unreadable), out)
+    sys.exit(SKIPPED)
+"""
+)
+
+#: Print the report ``ARCHIVE`` left (argv: its path) and remove it.
+ARCHIVE_REPORT = r"""
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+sys.stdout.write(path.read_text())
+path.unlink()
+"""

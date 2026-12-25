@@ -52,6 +52,7 @@ import type {
   SessionProjectPerson,
   SessionProjectMembership,
   TeamCatalogEntry,
+  ProjectTeamState,
   TeamIntegration,
   TeamIntegrationUsagePage,
   ProjectMemoryMount,
@@ -284,6 +285,8 @@ export interface IVolundrService {
   ): Promise<ProjectMember>;
   removeProjectMember(project: ForgeProject, userId: string): Promise<void>;
   /** What the project's owners can install for the team. */
+  /** Where the team stands between Forges; null on a Forge from before shared teams. */
+  getProjectTeamState(project: ForgeProject): Promise<ProjectTeamState | null>;
   getTeamIntegrationCatalog(project: ForgeProject): Promise<TeamCatalogEntry[]>;
   /** The integrations the project owns, readable by every member. */
   getTeamIntegrations(project: ForgeProject): Promise<TeamIntegration[]>;
@@ -402,7 +405,8 @@ export interface IVolundrService {
   deleteLaunchSpec(id: string): Promise<void>;
 
   // Cluster resources
-  getAvailableMcpServers(): Promise<McpServerConfig[]>;
+  /** The MCP servers the operator of a Forge lets sessions turn on (default: its own host). */
+  getAvailableMcpServers(options?: { instanceId?: string }): Promise<McpServerConfig[]>;
   getAvailableSecrets(): Promise<string[]>;
   createSecret(
     name: string,
@@ -428,6 +432,8 @@ export interface IVolundrService {
     workspaceId?: string;
     credentialNames?: string[];
     integrationIds?: string[];
+    /** Names of MCP servers to turn on, from the host's catalogue (`getAvailableMcpServers`). */
+    mcpServers?: string[];
     resourceConfig?: Record<string, string | undefined>;
     systemPrompt?: string;
     initialPrompt?: string;
@@ -494,8 +500,14 @@ export interface IVolundrService {
   /**
    * Send a user message into a running session. Resolves `delivered` or `pending` (accepted,
    * delivery still being retried; not confirmed); rejects with Forge's `detail` on refusal.
+   * `requestId` makes a retry the same message: Forge delivers it once, and refuses (409) the
+   * same id with different content.
    */
-  sendMessage(sessionId: string, content: string): Promise<SessionMessageDelivery>;
+  sendMessage(
+    sessionId: string,
+    content: string,
+    options?: { requestId?: string },
+  ): Promise<SessionMessageDelivery>;
   subscribeMessages(sessionId: string, callback: (message: VolundrMessage) => void): () => void;
 
   // Logs

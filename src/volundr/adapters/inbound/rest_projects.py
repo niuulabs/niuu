@@ -1,6 +1,5 @@
 """Additive project API. Sessions retain the ordinary Forge lifecycle and replay."""
 
-import logging
 from typing import Literal
 from uuid import UUID
 
@@ -8,17 +7,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from niuu.domain.agent_directory import AgentSkill
+from niuu.domain.guild_membership import GuildMembership
 from niuu.domain.services.token_scope import FORGE_SESSION_LIFECYCLE_SCOPE, require_scope
-from volundr.domain.execution_catalog import ExecutionSelectionError
-from volundr.domain.project_memory import (
-    MemoryDirectoryUnavailableError,
-    MemoryMountClashError,
+from volundr.adapters.inbound.rest_guild import require_own_instance
+from volundr.adapters.inbound.rest_project_results import project_result
+from volundr.adapters.inbound.rest_project_team import (
+    ProjectTeamRoute,
+    bearer_of,
+    team_service,
 )
-from volundr.domain.project_ports import (
-    ProjectAccessDeniedError,
-    ProjectConflictError,
-    ProjectMemberNotFoundError,
-)
+from volundr.domain.project_ports import TeamGuildError
 from volundr.domain.projects import (
     PROJECT_BRIEF_MAX_CHARS,
     ForgeProject,
@@ -28,10 +26,24 @@ from volundr.domain.projects import (
     ProjectRole,
     SessionReference,
 )
-from volundr.domain.services.projects import UNCHANGED, ProjectNotFoundError, ProjectService
-from volundr.domain.services.session import SessionAccessDeniedError
+from volundr.domain.services.projects import UNCHANGED, ProjectService
 
-logger = logging.getLogger(__name__)
+
+class ProjectRegistration(ForgeProject):
+    """A new project, optionally naming the Forge to create it on."""
+
+    instance_id: str | None = Field(
+        default=None,
+        description=(
+            "Guild instance id of the Forge to create the project on, as the Guild facade "
+            "takes it; must be this node's own (another Forge's id is a 404)"
+        ),
+    )
+
+    def to_project(self) -> ForgeProject:
+        return ForgeProject.model_validate(
+            self.model_dump(exclude={"instance_id"}, exclude_unset=True)
+        )
 
 
 class ProjectCheckout(BaseModel):
@@ -90,12 +102,24 @@ class SessionProjectAssignment(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     project_id: UUID | None = None
+    project_instance_id: str | None = Field(
+        default=None,
+        description=(
+            "Guild instance id of the Forge that holds the project, as the Guild facade "
+            "takes it; must be this node's own (another Forge's id is a 404). Only the "
+            "facade can bring a project here from another Forge"
+        ),
+    )
     expected_revision: int = Field(ge=0)
     role: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,39}$")
     parent: SessionReference | None = None
 
 
-def create_session_projects_router(service: ProjectService, principal_for_request) -> APIRouter:
+def create_session_projects_router(
+    service: ProjectService,
+    principal_for_request,
+    guild_membership: GuildMembership | None = None,
+) -> APIRouter:
     router = APIRouter(prefix="/sessions", tags=["Projects"])
 
     def membership(session):
@@ -117,6 +141,7 @@ def create_session_projects_router(service: ProjectService, principal_for_reques
         request: Request, session_id: UUID, data: SessionProjectAssignment
     ) -> dict:
         principal = await principal_for_request(request)
+        require_own_instance(guild_membership, data.project_instance_id)
         session = await project_result(
             service.assign_session(
                 session_id,
@@ -132,35 +157,12 @@ def create_session_projects_router(service: ProjectService, principal_for_reques
     return router
 
 
-async def project_result(operation):
-    try:
-        return await operation
-    except ProjectNotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ProjectConflictError as exc:
-        # In the journal too (LEX-1858): a burst of 409s must say which conflict it was.
-        logger.warning("Project request refused (409): %s", exc)
-        raise HTTPException(409, str(exc)) from exc
-    except (SessionAccessDeniedError, ProjectAccessDeniedError) as exc:
-        raise HTTPException(403, str(exc)) from exc
-    except ProjectMemberNotFoundError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ExecutionSelectionError:
-        raise
-    except MemoryMountClashError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except MemoryDirectoryUnavailableError as exc:
-        raise HTTPException(503, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except OSError as exc:
-        raise HTTPException(
-            503, "Project checkout is unavailable; retry after restoring it"
-        ) from exc
-
-
-def create_projects_router(service: ProjectService, principal_for_request) -> APIRouter:
-    router = APIRouter(prefix="/projects", tags=["Projects"])
+def create_projects_router(
+    service: ProjectService,
+    principal_for_request,
+    guild_membership: GuildMembership | None = None,
+) -> APIRouter:
+    router = APIRouter(prefix="/projects", tags=["Projects"], route_class=ProjectTeamRoute)
 
     @router.get("")
     async def list_projects(request: Request) -> list[ForgeProject]:
@@ -168,11 +170,30 @@ def create_projects_router(service: ProjectService, principal_for_request) -> AP
         return await project_result(service.list(principal))
 
     @router.post("", status_code=201)
-    async def register_project(request: Request, project: ForgeProject) -> ForgeProject:
+    async def register_project(request: Request, data: ProjectRegistration) -> ForgeProject:
         # A name is a complete request. Send a client-generated id to make retries
         # idempotent; a repository and checkout can be attached later.
         principal = await principal_for_request(request)
-        return await project_result(service.register(project, principal))
+        require_own_instance(guild_membership, data.instance_id)
+        project = data.to_project()
+        teams = team_service(request)
+        bearer = bearer_of(request)
+        if teams is not None and "id" in data.model_fields_set and not project.home_instance_id:
+            # A project another Forge already has is that Forge's: this one holds a copy.
+            try:
+                home = await teams.home_of_new(project.id, bearer)
+            except TeamGuildError as exc:
+                raise HTTPException(
+                    503,
+                    f"Nothing was created. The Guild could not say whether another Forge "
+                    f"already has project {project.id}: {exc}",
+                ) from exc
+            if home:
+                project = project.model_copy(update={"home_instance_id": home})
+        created = await project_result(service.register(project, principal))
+        if teams is not None:
+            await teams.created(created, bearer)
+        return created
 
     @router.post("/discover")
     async def discover_project(request: Request, data: ProjectCheckout) -> ForgeProject:

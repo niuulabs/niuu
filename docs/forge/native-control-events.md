@@ -66,10 +66,9 @@ Answer with an option's label. The generic answers `Allow`, `Allow & don't ask a
 `Deny` are accepted on every card too (Telegram's buttons, and a card sent with them because
 its menu had not rendered in time). Skuld maps them onto the live menu: `Allow` is the
 one-time "Yes" row, `Deny` and every "No" row decline with Escape, and `Allow & don't ask
-again` is the first row that keeps allowing this kind of request ("don't ask again", with a
-straight or typographic apostrophe; "always allow"; "allow all"; "accept edits"; "for this
-session"). "Switch to auto mode" is never that row: it lets Claude approve every later prompt
-by itself.
+again` is the "don't ask again" row, with a straight or typographic apostrophe. A row with a
+wider scope ("always allow access to <dir> from this project", "switch to accept edits … for
+this session", "switch to auto mode") is never that row: it is chosen only by its own label.
 
 A choice the live menu does not have is refused with no keys sent, and the message names the
 menu's own options, for example: `The live Claude menu has no "Allow & don't ask again"; no

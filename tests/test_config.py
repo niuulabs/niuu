@@ -1097,6 +1097,30 @@ def test_builtin_grok_default_matches_catalog_and_transport():
     )
 
 
+def test_builtin_gemini_definition_matches_catalog_and_sign_in():
+    from bifrost.config import BifrostConfig
+    from niuu.config_models import default_session_definitions
+    from volundr.config import IntegrationsConfig
+
+    definition = default_session_definitions()["skuldGemini"]
+    assert definition.compatible_providers == ["google"]
+    assert BifrostConfig().model_entry(definition.default_model).session_definition == (
+        "skuldGemini"
+    )
+    assert definition.defaults["broker"] == {
+        "cliType": "antigravity",
+        "transportAdapter": "skuld.transports.antigravity.AntigravityACPTransport",
+        "agentTeams": False,
+    }
+    sign_in = next(d for d in IntegrationsConfig().definitions if d.slug == "antigravity")
+    assert sign_in.model_vendor == "google"
+    assert sign_in.credential_enrollment["method"] == "antigravity_login"
+    token = sign_in.credential_enrollment["credential_field"]
+    assert sign_in.file_mounts == {
+        "/home/skuld/.gemini/antigravity-cli/antigravity-oauth-token": token
+    }
+
+
 def test_builtin_remote_control_definitions_present():
     """Remote Control session types ship as built-ins like the other skuld*
     definitions, wired to the remote-control transports."""

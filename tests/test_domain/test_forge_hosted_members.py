@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from tests.conftest import make_session_participant_service
 from tests.support.forge_session import OWNER, TENANT, ForgeApp, build_forge_app
 from volundr.adapters.inbound.rest import SessionCreate
+from volundr.domain.execution_catalog import HostPlacementError
 from volundr.domain.models import (
     HOSTED_LAUNCH_KEY,
     HOSTED_MEMBERS_KEY,
@@ -19,7 +21,7 @@ from volundr.domain.models import (
     SessionStatus,
     hosted_status,
 )
-from volundr.domain.ports import HostedUnitError
+from volundr.domain.ports import HostedUnitError, SessionContribution, SessionContributor
 from volundr.domain.services.forge import (
     DEFAULT_HOSTED_MEMBER_BASE_PORT,
     ForgeService,
@@ -879,6 +881,27 @@ class TestMemberSource:
         assert [v.session_id for v in verified] == [str(coder.id), str(reviewer.id)]
         assert len({c.launch_id for c in credentials}) == 2
 
+    async def test_a_member_is_given_its_first_message_until_it_has_run_a_turn(self, unit: Unit):
+        root = await unit.root()
+        coder = await unit.member(root, "coder-1", initial_prompt="write the parser")
+        await unit.start(root)
+
+        async def prompt() -> str:
+            await unit.app.session_service.hosted_member_launches(root.id)
+            return recorder.await_args.args[1].initial_prompt
+
+        recorder = AsyncMock(return_value=SessionContribution())
+        unit.app.session_service._contributors = [
+            MagicMock(contribute=recorder, name="recorder", spec=SessionContributor)
+        ]
+        assert await prompt() == "write the parser"
+
+        stored = await unit.stored(coder)
+        await unit.app.sessions.update(
+            stored.model_copy(update={"last_work_at": datetime.now(UTC)})
+        )
+        assert await prompt() == ""
+
     async def test_one_member_can_be_asked_for_alone(self, unit: Unit):
         root = await unit.root()
         await unit.member(root, "coder-1")
@@ -1008,3 +1031,15 @@ class TestMemberSource:
             await unit.app.session_service.restart_hosted_member(plain, PRINCIPAL)
         with pytest.raises(HostedUnitError, match="is not a member of a unit"):
             await unit.app.pod_manager.hosted_member_launch(plain)
+
+
+async def test_a_members_size_is_checked_against_its_units_slot(unit: Unit):
+    root = await unit.root()
+    unit.app.pod_manager.ensure_size = AsyncMock(side_effect=HostPlacementError("too big"))
+
+    with pytest.raises(HostPlacementError):
+        await unit.member(root, "coder-1", resource_config={"memory": "64Gi"})
+
+    (asked, resources), _ = unit.app.pod_manager.ensure_size.call_args
+    assert (asked.id, resources) == (root.id, {"memory": "64Gi"})
+    assert [s.name for s in await unit.app.sessions.list()] == [root.name]

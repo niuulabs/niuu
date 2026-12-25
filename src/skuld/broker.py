@@ -74,6 +74,7 @@ from niuu.domain.transcript_reducer import (
     steering_target_id,
     tool_result_block_ids,
 )
+from niuu.domain.workflow_step import WORKFLOW_STEP_FRAME
 from niuu.mesh import mesh_event_prefix
 from niuu.mesh.attestation import VERIFIED_SENDER_KEY
 from niuu.mesh.discovery_builder import build_discovery_adapters
@@ -133,19 +134,21 @@ from skuld.file_routes import (  # noqa: F401
     upload_files,
 )
 from skuld.forge_mcp.integration import ForgeSessionMixin
-from skuld.history_hydration import fetch_durable_history, merge_history_turns
-from skuld.mesh_follows import MeshFollowMixin
+from skuld.history_hydration import (
+    HistoryDeadline,
+    fetch_durable_history,
+    fetch_durable_state_frames,
+    merge_history_turns,
+    read_durable_head,
+)
+from skuld.initial_prompt import InitialPromptMixin
+from skuld.mesh_follows import MESH_SUBSCRIPTION_FRAME, MeshFollowMixin
 from skuld.mesh_topics import MeshTopics, mesh_topics
 from skuld.peer_inbox import PEER_STATE_RPC_TYPE, PeerInboxMixin, PeerMessageUnconfirmedError
 from skuld.person_questions import PersonQuestionMixin
 from skuld.preview import PreviewForwarder, PreviewPortWatcher
 from skuld.question_reconcile import QuestionReconcileMixin
 from skuld.room_delivery import ROOM_MESSAGE_RPC_TYPE, RoomDelivery, RoomDeliveryError
-from skuld.service_manager import (  # noqa: F401
-    ServiceCreateRequest,
-    ServiceManager,
-    ServiceStatus,
-)
 from skuld.session_artifacts import (  # noqa: F401
     GitWorkspaceCheckpoint,
     SessionArtifacts,
@@ -157,6 +160,7 @@ from skuld.session_artifacts import (  # noqa: F401
     _resolve_git_workspace_root,
 )
 from skuld.transport_lifecycle import TransportLifecycleMixin
+from skuld.voice.calls import VOICE_CALL_FRAME
 from skuld.websocket_auth import (  # noqa: F401
     WsPrincipal,
     _decode_jwt_claims,
@@ -248,6 +252,40 @@ FORGE_PERMISSION_AUTO_APPROVAL_EVALUATE_PATH = (
 )
 #: Durable log frame for an agent from another session joining or leaving the room.
 ROOM_MEMBER_FRAME = "room_member"
+
+#: Durable log kinds the broker-owned state is restored from after a restart (see
+#: ``_restore_durable_runtime_state``): read with Forge's kind filter, so a restart never
+#: has to fold the whole conversation, terminal frames and all, to know its own inbox.
+#: A restorer that reads another kind must add it here.
+RUNTIME_STATE_FRAME_KINDS = frozenset(
+    {
+        PEER_MESSAGE_FRAME,
+        WORKFLOW_STEP_FRAME,
+        MESH_SUBSCRIPTION_FRAME,
+        ROOM_MEMBER_FRAME,
+        VOICE_CALL_FRAME,
+        # Open questions and permission requests.
+        "ask_user_question",
+        "ask_user_resolved",
+        "control_request",
+        "permission_resolved",
+    }
+)
+
+#: State the broker reads from bulky frame kinds, one field each, with Forge's payload
+#: projection: (kinds, the payload keys it needs, what the read is). A ``user`` frame is
+#: mostly tool output and a long session holds hundreds of megabytes of it, so reading
+#: these whole made the state read the size of the conversation (2026-12-07). The
+#: projected reads leave out log gaps; the whole read above includes them.
+PROJECTED_STATE_READS: tuple[tuple[frozenset[str], frozenset[str], str], ...] = (
+    (
+        frozenset({"user", "user_confirmed"}),
+        frozenset({AUTHOR_KEY}),
+        "The authors of the session's human messages",
+    ),
+    # The turn end that closes open questions and permission requests.
+    (frozenset({"result"}), frozenset({"type"}), "The session's turn ends"),
+)
 
 
 def _sanitize_log(value: object) -> str:
@@ -572,6 +610,7 @@ def _exit_own_process() -> None:
 class Broker(
     EffortControlMixin,
     ForgeSessionMixin,
+    InitialPromptMixin,
     TransportLifecycleMixin,
     WebSocketLifecycleMixin,
     EventLogMixin,
@@ -644,7 +683,6 @@ class Broker(
         self.volundr_api_url = self._settings.volundr_api_url
         self._transport: CLITransport | None = None
         self._transport_start_lock = asyncio.Lock()
-        self.service_manager: ServiceManager | None = None
         # Live preview (skuld.preview): built at startup when preview.enabled.
         self.preview_watcher: PreviewPortWatcher | None = None
         self.preview_forwarder: PreviewForwarder | None = None
@@ -717,6 +755,10 @@ class Broker(
         self._pending_attention: dict[str, str] = {}
         self._activity_heartbeat_task: asyncio.Task[None] | None = None
         self._conversation_turns: list[ConversationTurn] = []
+        # Set when a restart could not rebuild the conversation from the durable log: the
+        # cache then holds only what this process saw, so reads say so and clients take the
+        # durable history through Forge instead of this partial one.
+        self._history_incomplete = False
         # User ids of every person who has spoken in this session, restored from the
         # local history and the durable log. More than one means the model is told who
         # said each message (see _author_prefix).
@@ -759,6 +801,8 @@ class Broker(
         self._startup_ready = False
         self._startup_state = "created"
         self._startup_failure = ""
+        # The configured MCP servers with their programs installed; None until startup did.
+        self._installed_mcp_servers: list[dict[str, Any]] | None = None
         self._shutdown_started = False
         self._peer_pending_commands: dict[str, list[str]] = {}
         self._git_workspace_checkpoint: GitWorkspaceCheckpoint | None = None
@@ -5345,21 +5389,86 @@ class Broker(
                 and not self._settings.workflow_steps.enabled
                 and not self._settings.peer_inbox.enabled
                 and not self._settings.voice_channel.enabled
+                # What became of the first message decides whether it is sent.
+                and not self._settings.session.initial_prompt
             )
             or not self.volundr_api_url
             or not self._settings.event_log_enabled
         ):
             return
+        client = await self._get_session_http_client()
+        path = self.FORGE_LOG_PATH_TEMPLATE.format(sid=self.session_id)
+        budget = {
+            "timeout_seconds": self._settings.history_hydration_timeout_seconds,
+            "page_size": self._settings.history_hydration_page_size,
+            "max_frames": self._settings.history_hydration_max_frames,
+            "max_bytes": self._settings.history_hydration_max_bytes,
+        }
+        try:
+            async with HistoryDeadline(budget["timeout_seconds"], "The durable history's head"):
+                head = await read_durable_head(client, path=path, max_bytes=budget["max_bytes"])
+            frames = await self._fetch_durable_runtime_state(client, path, head, budget)
+            self._restore_durable_runtime_state(frames)
+        except Exception as exc:
+            if self._settings.workflow_steps.enabled:
+                raise RuntimeError(
+                    "The durable history of this workflow step host could not be restored; "
+                    "refusing to start without knowing which step is open"
+                ) from exc
+            if self._settings.peer_inbox.enabled:
+                self._refuse_peer_messages_after_failed_restore(exc)
+            self._voice_history_unrestored(exc)
+            self._history_incomplete = True
+            record_degraded(
+                "skuld.history.state",
+                f"session {self.session_id}: the broker's state (peer inbox, controls, "
+                f"follows, room seats, voice calls) could not be restored from the durable "
+                f"event log ({type(exc).__name__}: {exc}); restart the session once the log "
+                "is readable",
+            )
+            return
+        await self._hydrate_conversation_turns(client, path, head, budget)
+        await self._rejoin_room_members()
+
+    async def _fetch_durable_runtime_state(
+        self, client: httpx.AsyncClient, path: str, head: int, budget: dict
+    ) -> list:
+        """The frames the broker's state folds, up to *head*, in log order.
+
+        The state kinds are read whole (gap sentinels included); the bulky kinds only
+        for the one field each restorer reads (``PROJECTED_STATE_READS``). Each read is
+        budgeted on its own, so the state read is the size of the state, however long
+        the session ran.
+        """
+        frames = await fetch_durable_state_frames(
+            client,
+            session_id=self.session_id,
+            path=path,
+            kinds=RUNTIME_STATE_FRAME_KINDS,
+            head=head,
+            **budget,
+        )
+        for kinds, payload_keys, what in PROJECTED_STATE_READS:
+            frames += await fetch_durable_state_frames(
+                client,
+                session_id=self.session_id,
+                path=path,
+                kinds=kinds,
+                head=head,
+                payload_keys=payload_keys,
+                what=what,
+                **budget,
+            )
+        # Each read is in seq order; the controls fold needs them interleaved.
+        return sorted(frames, key=lambda frame: frame.seq)
+
+    async def _hydrate_conversation_turns(
+        self, client: httpx.AsyncClient, path: str, head: int, budget: dict
+    ) -> None:
+        """Fold the durable log up to *head* into the conversation cache."""
         try:
             durable = await fetch_durable_history(
-                await self._get_session_http_client(),
-                session_id=self.session_id,
-                path=self.FORGE_LOG_PATH_TEMPLATE.format(sid=self.session_id),
-                timeout_seconds=self._settings.history_hydration_timeout_seconds,
-                page_size=self._settings.history_hydration_page_size,
-                max_frames=self._settings.history_hydration_max_frames,
-                max_bytes=self._settings.history_hydration_max_bytes,
-                on_frames=self._restore_durable_runtime_state,
+                client, session_id=self.session_id, path=path, head=head, **budget
             )
             merged = merge_history_turns(
                 durable, [turn_record(turn) for turn in self._conversation_turns]
@@ -5371,13 +5480,12 @@ class Broker(
                     "The durable history of this workflow step host could not be restored; "
                     "refusing to start without knowing which step is open"
                 ) from exc
-            if self._settings.peer_inbox.enabled:
-                self._refuse_peer_messages_after_failed_restore(exc)
-            self._voice_history_unrestored(exc)
-            logger.warning(
-                "Durable history hydration skipped for session %s; preserving local cache: %s",
-                self.session_id,
-                exc,
+            self._history_incomplete = True
+            record_degraded(
+                "skuld.history.conversation",
+                f"session {self.session_id}: the conversation could not be rebuilt from the "
+                f"durable event log ({type(exc).__name__}: {exc}); conversation reads are "
+                "marked history_incomplete and clients load the durable history through Forge",
             )
             return
         # Direct cache replacement, never _append_turn: replayed frames are
@@ -5386,7 +5494,6 @@ class Broker(
         self._note_authors_of_turns(hydrated)
         self._save_conversation_history()
         logger.info("Hydrated %d conversation turns from durable history", len(hydrated))
-        await self._rejoin_room_members()
 
     def _control_state_path(self) -> Path:
         return self._conversation_history_path().with_name(f"controls_{self.session_id}.json")
@@ -5512,12 +5619,6 @@ from skuld.broker_api import (  # noqa: E402, F401
     get_slash_commands,
     send_slash_command,
     receive_claude_hook,
-    create_service,
-    list_services,
-    get_service,
-    delete_service,
-    get_service_logs,
-    restart_service,
     _presented_staging_dir,
     _rebuild_presented_registry,
     _resume_presented_uploads,

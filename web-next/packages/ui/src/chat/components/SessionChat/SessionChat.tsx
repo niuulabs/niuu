@@ -49,6 +49,7 @@ import { WorkersStrip } from '../WorkersStrip';
 import { useSessionLinks, type SessionLink } from '../../sessionLinks';
 import { ChatAuthorshipProvider, conversationAuthorship } from '../../authorship';
 import { PersonQuestionsProvider, type PersonQuestionsState } from '../../personQuestions';
+import { ForgeQuestionsProvider, type ForgeQuestionAnswerer } from '../../forgeQuestions';
 import { ProgressLane } from '../ProgressLane';
 import { WorkerSheet } from '../WorkerSheet';
 import { HandoffRow, handoffParties } from '../HandoffRow';
@@ -158,6 +159,12 @@ export interface SessionChatProps {
    * conversation cannot be answered in (a replay), so a card then only shows its state.
    */
   personQuestions?: Pick<PersonQuestionsState, 'answers' | 'errors' | 'sending' | 'onAnswer'>;
+  /**
+   * Answers a question the agent asked in a Forge notification, from its card: a message to
+   * the asking session. Omitted where the conversation cannot be answered in (a replay), so a
+   * question card then only shows its state.
+   */
+  onAnswerQuestion?: ForgeQuestionAnswerer;
   /**
    * The viewer holds the approver room role or above, so may answer any question put to a
    * person, not only their own. The broker enforces it.
@@ -368,7 +375,7 @@ const NO_MEMBERS: ReadonlySet<string> = new Set<string>();
 
 /** The conversation: its messages know whether to name who sent them. */
 export function SessionChat(props: SessionChatProps) {
-  const { messages, viewerId, personQuestions, roomApprover = false } = props;
+  const { messages, viewerId, personQuestions, onAnswerQuestion, roomApprover = false } = props;
   const authorship = useMemo(
     () => conversationAuthorship(messages, viewerId),
     [messages, viewerId],
@@ -387,7 +394,9 @@ export function SessionChat(props: SessionChatProps) {
   return (
     <ChatAuthorshipProvider value={authorship}>
       <PersonQuestionsProvider value={questions}>
-        <SessionChatView {...props} />
+        <ForgeQuestionsProvider messages={messages} onAnswer={onAnswerQuestion}>
+          <SessionChatView {...props} />
+        </ForgeQuestionsProvider>
       </PersonQuestionsProvider>
     </ChatAuthorshipProvider>
   );

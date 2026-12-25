@@ -186,9 +186,16 @@ class TestLocalMemoryBrain:
             serve_env = calls[2]["env"]
             assert serve_env["GBRAIN_HOME"] == str(brain.gbrain_home)
             assert serve_env["GBRAIN_ADMIN_BOOTSTRAP_TOKEN"] == brain.admin_token_file.read_text()
+            assert serve_env["GBRAIN_OAUTH_TOKEN_RATE_LIMIT_MAX"] == "100000"
+            assert serve_env["GBRAIN_OAUTH_TOKEN_RATE_LIMIT_WINDOW_MS"] == "900000"
             # Only gbrain's variables reach it, nothing of the platform's environment.
             assert "GBRAIN_ADMIN_BOOTSTRAP_TOKEN" not in calls[0]["env"]
-            assert set(serve_env) - {"GBRAIN_HOME", "GBRAIN_ADMIN_BOOTSTRAP_TOKEN"} <= {
+            assert set(serve_env) - {
+                "GBRAIN_HOME",
+                "GBRAIN_ADMIN_BOOTSTRAP_TOKEN",
+                "GBRAIN_OAUTH_TOKEN_RATE_LIMIT_MAX",
+                "GBRAIN_OAUTH_TOKEN_RATE_LIMIT_WINDOW_MS",
+            } <= {
                 "PATH",
                 "HOME",
                 "TMPDIR",

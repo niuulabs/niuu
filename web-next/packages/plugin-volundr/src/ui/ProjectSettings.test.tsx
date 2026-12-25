@@ -18,8 +18,29 @@ const PROJECT: ForgeProject = {
   instance_name: 'Valhalla',
 };
 
-function setup(overrides: { updateProject?: ReturnType<typeof vi.fn> } = {}) {
+// The same project as two other Forges hold it: one copy still active, one already archived.
+const VM_COPY: ForgeProject = {
+  ...PROJECT,
+  revision: 1,
+  instance_id: 'valhalla-vm',
+  instance_name: 'Valhalla VMs',
+};
+const NOATUN_COPY: ForgeProject = {
+  ...PROJECT,
+  status: 'archived',
+  revision: 2,
+  instance_id: 'noatun',
+  instance_name: 'Noatun',
+};
+
+function setup(
+  overrides: {
+    updateProject?: ReturnType<typeof vi.fn>;
+    copies?: ForgeProject[];
+  } = {},
+) {
   const service = createMockVolundrService();
+  service.getProjects = vi.fn(async () => overrides.copies ?? [PROJECT]);
   const updateProject =
     overrides.updateProject ??
     vi.fn(async (project: ForgeProject, changes) => ({
@@ -156,6 +177,32 @@ describe('ProjectSettings', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Archive it' }));
     await waitFor(() => expect(onArchived).toHaveBeenCalledTimes(1));
     expect(updateProject).toHaveBeenCalledWith(PROJECT, { status: 'archived' });
+  });
+
+  it('archives every active copy the Forges hold, so the project stops being listed', async () => {
+    const { updateProject, onArchived } = setup({ copies: [PROJECT, VM_COPY, NOATUN_COPY] });
+    fireEvent.click(screen.getByRole('button', { name: 'Archive project' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Archive it' }));
+    await waitFor(() => expect(onArchived).toHaveBeenCalledTimes(1));
+    expect(updateProject).toHaveBeenCalledTimes(2);
+    expect(updateProject).toHaveBeenCalledWith(PROJECT, { status: 'archived' });
+    expect(updateProject).toHaveBeenCalledWith(VM_COPY, { status: 'archived' });
+  });
+
+  it('names the host whose copy could not be archived and stays on the project', async () => {
+    const { onArchived } = setup({
+      copies: [PROJECT, VM_COPY],
+      updateProject: vi.fn(async (project: ForgeProject, changes) => {
+        if (project.instance_id === 'valhalla-vm') throw new Error('Forge is unreachable');
+        return { ...project, ...changes, revision: (project.revision ?? 1) + 1 };
+      }),
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Archive project' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Archive it' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not archive the project on Valhalla VMs: Forge is unreachable',
+    );
+    expect(onArchived).not.toHaveBeenCalled();
   });
 
   it('shows a failed archive and does not leave the project', async () => {

@@ -192,6 +192,20 @@ async def test_start_answers_the_cli_first_run_dialogs_in_its_config(
     assert settings["skipDangerousModePermissionPrompt"] is True
 
 
+def test_prepare_claude_config_trusts_the_workspace_by_its_real_path(tmp_path: Path) -> None:
+    """The CLI resolves links before it looks a folder up; on a Mac /var is one."""
+    real = tmp_path / "private" / "ws"
+    real.mkdir(parents=True)
+    link = tmp_path / "var"
+    link.symlink_to(tmp_path / "private")
+    transport = FakeTmuxInteractiveTransport(str(link / "ws"), skip_permissions=False)
+
+    transport._prepare_claude_config({"HOME": str(tmp_path)})
+
+    config = json.loads((tmp_path / ".claude.json").read_text(encoding="utf-8"))
+    assert config["projects"] == {os.path.realpath(real): {"hasTrustDialogAccepted": True}}
+
+
 def test_prepare_claude_config_keeps_existing_state(tmp_path: Path) -> None:
     """An existing config (a persisted home, a later restart) keeps everything
     it had; only the dialog answers are added, and an unchanged file is left alone."""
@@ -421,6 +435,83 @@ async def test_composer_state_still_holds_under_the_v2_1_idle_footer(tmp_path: P
     target = transport._target_pane()  # noqa: SLF001
     state = await transport._composer_state("hello there", target)  # noqa: SLF001
     assert state == "holds"
+    await transport.stop()
+
+
+NUMBERED_MESSAGE = "1. Sand the faces before any glue.\n2. Prime them."
+NUMBERED_COMPOSER = [
+    "────────────────────────────────────────",
+    "❯ 1. Sand the faces before any glue.",
+    "  2. Prime them.",
+    "────────────────────────────────────────",
+    "⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents",
+]
+
+
+async def _composer_state_of(tmp_path: Path, screen: list[str], text: str) -> str:
+    transport = FakeTmuxInteractiveTransport(str(tmp_path))
+    await transport.start()
+    transport.capture_stdout = "\n".join(screen)
+    try:
+        return await transport._composer_state(text, transport._target_pane())  # noqa: SLF001
+    finally:
+        await transport.stop()
+
+
+@pytest.mark.asyncio
+async def test_composer_state_holds_a_numbered_message_that_looks_like_a_menu(
+    tmp_path: Path,
+) -> None:
+    """A message that starts "1. " sits in the composer as "❯ 1. …". It is our own
+    text, not a menu: reading it as one stopped the Enter retries, so a steer pasted
+    into a busy TUI stayed typed and was never sent."""
+    assert await _composer_state_of(tmp_path, NUMBERED_COMPOSER, NUMBERED_MESSAGE) == "holds"
+
+
+@pytest.mark.asyncio
+async def test_composer_state_sees_a_menu_opened_below_a_numbered_message(
+    tmp_path: Path,
+) -> None:
+    """Rows below the message's tail are never its own text, however they read."""
+    screen = [
+        "❯ 1. Sand the faces before any glue.",
+        "  2. Prime them.",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. No",
+    ]
+    assert await _composer_state_of(tmp_path, screen, NUMBERED_MESSAGE) == "menu"
+
+
+@pytest.mark.asyncio
+async def test_composer_state_sees_a_numbered_row_that_is_not_the_message(
+    tmp_path: Path,
+) -> None:
+    """A numbered row above the composer that the message does not contain is a menu."""
+    screen = [" ❯ 1. Allow", "   2. Deny", *NUMBERED_COMPOSER]
+    assert await _composer_state_of(tmp_path, screen, NUMBERED_MESSAGE) == "menu"
+
+
+@pytest.mark.asyncio
+async def test_paste_represses_enter_for_a_numbered_message_still_in_the_composer(
+    tmp_path: Path,
+) -> None:
+    transport = FakeTmuxInteractiveTransport(str(tmp_path))
+    await _collect_events(transport)
+    await transport.start()
+
+    def enter_count() -> int:
+        return sum(
+            1
+            for args, _ in transport.commands
+            if args and args[0] == "send-keys" and args[-1] == "Enter"
+        )
+
+    transport.capture_after_paste = "\n".join(NUMBERED_COMPOSER)
+    await transport.send_message(NUMBERED_MESSAGE)
+    expected = 1 + len(TmuxInteractiveTransport._SUBMIT_RETRY_DELAYS_S)
+    await _wait_until(lambda: enter_count() == expected, timeout=5.0)
     await transport.stop()
 
 
@@ -1498,23 +1589,23 @@ async def test_native_work_after_stop_rearms_completion_watchdog(tmp_path: Path)
         await transport.handle_claude_hook(
             {"hook_event_name": "Stop", "last_assistant_message": "first done"}
         )
-        transport._turn_max_seconds = 0.01
+        transport._stop_grace_s = 0.01
         await transport.handle_claude_hook(
             {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "next"}
         )
         assert transport._turn_done is not previous
-        await _wait_until(lambda: any(e.get("stop_reason") == "timeout" for e in events))
+        await _wait_until(lambda: any(e.get("stop_reason") == "stop_missing" for e in events))
         assert not transport.is_turn_active
     finally:
         await transport.stop()
 
 
 @pytest.mark.asyncio
-async def test_turn_max_clock_pauses_while_a_prompt_waits_for_the_human(tmp_path: Path) -> None:
+async def test_an_idle_prompt_menu_never_ends_the_turn(tmp_path: Path) -> None:
     transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
     events = await _collect_events(transport)
     try:
-        transport._turn_max_seconds = 0.4
+        transport._stop_grace_s = 0.4
         await transport.handle_claude_hook(
             {"hook_event_name": "UserPromptSubmit", "prompt": "review the diff"}
         )
@@ -1536,15 +1627,15 @@ async def test_turn_max_clock_pauses_while_a_prompt_waits_for_the_human(tmp_path
             }
         )
         [rid] = list(transport._pending_tty_prompts)
-        await asyncio.sleep(1.2)  # three times the turn's max duration
+        await asyncio.sleep(1.2)  # three times the grace, with the pane showing no work
         assert transport.is_turn_active
         assert rid in transport._pending_tty_prompts
         assert not any(e["type"] in {"result", "ask_user_resolved"} for e in events)
 
-        transport._pending_tty_prompts.clear()  # answered: the turn clock resumes
+        transport._pending_tty_prompts.clear()  # answered: idle time counts again
         resumed = time.monotonic()
-        await _wait_until(lambda: any(e.get("stop_reason") == "timeout" for e in events))
-        assert time.monotonic() - resumed >= 0.2  # the wait never counted as turn time
+        await _wait_until(lambda: any(e.get("stop_reason") == "stop_missing" for e in events))
+        assert time.monotonic() - resumed >= 0.2  # the wait never counted as idle time
         assert not transport.is_turn_active
     finally:
         await transport.stop()
@@ -1829,6 +1920,117 @@ async def test_correlated_prompt_captures_claude_native_session_id(tmp_path: Pat
     await transport.stop()
 
 
+_NATIVE_ID = "502f0634-1dc7-4bdb-9520-68f80c008cca"
+
+
+async def _capture_conversation(transport: FakeTmuxInteractiveTransport, transcript: Path) -> None:
+    await transport.send_message("do the thing", msg_id="m-1")
+    await transport.handle_claude_hook(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "do the thing",
+            "session_id": _NATIVE_ID,
+            "transcript_path": str(transcript),
+        }
+    )
+
+
+def _launched_argv(transport: FakeTmuxInteractiveTransport) -> tuple[str, ...]:
+    new_session = next(args for args, _ in transport.commands if args[0] == "new-session")
+    return new_session[new_session.index("--") + 1 :]
+
+
+@pytest.mark.asyncio
+async def test_claude_started_after_a_crash_resumes_the_captured_conversation(
+    tmp_path: Path,
+) -> None:
+    """Atlas engine, 2026-11-24: the container was OOM-killed four times and each new
+    Claude opened an empty conversation, because only the launch's resume id was ever
+    resumed. The captured conversation is saved and the next transport resumes it."""
+    transcript = tmp_path / "conversation.jsonl"
+    transcript.write_text("{}\n", encoding="utf-8")
+    first = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
+    await _collect_events(first)
+    await first.start()
+    await _capture_conversation(first, transcript)
+    await first.stop()
+
+    after_crash = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8082)
+    assert after_crash.session_id == _NATIVE_ID
+    await _collect_events(after_crash)
+    await after_crash.start()
+    argv = _launched_argv(after_crash)
+    assert argv[argv.index("--resume") + 1] == _NATIVE_ID
+    await after_crash.stop()
+
+
+@pytest.mark.asyncio
+async def test_restart_in_the_same_broker_resumes_the_captured_conversation(
+    tmp_path: Path,
+) -> None:
+    transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
+    await _collect_events(transport)
+    await transport.start()
+    await _capture_conversation(transport, tmp_path / "conversation.jsonl")
+
+    argv = transport._interactive_argv()
+    assert argv[argv.index("--resume") + 1] == _NATIVE_ID
+
+    # The same conversation on the next prompt is not written again.
+    state = transport._conversation_state_path
+    state.write_text(json.dumps({"session_id": "marker"}), encoding="utf-8")
+    transport._save_conversation(_NATIVE_ID, str(tmp_path / "conversation.jsonl"))
+    assert json.loads(state.read_text(encoding="utf-8")) == {"session_id": "marker"}
+    await transport.stop()
+
+
+def test_launch_resume_id_wins_over_a_saved_conversation(tmp_path: Path) -> None:
+    state = tmp_path / ".skuld" / "tmux-interactive" / "skuld-test-session.conversation.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"session_id": _NATIVE_ID}), encoding="utf-8")
+    imported = "7f1f0c55-0000-4000-8000-000000000001"
+
+    transport = FakeTmuxInteractiveTransport(str(tmp_path), resume_session_id=imported)
+
+    argv = transport._interactive_argv()
+    assert argv[argv.index("--resume") + 1] == imported
+
+
+@pytest.mark.asyncio
+async def test_saved_conversation_without_its_transcript_starts_fresh_and_is_degraded(
+    tmp_path: Path,
+) -> None:
+    """Claude deletes old transcripts itself; ``--resume`` of a missing one exits the
+    pane, so the session starts a new conversation and says so loudly."""
+    from niuu import cap_telemetry
+
+    cap_telemetry.reset_cap_hits()
+    first = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
+    await _collect_events(first)
+    await first.start()
+    await _capture_conversation(first, tmp_path / "gone.jsonl")
+    await first.stop()
+
+    after = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8082)
+    await _collect_events(after)
+    await after.start()
+
+    assert "--resume" not in _launched_argv(after)
+    assert after.session_id is None
+    assert cap_telemetry.degraded_counts()["skuld.tmux.resume"] == 1
+    assert not after._conversation_state_path.exists()
+    await after.stop()
+
+
+def test_unreadable_saved_conversation_raises_naming_the_file(tmp_path: Path) -> None:
+    state = tmp_path / ".skuld" / "tmux-interactive" / "skuld-test-session.conversation.json"
+    state.parent.mkdir(parents=True)
+    state.write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="conversation.json cannot be read"):
+        FakeTmuxInteractiveTransport(str(tmp_path))
+
+
 @pytest.mark.asyncio
 async def test_pasted_content_wrapped_prompt_still_correlates(tmp_path: Path) -> None:
     """Regression from a live valhalla session (Smidja/Dvalin, skuld image
@@ -1879,22 +2081,20 @@ async def test_pasted_content_wrapped_prompt_still_correlates(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_initial_prompt_without_ids_still_captures_the_native_session(
+async def test_a_message_without_ids_still_captures_the_native_session(
     tmp_path: Path,
 ) -> None:
     """Regression from a Work runner session (gtc-web-sdk, 30 Sep 2026): a session
-    started with an initial prompt and never messaged again. The initial prompt is
+    started with an initial prompt and never messaged again. A message
     pasted without a msg_id/request_id, so the matched correlation looked like "no
     match", the native id was never captured, every AskUserQuestion failed
     ``ControlRecoveryError("This question has no verifiable native tool identity")``,
     and a terminal answer could not retire the card (awaiting_input stuck)."""
     native = "5d3a6d7c-1f3b-4f7e-9d0e-2b1a4c6e8f00"
-    transport = FakeTmuxInteractiveTransport(
-        str(tmp_path), sdk_port=8081, initial_prompt="Review the GTC web SDK."
-    )
+    transport = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8081)
     events = await _collect_events(transport)
     await transport.start()
-    await transport.send_message("Review the GTC web SDK.")  # as the startup seed does
+    await transport.send_message("Review the GTC web SDK.")
     await transport.handle_claude_hook(
         {
             "hook_event_name": "UserPromptSubmit",
@@ -2101,19 +2301,6 @@ async def test_turn_end_resolves_stale_prompt(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_initial_prompt_waits_for_repl_ready_then_delivers(tmp_path: Path) -> None:
-    # The seed prompt must land only once the REPL prompt has rendered — pasting it
-    # into a still-booting Claude made it parse as a slash command (/You...).
-    transport = FakeTmuxInteractiveTransport(str(tmp_path), initial_prompt="seed prompt here")
-    transport.capture_stdout = "Claude Code v2\n❯ "  # readiness marker present
-    await transport.start()
-    await transport.stop()
-    assert any("seed prompt here" in buf for buf in transport.loaded_buffers), (
-        "the seed prompt must be delivered after the REPL prompt rendered"
-    )
-
-
-@pytest.mark.asyncio
 async def test_user_message_waits_for_repl_ready_before_pasting(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -2146,18 +2333,15 @@ async def test_user_message_waits_for_repl_ready_before_pasting(
 
 
 @pytest.mark.asyncio
-async def test_initial_prompt_is_not_sent_if_repl_never_signals(
-    tmp_path: Path, monkeypatch
-) -> None:
+async def test_a_repl_that_never_signals_fails_the_start(tmp_path: Path, monkeypatch) -> None:
     # A bounded failure is preferable to pasting a task into an unrecognized menu.
     monkeypatch.setenv("SKULD__TMUX_REPL_READY_TIMEOUT_SECONDS", "0.2")
-    transport = FakeTmuxInteractiveTransport(str(tmp_path), initial_prompt="seed prompt")
+    transport = FakeTmuxInteractiveTransport(str(tmp_path))
     transport.capture_stdout = "still booting, no prompt yet"  # no readiness marker
     with pytest.raises(RuntimeError, match="not ready for input"):
         await transport.start()
     await transport.stop()
     assert not transport.loaded_buffers
-    assert not transport._initial_prompt_sent
 
 
 # ───────────────────────── steering pending→active correlation ─────────────

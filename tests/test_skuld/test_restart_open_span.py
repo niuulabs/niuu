@@ -248,7 +248,15 @@ async def test_a_full_hydration_after_an_interrupt_merges_with_the_cache(tmp_pat
         if request.url.path.endswith("/head"):
             return httpx.Response(200, json={"latest_seq": head})
         after_seq = int(request.url.params["after"])
-        return httpx.Response(200, json=[r for r in rows if r["seq"] > after_seq])
+        kinds = set(request.url.params.get_list("kind"))
+        page = [r for r in rows if r["seq"] > after_seq and r["kind"] in kinds]
+        if keys := set(request.url.params.get_list("payload_key")):
+            page = [
+                {**r, "payload": {k: v for k, v in r["payload"].items() if k in keys}}
+                for r in page
+                if keys & r["payload"].keys()
+            ]
+        return httpx.Response(200, json=page)
 
     after = _broker(tmp_path)
     after._load_conversation_history()
@@ -259,7 +267,7 @@ async def test_a_full_hydration_after_an_interrupt_merges_with_the_cache(tmp_pat
         with caplog.at_level(logging.INFO, logger="skuld.broker"):
             await after._hydrate_conversation_history()
 
-    assert "hydration skipped" not in caplog.text
+    assert after._history_incomplete is False
     assert f"Hydrated {len(before._conversation_turns)} conversation turns" in caplog.text
     assert _shape([turn_record(t) for t in after._conversation_turns]) == _shape(
         [turn_record(t) for t in before._conversation_turns]

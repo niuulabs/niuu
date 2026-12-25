@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from identity.models import TenantRole
 from identity.ports import UserRepository
+from niuu.domain.forge_peering import ProjectSnapshot
 from volundr.domain.models import Principal, SessionStatus
 from volundr.domain.project_ports import (
     ProjectAccessDeniedError,
@@ -27,6 +29,7 @@ from volundr.domain.project_ports import (
 )
 from volundr.domain.projects import (
     ForgeProject,
+    ProjectMember,
     ProjectReceipt,
     ProjectRole,
     SessionCoordination,
@@ -58,6 +61,10 @@ _ROLE_GUIDANCE = {
 }
 
 
+async def _nothing_to_publish(_project_id: UUID) -> None:
+    """A Forge without a Guild has nobody to tell that a project's team changed."""
+
+
 class ProjectNotFoundError(LookupError):
     """Project is absent or the principal is not on it."""
 
@@ -70,6 +77,7 @@ class ProjectService:
         sessions: SessionService,
         *,
         instance_id: str,
+        former_instance_id: str = "",
         members: ProjectMemberRepository,
         users: UserRepository,
     ):
@@ -77,9 +85,15 @@ class ProjectService:
         self.workspace = workspace
         self.sessions = sessions
         self.instance_id = instance_id
+        # Names a stored parent link may carry for a session of this Forge. A Forge that
+        # joined a Guild wrote its links under ``former_instance_id`` before that.
+        self._own_names = frozenset(filter(None, (instance_id, former_instance_id)))
         self.members = members
         self.users = users
         self.member_service = ProjectMemberService(self)
+        # Set by the team's exchange with the Guild; a Forge without one has no copies.
+        self.team_changed: Callable[[UUID], Awaitable[None]] = _nothing_to_publish
+        self.team_is_copy: Callable[[ForgeProject], bool] = lambda _project: False
 
     @staticmethod
     def scope(principal: Principal | None) -> tuple[str, str]:
@@ -192,6 +206,83 @@ class ProjectService:
             await self.workspace.context(project)
         return await self.repository.register(project)
 
+    async def snapshot(
+        self, project_id: UUID, principal: Principal, *, own_instance_id: str
+    ) -> ProjectSnapshot | None:
+        """The project as another Forge may copy it for a launch by ``principal``.
+
+        ``None`` when this Forge does not have it. Raises ``ProjectNotFoundError`` when the
+        principal is not on it and ``ProjectAccessDeniedError`` when they may only view.
+        """
+        if await self.repository.get(project_id) is None:
+            return None
+        project = await self.get(project_id, principal, ProjectRole.CONTRIBUTOR)
+        role = await self.role_of(project, principal)
+        owners = [
+            member.user_id
+            for member in await self.members.list_for_project(project.id)
+            if member.role is ProjectRole.OWNER
+        ]
+        return ProjectSnapshot(
+            id=str(project.id),
+            slug=project.slug,
+            name=project.name,
+            description=project.description,
+            brief=project.brief,
+            repo_url=project.repo_url,
+            home_instance_id=project.home_instance_id or own_instance_id,
+            role=role.value,
+            owners=tuple(owners) or (principal.user_id,),
+        )
+
+    async def hold_copy(self, snapshot: ProjectSnapshot, principal: Principal) -> None:
+        """Keep a copy of another Forge's project, for a launch here by its session.
+
+        A project this Forge already has is left as it is: who may do what with it is
+        decided by this Forge's own record.
+        """
+        project_id = UUID(snapshot.id)
+        if await self.repository.get(project_id) is not None:
+            return
+        role = ProjectRole(snapshot.role)
+        if role not in (ProjectRole.OWNER, ProjectRole.CONTRIBUTOR, ProjectRole.APPROVER):
+            raise ProjectAccessDeniedError("Starting sessions needs the contributor role")
+        user_id, tenant_id = self.scope(principal)
+        roles = {owner: ProjectRole.OWNER for owner in snapshot.owners}
+        roles[user_id] = role
+        owners = [member for member, held in roles.items() if held is ProjectRole.OWNER]
+        if not owners:
+            raise ProjectConflictError(f"Project {project_id} arrived without an owner")
+        now = datetime.now(UTC)
+        # Project and members in one write: a launch arriving meanwhile, or a stop half
+        # way, must never leave a copy its owner has no membership of.
+        await self.repository.register(
+            ForgeProject(
+                id=project_id,
+                slug=snapshot.slug,
+                name=snapshot.name,
+                description=snapshot.description,
+                brief=snapshot.brief,
+                repo_url=snapshot.repo_url,
+                home_instance_id=snapshot.home_instance_id,
+                owner_id=owners[0],
+                tenant_id=tenant_id,
+                revision=1,
+                created_at=now,
+                updated_at=now,
+            ),
+            members=[
+                ProjectMember(
+                    project_id=project_id,
+                    user_id=member,
+                    tenant_id=tenant_id,
+                    role=held,
+                    added_by=user_id,
+                )
+                for member, held in roles.items()
+            ],
+        )
+
     async def update(self, project_id: UUID, changes: dict, revision: int, principal):
         project = await self.get(project_id, principal, ProjectRole.CONTRIBUTOR)
         allowed = {
@@ -274,12 +365,11 @@ class ProjectService:
         await self.sessions._check_access(session, principal, access)
         return session
 
-    def _is_local(self, reference: SessionReference | None, session_id: UUID) -> bool:
-        return (
-            reference is not None
-            and reference.instance_id == self.instance_id
-            and reference.session_id == session_id
-        )
+    def _names_this_forge(self, reference: SessionReference | None) -> bool:
+        return reference is not None and reference.instance_id in self._own_names
+
+    def _links_to(self, reference: SessionReference | None, session_id: UUID) -> bool:
+        return self._names_this_forge(reference) and reference.session_id == session_id
 
     async def _local_members(self, principal) -> list:
         sessions = await self.sessions.list_sessions(include_archived=True, principal=principal)
@@ -291,7 +381,7 @@ class ProjectService:
         while frontier:
             current = frontier.pop(0)
             for member in members:
-                if member.id not in seen and self._is_local(member.coordination.parent, current):
+                if member.id not in seen and self._links_to(member.coordination.parent, current):
                     seen.add(member.id)
                     found.append(member)
                     frontier.append(member.id)
@@ -300,19 +390,19 @@ class ProjectService:
     async def _check_parent(self, session, parent, project_id, principal) -> None:
         if parent is None:
             return
-        if self._is_local(parent, session.id):
+        if self._links_to(parent, session.id):
             raise ValueError("A session cannot be its own parent")
         await self.validate_reference(parent, project_id, principal)
-        if parent.instance_id != self.instance_id:
+        if not self._names_this_forge(parent):
             return
         # Refuse a local cycle: the new parent may not sit below this session.
         members = {member.id: member for member in await self._local_members(principal)}
         current, hops = members.get(parent.session_id), 0
         while current is not None and hops < 10_000:
             reference = current.coordination.parent
-            if self._is_local(reference, session.id):
+            if self._links_to(reference, session.id):
                 raise ValueError("That parent is one of this session's own workers")
-            if reference is None or reference.instance_id != self.instance_id:
+            if not self._names_this_forge(reference):
                 return
             current, hops = members.get(reference.session_id), hops + 1
 
@@ -386,7 +476,7 @@ class ProjectService:
             return session
         members = await self._local_members(principal)
         children = [
-            member for member in members if self._is_local(member.coordination.parent, session.id)
+            member for member in members if self._links_to(member.coordination.parent, session.id)
         ]
         updated = await self.sessions.update_coordination(session, None, principal)
         for child in children:
@@ -446,21 +536,27 @@ class ProjectService:
             sections.append(context)
         return coordination, "\n\n".join(sections)
 
+    def _dispatch_key(self, dispatch_id: UUID, principal: Principal | None) -> UUID:
+        scope = json.dumps(self.scope(principal), separators=(",", ":"))
+        return uuid5(NAMESPACE_URL, f"forge-dispatch:{scope}:{dispatch_id}")
+
+    def dispatched_session_id(self, dispatch_id: UUID, principal: Principal | None) -> UUID:
+        """The id :meth:`dispatch` gives the session of ``dispatch_id``, on any Forge."""
+        return uuid5(self._dispatch_key(dispatch_id, principal), "session")
+
     @asynccontextmanager
     async def dispatch(self, data, principal):
         """A caller-saved UUID survives a dropped response, restart, and API replicas.
 
         Without one the launch still works; it is simply not deduplicated on retry.
         """
-        dispatch_id = data.dispatch_id or uuid4()
-        scope = json.dumps(self.scope(principal), separators=(",", ":"))
-        key = uuid5(NAMESPACE_URL, f"forge-dispatch:{scope}:{dispatch_id}")
+        key = self._dispatch_key(data.dispatch_id or uuid4(), principal)
         session_id = uuid5(key, "session")
         payload = json.dumps(data.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
         fingerprint = hashlib.sha256(payload.encode()).hexdigest()
         await self.get(data.coordination.project_id, principal, ProjectRole.CONTRIBUTOR)
         parent = data.coordination.parent
-        if parent and parent.instance_id == self.instance_id and parent.session_id == session_id:
+        if self._links_to(parent, session_id):
             raise ValueError("A session cannot be its own parent")
         async with self.repository.dispatch_lock(key):
             completed = await self.repository.claim_dispatch(key, fingerprint, session_id)

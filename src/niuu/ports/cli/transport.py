@@ -47,6 +47,35 @@ class TransportCapabilities:
     # Native-control cards (a terminal permission menu or question bridged to clients)
     # that can be listed with their menu state and dismissed by an operator.
     native_controls: bool = False
+    #: ``reconnect_mcp_servers`` asks the engine to reconnect named MCP servers in place.
+    mcp_reconnect: bool = False
+
+
+#: What an engine says about one MCP server after a reconnect: ``connected``, ``failed``,
+#: ``needs_auth``, ``disabled``, ``not_found``, ``pending`` (the engine is still dialling) or
+#: ``queued`` (the engine reconnects it when the session's next turn starts).
+MCP_SERVER_STATES = (
+    "connected",
+    "failed",
+    "needs_auth",
+    "disabled",
+    "not_found",
+    "pending",
+    "queued",
+)
+
+
+@dataclass(frozen=True)
+class McpServerOutcome:
+    """One MCP server's state as the engine reported it: a status word and a short reason."""
+
+    name: str
+    status: str
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.status not in MCP_SERVER_STATES:
+            raise ValueError(f"unknown MCP server status {self.status!r}")
 
 
 class CLITransport(ABC):
@@ -125,6 +154,14 @@ class CLITransport(ABC):
     async def dismiss_native_control(self, request_id: str, *, dismissed_by: str) -> dict:
         """Close one open card without answering it (operator escape hatch)."""
         raise NotImplementedError("This transport has no native-control cards")
+
+    async def reconnect_mcp_servers(self, names: list[str]) -> list[McpServerOutcome]:
+        """Reconnect the MCP servers called *names* in place, keeping the conversation.
+
+        Adapters advertising ``mcp_reconnect`` implement it and answer one outcome per name,
+        in order. Every other transport refuses: nothing is skipped silently.
+        """
+        raise NotImplementedError("This engine cannot reconnect MCP servers in place")
 
     @property
     @abstractmethod

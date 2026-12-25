@@ -41,7 +41,9 @@ def runner():
     return value
 
 
-@pytest.mark.parametrize("method", ["codex_device", "claude_setup", "grok_device"])
+@pytest.mark.parametrize(
+    "method", ["codex_device", "claude_setup", "grok_device", "antigravity_login"]
+)
 async def test_job_uses_only_temporary_storage_and_records_identity_immediately(runner, method):
     attempt = enrollment(method)
     batch = SimpleNamespace(create_namespaced_job=AsyncMock())
@@ -66,6 +68,7 @@ async def test_job_uses_only_temporary_storage_and_records_identity_immediately(
         "codex_device": "/usr/local/bin/codex",
         "claude_setup": "/usr/local/bin/claude",
         "grok_device": "/usr/local/bin/grok",
+        "antigravity_login": "/usr/local/bin/agy",
     }[method]
     assert args[args.index("--executable") + 1] == expected
 
@@ -165,7 +168,8 @@ async def test_exec_decodes_worker_status_without_stderr(runner):
     assert core.connect_get_namespaced_pod_exec.call_args.kwargs["_preload_content"] is False
 
 
-async def test_browser_code_uses_stdin_not_audited_command_arguments(runner):
+@pytest.mark.parametrize("method", ["claude_setup", "antigravity_login"])
+async def test_browser_code_uses_stdin_not_audited_command_arguments(runner, method):
     websocket = AsyncMock()
     websocket.__aenter__.return_value = websocket
     websocket.__aiter__.return_value = [SimpleNamespace(data=b"\x01accepted\n")]
@@ -183,7 +187,7 @@ async def test_browser_code_uses_stdin_not_audited_command_arguments(runner):
         connect_get_namespaced_pod_exec=AsyncMock(return_value=websocket),
     )
     with patch("kubernetes_asyncio.client.CoreV1Api", return_value=core):
-        await runner.submit_code(enrollment("claude_setup"), "test-private-code")
+        await runner.submit_code(enrollment(method), "test-private-code")
     kwargs = core.connect_get_namespaced_pod_exec.call_args.kwargs
     assert kwargs["stdin"] is True
     assert "test-private-code" not in repr(kwargs["command"])
@@ -201,5 +205,7 @@ async def test_configuration_and_unsupported_method():
         load.assert_awaited_once()
     with pytest.raises(ValueError, match="Unsupported"):
         await runner.start_enrollment(enrollment("unknown"))
+    assert not runner.supports_enrollment("unknown")
+    assert runner.supports_enrollment("antigravity_login")
     with pytest.raises(ValueError, match="does not accept"):
         await runner.submit_code(enrollment(), "test-code")

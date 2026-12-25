@@ -11,6 +11,7 @@ Two hosts use it:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from urllib.parse import quote
@@ -19,10 +20,25 @@ import httpx
 
 from niuu.domain.notifications import NotificationDraft, draft_payload
 from niuu.forge_mcp.models import ForgeApiError
-from niuu.forge_mcp.ports import ForgeClient
+from niuu.forge_mcp.ports import ForgeClient, MachineListing, SessionListing
 
 FORGE_API_PREFIX = "/api/v1/forge"
 _ERROR_DETAIL_CHARS = 500
+#: Set by a listing that could not include every Forge (the Guild facade names ids, a
+#: Forge with ``guild.peering`` also sends names and reasons).
+_UNAVAILABLE_HEADER = "X-Forge-Unavailable-Instances"
+_UNAVAILABLE_DETAIL_HEADER = "X-Forge-Unavailable-Instance-Detail"
+
+
+def _unavailable(response: httpx.Response) -> tuple[str, ...]:
+    detail = response.headers.get(_UNAVAILABLE_DETAIL_HEADER)
+    if detail:
+        return tuple(
+            f"{item['instance_name']} (instance_id {item['instance_id']}): {item['reason']}"
+            for item in json.loads(detail)
+        )
+    ids = response.headers.get(_UNAVAILABLE_HEADER, "")
+    return tuple(f"instance_id {item}" for item in ids.split(",") if item)
 
 
 def _detail(response: httpx.Response) -> str:
@@ -68,14 +84,15 @@ class RestForgeClient(ForgeClient):
             )
         return {"instance_id": instance_id}
 
-    async def _request(
+    async def _response(
         self,
         method: str,
         path: str,
         *,
         params: dict[str, str] | None = None,
         json: dict[str, Any] | None = None,
-    ) -> Any:
+        timeout_s: float | None = None,
+    ) -> httpx.Response:
         client = await self._http_client()
         try:
             response = await client.request(
@@ -84,12 +101,18 @@ class RestForgeClient(ForgeClient):
                 params=params or None,
                 json=json,
                 headers=self._headers or None,
-                timeout=self._timeout_s,
+                timeout=self._timeout_s if timeout_s is None else timeout_s,
             )
         except httpx.RequestError as exc:
             raise ForgeApiError(f"{type(exc).__name__}: {exc}") from exc
         if response.status_code >= 400:
             raise ForgeApiError(_detail(response), status=response.status_code)
+        return response
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        return self._body(path, await self._response(method, path, **kwargs))
+
+    def _body(self, path: str, response: httpx.Response) -> Any:
         if not response.content:
             return {}
         try:
@@ -109,10 +132,23 @@ class RestForgeClient(ForgeClient):
         return await self._object("GET", "/notifications", params=params)
 
     async def list_sessions(self, params: dict[str, str]) -> list[dict[str, Any]]:
-        body = await self._request("GET", "/sessions", params=params)
+        return (await self.list_sessions_listing(params)).sessions
+
+    async def list_sessions_listing(self, params: dict[str, str]) -> SessionListing:
+        response = await self._response("GET", "/sessions", params=params)
+        body = self._body("/sessions", response)
         if not isinstance(body, list):
             raise ForgeApiError("unexpected response shape from /sessions")
-        return body
+        return SessionListing(sessions=body, unavailable=_unavailable(response))
+
+    async def list_machines(self) -> MachineListing:
+        response = await self._response("GET", "/machines", params={"scope": "guild"})
+        body = self._body("/machines", response)
+        if not isinstance(body, dict):
+            raise ForgeApiError("unexpected response shape from /machines")
+        # A Forge without peering answers for itself alone, whatever the scope asked.
+        forges = body["forges"] if "forges" in body else [body]
+        return MachineListing(forges=forges, unavailable=_unavailable(response))
 
     async def get_session(self, session_id: str, *, instance_id: str | None) -> dict[str, Any]:
         return await self._object(
@@ -207,6 +243,30 @@ class RestForgeClient(ForgeClient):
             "POST",
             f"/sessions/{quote(session_id)}/stop",
             params=self._instance_params(instance_id),
+        )
+
+    async def resize_session(
+        self, session_id: str, body: dict[str, Any], *, instance_id: str | None
+    ) -> dict[str, Any]:
+        return await self._object(
+            "PATCH",
+            f"/sessions/{quote(session_id)}/resources",
+            params=self._instance_params(instance_id),
+            json=body,
+            # Forge may wait that long for the kubelet; the call waits for its answer.
+            timeout_s=max(self._timeout_s, float(body.get("wait_seconds", 0)) + 15.0),
+        )
+
+    async def reconnect_mcp(
+        self, session_id: str, servers: list[str] | None, *, instance_id: str | None
+    ) -> dict[str, Any]:
+        return await self._object(
+            "POST",
+            f"/sessions/{quote(session_id)}/mcp/reconnect",
+            params=self._instance_params(instance_id),
+            json={} if servers is None else {"servers": servers},
+            # The engine dials each server in turn; Forge waits up to its mcp_broker_timeout.
+            timeout_s=max(self._timeout_s, 600.0),
         )
 
     async def submit_notification(

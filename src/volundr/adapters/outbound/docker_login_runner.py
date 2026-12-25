@@ -24,6 +24,7 @@ from docker.errors import NotFound
 
 from volundr.adapters.outbound.docker_container import LABEL_MANAGED_BY, MANAGED_BY
 from volundr.domain.models import (
+    CODE_ENTRY_ENROLLMENT_METHODS,
     CredentialEnrollment,
     CredentialEnrollmentPoll,
     CredentialEnrollmentState,
@@ -67,7 +68,8 @@ class DockerLoginRunner(CredentialEnrollmentRunnerPort):
         network: Docker network for the container; empty uses the default bridge
             (the CLIs need outbound HTTPS to the provider).
         user: ``uid:gid`` the worker runs as inside the container.
-        codex_executable / claude_executable: CLI paths inside the image.
+        codex_executable / claude_executable / grok_executable / agy_executable: CLI
+            paths inside the image, one per login method.
         worker_interval: Poll interval passed to the worker.
         memory_limit: Container memory limit (Docker size string).
         temporary_storage_limit: Size of the memory-backed ``/tmp``.
@@ -85,6 +87,7 @@ class DockerLoginRunner(CredentialEnrollmentRunnerPort):
         codex_executable: str = "/usr/local/bin/codex",
         claude_executable: str = "/usr/local/bin/claude",
         grok_executable: str = "/usr/local/bin/grok",
+        agy_executable: str = "/usr/local/bin/agy",
         worker_interval: float = 0.1,
         memory_limit: str = "512m",
         temporary_storage_limit: str = "256m",
@@ -97,9 +100,14 @@ class DockerLoginRunner(CredentialEnrollmentRunnerPort):
         self._network = str(network).strip()
         self._user = str(user)
         self._worker_python = str(worker_python)
-        self._codex_executable = str(codex_executable)
-        self._claude_executable = str(claude_executable)
-        self._grok_executable = str(grok_executable)
+        # One CLI per method; a method not listed here is not supported, never
+        # silently run with another provider's CLI.
+        self._executables = {
+            "codex_device": str(codex_executable),
+            "claude_setup": str(claude_executable),
+            "grok_device": str(grok_executable),
+            "antigravity_login": str(agy_executable),
+        }
         self._worker_interval = float(worker_interval)
         self._memory_limit = str(memory_limit)
         self._storage_limit = str(temporary_storage_limit)
@@ -115,14 +123,10 @@ class DockerLoginRunner(CredentialEnrollmentRunnerPort):
         )
 
     def supports_enrollment(self, method: str) -> bool:
-        return method in {"codex_device", "claude_setup", "grok_device"}
+        return method in self._executables
 
     def _executable(self, method: str) -> str:
-        if method == "codex_device":
-            return self._codex_executable
-        if method == "grok_device":
-            return self._grok_executable
-        return self._claude_executable
+        return self._executables[method]
 
     def container_name(self, enrollment: CredentialEnrollment) -> str:
         return f"{self._container_prefix}{enrollment.id.hex}"
@@ -255,7 +259,7 @@ class DockerLoginRunner(CredentialEnrollmentRunnerPort):
         await asyncio.to_thread(container.remove, force=True)
 
     async def submit_code(self, enrollment: CredentialEnrollment, code: str) -> None:
-        if enrollment.method != "claude_setup":
+        if enrollment.method not in CODE_ENTRY_ENROLLMENT_METHODS:
             raise ValueError("This login does not accept an authorization code")
         container = await asyncio.to_thread(self._get, enrollment)
         if container is None:

@@ -6,9 +6,18 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from volundr.adapters.outbound.config_mcp_servers import ConfigMCPServerProvider
 from volundr.adapters.outbound.contributors.launch_spec import LaunchSpecContributor
+from volundr.config import MCPServerEntry
 from volundr.domain.models import GitSource, LaunchSpec, Session
 from volundr.domain.ports import SessionContext
+from volundr.domain.services.launch_spec import LaunchSpecNotFoundError
+from volundr.domain.services.session_mcp_servers import (
+    SESSION_ID_HEADER,
+    SESSION_NAME_HEADER,
+    ProgramNotInCatalogueError,
+    UnknownMCPServerError,
+)
 
 
 @pytest.fixture
@@ -22,7 +31,7 @@ def _spec(name: str = "standard") -> LaunchSpec:
         resource_config={"requests": {"cpu": "2"}},
         env_vars={"FEATURE": "enabled"},
         env_secret_refs=["skuld-runtime-secret"],
-        mcp_servers=[{"name": "mimir", "type": "stdio"}],
+        mcp_servers=[{"name": "mimir", "type": "stdio", "command": "mimir"}],
         system_prompt="Stay sharp.",
         workload_config={"skuld": {"permissionMode": "acceptEdits"}},
     )
@@ -31,7 +40,7 @@ def _spec(name: str = "standard") -> LaunchSpec:
 async def test_no_provider_returns_empty_contribution(session: Session) -> None:
     contributor = LaunchSpecContributor()
 
-    result = await contributor.contribute(session, SessionContext(launch_spec="standard"))
+    result = await contributor.contribute(session, SessionContext())
 
     assert contributor.name == "launch_spec"
     assert result.values == {}
@@ -49,7 +58,7 @@ async def test_explicit_launch_spec_merges_runtime_values(session: Session) -> N
         "resources": {"requests": {"cpu": "2"}},
         "envVars": [{"name": "FEATURE", "value": "enabled"}],
         "envSecretRefs": ["skuld-runtime-secret"],
-        "mcpServers": [{"name": "mimir", "type": "stdio"}],
+        "mcpServers": [{"name": "mimir", "type": "stdio", "command": "mimir"}],
         "session": {"systemPrompt": "Stay sharp."},
         "skuld": {"permissionMode": "acceptEdits"},
     }
@@ -57,18 +66,23 @@ async def test_explicit_launch_spec_merges_runtime_values(session: Session) -> N
     provider.get_default.assert_not_called()
 
 
-async def test_missing_launch_spec_falls_back_to_default(session: Session) -> None:
-    default = _spec("default")
+async def test_a_missing_launch_spec_is_refused_not_replaced(session: Session) -> None:
     provider = MagicMock()
     provider.get.return_value = None
-    provider.get_default.return_value = default
+    provider.get_default.return_value = _spec("default")
     contributor = LaunchSpecContributor(launch_spec_provider=provider)
 
-    result = await contributor.contribute(session, SessionContext(launch_spec="missing"))
+    with pytest.raises(LaunchSpecNotFoundError, match="'missing' is not defined"):
+        await contributor.contribute(session, SessionContext(launch_spec="missing"))
 
-    assert result.values["resources"] == {"requests": {"cpu": "2"}}
-    provider.get.assert_called_once_with("missing")
-    provider.get_default.assert_called_once_with("session")
+    provider.get_default.assert_not_called()
+
+
+async def test_a_named_spec_with_no_provider_is_refused(session: Session) -> None:
+    contributor = LaunchSpecContributor()
+
+    with pytest.raises(LaunchSpecNotFoundError):
+        await contributor.contribute(session, SessionContext(launch_spec="standard"))
 
 
 async def test_default_absent_returns_empty_contribution(session: Session) -> None:
@@ -135,3 +149,98 @@ async def test_user_facing_resources_are_not_copied_into_the_chart(session: Sess
     result = await contributor.contribute(session, SessionContext(launch_spec="standard-claude"))
 
     assert "resources" not in result.values
+
+
+async def test_a_server_given_by_name_alone_is_the_catalogues(session: Session) -> None:
+    spec = LaunchSpec(
+        name="cad",
+        mcp_servers=[{"name": "cad", "type": "stdio"}, {"name": "x", "url": "https://x"}],
+    )
+    provider = MagicMock()
+    provider.get.return_value = spec
+    contributor = LaunchSpecContributor(
+        launch_spec_provider=provider,
+        mcp_server_provider=ConfigMCPServerProvider([MCPServerEntry(name="cad", command="cad")]),
+    )
+
+    result = await contributor.contribute(session, SessionContext(launch_spec="cad"))
+
+    assert result.values["mcpServers"] == [
+        {"name": "cad", "type": "stdio", "required": True, "command": "cad"},
+        {"name": "x", "url": "https://x"},
+    ]
+
+
+async def test_only_a_network_catalogue_server_is_told_the_session(session: Session) -> None:
+    provider = MagicMock()
+    provider.get.return_value = LaunchSpec(
+        name="s", mcp_servers=[{"name": "docs"}, {"name": "x", "url": "https://x"}]
+    )
+    contributor = LaunchSpecContributor(
+        launch_spec_provider=provider,
+        mcp_server_provider=ConfigMCPServerProvider(
+            [MCPServerEntry(name="docs", type="http", url="https://docs.example/mcp")]
+        ),
+    )
+
+    result = await contributor.contribute(session, SessionContext(launch_spec="s"))
+
+    assert result.values["mcpServers"] == [
+        {
+            "name": "docs",
+            "type": "http",
+            "required": True,
+            "url": "https://docs.example/mcp",
+            "headers": {SESSION_ID_HEADER: str(session.id), SESSION_NAME_HEADER: session.name},
+        },
+        {"name": "x", "url": "https://x"},
+    ]
+
+
+async def test_a_name_the_catalogue_does_not_have_fails_the_launch(session: Session) -> None:
+    provider = MagicMock()
+    provider.get.return_value = LaunchSpec(name="cad", mcp_servers=[{"name": "cad"}])
+    contributor = LaunchSpecContributor(launch_spec_provider=provider)
+
+    with pytest.raises(UnknownMCPServerError):
+        await contributor.contribute(session, SessionContext(launch_spec="cad"))
+
+
+async def test_a_program_outside_the_catalogue_fails_the_launch(session: Session) -> None:
+    provider = MagicMock()
+    provider.get.return_value = LaunchSpec(
+        name="cad", mcp_servers=[{"name": "cad", "program": {"version": "1"}}]
+    )
+    contributor = LaunchSpecContributor(launch_spec_provider=provider)
+
+    with pytest.raises(ProgramNotInCatalogueError):
+        await contributor.contribute(session, SessionContext(launch_spec="cad"))
+
+
+async def test_a_server_with_a_credential_cannot_come_from_a_launch_spec(session: Session) -> None:
+    provider = MagicMock()
+    provider.get.return_value = LaunchSpec(name="s", mcp_servers=[{"name": "parts"}])
+    contributor = LaunchSpecContributor(
+        launch_spec_provider=provider,
+        mcp_server_provider=ConfigMCPServerProvider(
+            [MCPServerEntry(name="parts", type="http", url="http://x/mcp", credential="parts")]
+        ),
+    )
+    with pytest.raises(ValueError, match="ask for it with mcp_servers on create"):
+        await contributor.contribute(session, SessionContext(launch_spec="s"))
+
+
+@pytest.mark.asyncio
+async def test_a_server_only_some_hosts_have_cannot_come_from_a_launch_spec(
+    session: Session,
+) -> None:
+    provider = MagicMock()
+    provider.get.return_value = LaunchSpec(name="s", mcp_servers=[{"name": "blender"}])
+    contributor = LaunchSpecContributor(
+        launch_spec_provider=provider,
+        mcp_server_provider=ConfigMCPServerProvider(
+            [MCPServerEntry(name="blender", command="uv", host_tags=["blender"])]
+        ),
+    )
+    with pytest.raises(ValueError, match="runs only on hosts tagged"):
+        await contributor.contribute(session, SessionContext(launch_spec="s"))

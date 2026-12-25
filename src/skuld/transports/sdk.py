@@ -39,7 +39,7 @@ from claude_agent_sdk.types import (
 )
 
 from niuu.adapters.cli.runtime import filter_cli_event as _filter_event
-from niuu.ports.cli import CLITransport, TransportCapabilities
+from niuu.ports.cli import CLITransport, McpServerOutcome, TransportCapabilities
 from skuld.claude_auth import ClaudeAuthMode
 from skuld.claude_permission import (
     DEFAULT_CLAUDE_PERMISSION_MODE,
@@ -47,6 +47,7 @@ from skuld.claude_permission import (
 )
 from skuld.slash_commands import build_slash_command_catalog, compose_slash_command_text
 from skuld.transports.claude_env import claude_spawn_env
+from skuld.transports.claude_mcp_answers import status_outcome
 from skuld.transports.claude_policy import ClaudeToolPolicy
 from skuld.transports.claude_text_identity import ClaudeTextIdentity
 from skuld.transports.mcp_config import (
@@ -66,6 +67,10 @@ _TRANSIENT_ERROR_RE = re.compile(
 )
 _MAX_TRANSIENT_RETRIES = 1
 _DEFAULT_TURN_TIMEOUT_S = 0.0
+#: The largest single stdout line (one stream-json message) the SDK reads. Its own default is
+#: 1 MiB, which one Read of a screenshot (the image rides base64 in the tool result) passes; the
+#: reader then stops for good. The node's setting (``claude_sdk_max_message_bytes``) is passed.
+_DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
 
 def _claude_effort_for_model(model: str) -> str:
@@ -313,7 +318,6 @@ class SDKTransport(CLITransport):
         claude_permission_mode: str = DEFAULT_CLAUDE_PERMISSION_MODE,
         agent_teams: bool = False,
         system_prompt: str = "",
-        initial_prompt: str = "",
         mcp_servers: list[dict] | None = None,
         turn_timeout_s: float = _DEFAULT_TURN_TIMEOUT_S,
         resume_session_id: str | None = None,
@@ -328,8 +332,12 @@ class SDKTransport(CLITransport):
         claude_tool_policy: ClaudeToolPolicy | None = None,
         claude_auth: ClaudeAuthMode = "subscription",
         claude_oauth_token_file: str | None = None,
+        claude_sdk_max_message_bytes: int = _DEFAULT_MAX_MESSAGE_BYTES,
     ) -> None:
         super().__init__()
+        if claude_sdk_max_message_bytes <= 0:
+            raise ValueError("claude_sdk_max_message_bytes must be positive")
+        self._max_message_bytes = claude_sdk_max_message_bytes
         self._claude_auth = claude_auth
         self._claude_oauth_token_file = claude_oauth_token_file
         for value in (mcp_startup_timeout_seconds, mcp_status_poll_interval_seconds):
@@ -354,13 +362,11 @@ class SDKTransport(CLITransport):
         self._claude_permission_mode = resolve_claude_permission_mode(claude_permission_mode)
         self._agent_teams = agent_teams and not bounded
         self._system_prompt = system_prompt
-        self._initial_prompt = initial_prompt
         self._resume_session_id = (resume_session_id or "").strip() or None
         self._ask_user_question_enabled = ask_user_question_enabled and not bounded
         self._raw_mcp_servers = list(mcp_servers or [])
         self._mcp_servers = build_sdk_mcp_servers(mcp_servers or [])
         self._turn_timeout_s = max(float(turn_timeout_s or 0.0), 0.0)
-        self._initial_prompt_sent = False
         self._send_lock = asyncio.Lock()
         self._client: ClaudeSDKClient | None = None
         self._connected = False
@@ -400,7 +406,22 @@ class SDKTransport(CLITransport):
             # session launched without a prompt would otherwise read as provisioning forever.
             announces_ready=False,
             send_runs_turn=True,
+            mcp_reconnect=True,
         )
+
+    async def reconnect_mcp_servers(self, names: list[str]) -> list[McpServerOutcome]:
+        """Claude Code's own ``mcp_reconnect`` for each server, then its live status."""
+        client = self._client
+        if client is None:
+            raise RuntimeError("Claude Code is not running in this session")
+        errors: dict[str, str] = {}
+        for name in names:
+            try:
+                await client.reconnect_mcp_server(name)
+            except Exception as exc:  # the CLI's refusal is the server's reason
+                errors[name] = str(exc) or type(exc).__name__
+        status = await client.get_mcp_status()
+        return [status_outcome(name, status, errors.get(name)) for name in names]
 
     @property
     def session_id(self) -> str | None:
@@ -419,21 +440,9 @@ class SDKTransport(CLITransport):
         return self._turn_active
 
     async def start(self) -> None:
-        """Connect the SDK client and optionally send the initial prompt."""
+        """Connect the SDK client."""
         if not self.is_alive:
             await self._connect_client()
-        # On resume the prior conversation (including its initial prompt) is
-        # reloaded, so replaying the initial prompt would double-seed history.
-        if self._resume_session_id:
-            self._initial_prompt_sent = True
-        if not self._initial_prompt or self._initial_prompt_sent:
-            return
-        self._initial_prompt_sent = True
-        try:
-            await self.send_message(self._initial_prompt)
-        except Exception:
-            self._initial_prompt_sent = False
-            raise
 
     async def stop(self) -> None:
         """Disconnect the SDK client and unblock any pending turn."""
@@ -452,13 +461,15 @@ class SDKTransport(CLITransport):
     ) -> None:
         """Send a user turn and emit SDK responses as stream-json dicts."""
         async with self._send_lock:
-            if not self.is_alive:
-                await self._connect_client()
-            client = self._client
-            if client is None:
-                raise RuntimeError("Claude SDK client not connected")
             prompt = content
             while True:
+                # A lost output stream (below) leaves no client: the next prompt reconnects and
+                # resumes the conversation.
+                if not self.is_alive:
+                    await self._connect_client()
+                client = self._client
+                if client is None:
+                    raise RuntimeError("Claude SDK client not connected")
                 self._turn_active = True
                 self._steer_interrupt_requested = False
                 attempt = 0
@@ -484,6 +495,9 @@ class SDKTransport(CLITransport):
                             timeout_recovery_used = True
                             prompt = self._timeout_recovery_prompt()
                             continue
+                        except Exception as exc:
+                            await self._lose_output_stream(exc)
+                            break
 
                         if (
                             last_result_message is not None
@@ -556,6 +570,33 @@ class SDKTransport(CLITransport):
                     visible_output_emitted = True
 
         return last_result_message, last_result_event, visible_output_emitted
+
+    async def _lose_output_stream(self, exc: Exception) -> None:
+        """The SDK stopped reading Claude's output: say so, and restart Claude on the next prompt.
+
+        The SDK's reader ends for good on its first failure (a message over its buffer limit, a
+        line that is not JSON, the CLI's pipe closing), and every later ``receive_response`` ends
+        at once. The transport used to stay "alive" with it: Claude kept working, unseen, while
+        the broker held the turn it had been building as in progress for good, and served it as
+        the trailing ``in_progress`` row below every newer turn. The error frame closes that turn
+        (the broker flushes it and records the error); the client is stopped, and the next prompt
+        starts Claude again on the same conversation.
+        """
+        logger.error("Claude SDK transport: lost Claude's output stream: %s", exc)
+        await self._emit_event(
+            {
+                "type": "error",
+                "error": {
+                    "message": (
+                        f"Lost Claude's output ({exc}). Claude was stopped; the next "
+                        "message starts it again on this conversation."
+                    )
+                },
+            }
+        )
+        if self._session_id:
+            self._resume_session_id = self._session_id
+        await self.stop()
 
     async def interrupt(self) -> None:
         """Interrupt the in-flight turn if the SDK client is connected.
@@ -774,6 +815,7 @@ class SDKTransport(CLITransport):
             # A fresh Forge session must NEVER --continue the cwd's project history.
             "continue_conversation": False,
             "env": env,
+            "max_buffer_size": self._max_message_bytes,
         }
         if tools and tools.claude_plugin_dirs:
             option_kwargs["plugins"] = [

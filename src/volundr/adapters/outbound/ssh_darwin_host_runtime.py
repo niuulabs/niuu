@@ -48,7 +48,9 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import BinaryIO
 
+from niuu.cap_telemetry import record_degraded
 from volundr.adapters.outbound import darwin_guest_programs as programs
 from volundr.adapters.outbound.guest_credential_delivery import AGENT_CONFIG_FILE
 from volundr.adapters.outbound.host_checks import DARWIN_AUDIT_SH
@@ -70,7 +72,7 @@ from volundr.domain.compute import AllocationRef, MachineBootstrap, SlotLease
 from volundr.domain.compute_hosts import HostPlatform
 from volundr.domain.models import Session
 from volundr.domain.ports import HostedUnitError
-from volundr.domain.vm_runtime import SessionImages, SlotLimits
+from volundr.domain.vm_runtime import SessionImages, SlotLimits, UnarchivedFilesError
 
 #: Where bundles are unpacked on the Mac, one directory per digest.
 BUNDLE_CACHE = "/var/lib/niuu/host-bundles"
@@ -83,6 +85,9 @@ SLOT_STATE_BASE = "/var/run/niuu/host-sessions"
 #: Root-only logs of Skuld and the agents, kept after the slot is gone.
 SLOT_LOG_BASE = "/var/log/niuu/host-sessions"
 SESSION_LABEL = "world.niuu.slot"
+#: Where every user of a Mac may keep files, outside any slot's storage. No archive holds
+#: what a session puts there.
+SHARED_ROOT = "/Users/Shared"
 CONTAINER_HOME = "/home/skuld"
 CONTAINER_WORKSPACE = "/workspace"
 #: Where OpenBao's agent renders a session's secrets, as the session sees them on Linux.
@@ -228,6 +233,7 @@ class DarwinSlotLayout(SlotPlace):
             "tmp": self.tmp,
             "run_root": self.run_root,
             "state_root": self.state_root,
+            "shared_root": SHARED_ROOT,
             "label": self.label,
             "links": list(links),
             "metadata_address": metadata_address,
@@ -242,6 +248,15 @@ def _group_mode(mode: str) -> str:
     value = int(mode, 8)
     group = (value >> 3 | value) & 0o7
     return f"0{(value & 0o700) | group << 3:o}"
+
+
+def _summary(paths: list[str]) -> str:
+    """Every path's folder, three levels deep, with how many paths it holds."""
+    folders: dict[str, int] = {}
+    for path in paths:
+        folder = "/".join(PurePosixPath(path).parts[:3])
+        folders[folder] = folders.get(folder, 0) + 1
+    return "; ".join(f"{folder} ({count})" for folder, count in sorted(folders.items()))
 
 
 class SshDarwinHostRuntime(HostModeRuntime):
@@ -354,6 +369,14 @@ class SshDarwinHostRuntime(HostModeRuntime):
             [f"{bundle}/bin", *(nix if self._nix else []), _SYSTEM_PATH, f"{bundle}/fallback"]
         )
 
+    def _bundle_environment(self) -> dict[str, str]:
+        """What the session's environment names inside the bundle."""
+        return {
+            "PATH": self._session_path(),
+            # The bundle's Python with the bundle's packages (its libexec wrapper).
+            "NIUU_SKULD_PYTHON": f"{self._bundle_root}/libexec/python",
+        }
+
     def _shape_launch(self, session: Session, launch: dict) -> dict:
         self._require_native(launch)
         return {**launch, "environment": self._mac_environment(session, launch["environment"])}
@@ -373,12 +396,10 @@ class SshDarwinHostRuntime(HostModeRuntime):
         """The container session's environment, for a session on the Mac itself."""
         updated = {
             **environment,
-            "PATH": self._session_path(),
+            **self._bundle_environment(),
             "SHELL": "/bin/zsh",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
-            # The bundle's Python with the bundle's packages (its libexec wrapper).
-            "NIUU_SKULD_PYTHON": f"{self._bundle_root}/libexec/python",
         }
         if self._nix:
             updated.update(
@@ -483,8 +504,118 @@ class SshDarwinHostRuntime(HostModeRuntime):
         was emptied) would otherwise leave a slot no stop can ever release. The install is
         a no-op when the digest is already unpacked, and a failed fetch raises.
         """
-        await self._install(lease, bootstrap)
+        await self.require_stoppable(lease, bootstrap)
         await super().stop(lease, bootstrap)
+
+    async def require_stoppable(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
+        """Refuse to end a session whose user owns files in the Mac's shared folder.
+
+        The slot's user goes with the session and its uid is the next session's, so those
+        files could only be deleted, and the archive holds the session's storage alone.
+        """
+        await self._install(lease, bootstrap)
+        layout = self._layout(lease)
+        result = await self._guest_access.execute(
+            lease,
+            bootstrap,
+            self._python(programs.SHARED_FILES, SHARED_ROOT, str(layout.uid)),
+            capture_stdout=True,
+            safe_error_prefix=STAGE_PREFIX,
+            safe_detail_prefix=DETAIL_PREFIX,
+        )
+        paths = json.loads(result.stdout)
+        if not paths:
+            return
+        raise UnarchivedFilesError(
+            f"Session {lease.session_id} was not stopped: its user {layout.name} owns files on "
+            f"the Mac that its archive does not hold and ending it would lose: "
+            f"{', '.join(paths)}. Move what to keep into the session's workspace or give it to "
+            "another account (sudo chown -R <user> <path>), delete the rest, then stop the "
+            "session again"
+        )
+
+    async def launch_lost(self, lease: SlotLease, bootstrap: MachineBootstrap) -> bool:
+        """Whether the Mac restarted under the session: macOS cleared what it ran from.
+
+        Asked with the Mac's own python3, like the bundle's install: a release's bundle
+        reaches the Mac with the start this answer leads to.
+        """
+        layout = self._layout(lease)
+        result = await self._guest_access.execute(
+            lease,
+            bootstrap,
+            SshGuestAccess.python_command(
+                programs.LAUNCH_LOST, layout.state_root, layout.session_data, layout.key
+            ),
+            capture_stdout=True,
+        )
+        return json.loads(result.stdout)
+
+    def _archive_spec(self, layout: DarwinSlotLayout, **extra) -> str:
+        return json.dumps(
+            {
+                "root": layout.session_data,
+                "excludes": [".allocation", *self._archive_excludes],
+                "report": f"{layout.state_root}/archive-unreadable.json",
+                **extra,
+            }
+        )
+
+    async def _archive_size(  # type: ignore[override]
+        self, lease: SlotLease, bootstrap: MachineBootstrap, layout: DarwinSlotLayout
+    ) -> int:
+        """At least how large the archive is, from the same scan the archive makes."""
+        result = await self._guest_access.execute(
+            lease,
+            bootstrap,
+            self._python(programs.ARCHIVE, self._archive_spec(layout, measure=True)),
+            capture_stdout=True,
+            safe_error_prefix=STAGE_PREFIX,
+            safe_detail_prefix=DETAIL_PREFIX,
+        )
+        return int(json.loads(result.stdout)["bytes"])
+
+    async def _write_archive(  # type: ignore[override]
+        self,
+        lease: SlotLease,
+        bootstrap: MachineBootstrap,
+        layout: DarwinSlotLayout,
+        dest: BinaryIO,
+    ) -> None:
+        """Archive the slot's storage with the bundle's program, which says what failed.
+
+        macOS keeps some of a user's files even from root over SSH (TCC-guarded app
+        containers, data vaults), and bsdtar fails the whole archive on one of them. Raising
+        would keep the session's work on the Mac forever and its host closed to new
+        sessions, so those files are left out, and that is an error log naming them and a
+        count on ``ravn.degraded``. Anything else tar cannot archive fails the stop.
+        """
+        report = f"{layout.state_root}/archive-unreadable.json"
+        result = await self._guest_access.execute(
+            lease,
+            bootstrap,
+            self._python(programs.ARCHIVE, self._archive_spec(layout)),
+            stdout=dest,
+            expected_exit_codes=(0, programs.ARCHIVE_SKIPPED),
+            safe_error_prefix=STAGE_PREFIX,
+            safe_detail_prefix=DETAIL_PREFIX,
+        )
+        if result.exit_code != programs.ARCHIVE_SKIPPED:
+            return
+        listed = await self._guest_access.execute(
+            lease,
+            bootstrap,
+            self._python(programs.ARCHIVE_REPORT, report),
+            capture_stdout=True,
+        )
+        unreadable = json.loads(listed.stdout)
+        record_degraded(
+            "compute.host.archive.unreadable",
+            f"Session {lease.session_id} on slot {layout.slot} of allocation {lease.id}: its "
+            f"workspace archive leaves out {len(unreadable)} paths macOS does not let root read "
+            f"over SSH, so they are not restored: {_summary(unreadable)}. Give sshd Full Disk "
+            "Access on the Mac to keep files TCC guards; data-vault files stay unreadable.",
+        )
 
     async def write_files(
         self, lease: AllocationRef, bootstrap: MachineBootstrap, items: list[dict]
@@ -544,9 +675,11 @@ class SshDarwinHostRuntime(HostModeRuntime):
             **{mount["target"]: mount["source"] for mount in session_mounts},
             **layout.session_places(),
         }
+        # This release's bundle, as on Linux: a session started again after a release has a
+        # launch naming the bundle it was made with, and would run that one's Skuld forever.
         environment = {
             key: self._callbacks(layout, translate(value, places))
-            for key, value in placed["environment"].items()
+            for key, value in {**placed["environment"], **self._bundle_environment()}.items()
         }
         environment["SKULD__SESSION__SYSTEM_PROMPT"] = environment.get(
             "SKULD__SESSION__SYSTEM_PROMPT", ""
@@ -630,7 +763,9 @@ class SshDarwinHostRuntime(HostModeRuntime):
     async def _launch_skuld(
         self, lease: SlotLease, bootstrap: MachineBootstrap, payload: dict
     ) -> None:
-        self._require_native(payload)
+        # Its containers were checked when the launch was made (``_shape_launch``). Not again:
+        # a session started again after a release names the bundle it was made with, and
+        # START refuses a command this bundle does not carry.
         self._step(lease, "guest_host", f"Starting Skuld as {self._layout(lease).name}")
         await self._guest_access.execute(
             lease,
@@ -662,5 +797,7 @@ class SshDarwinHostRuntime(HostModeRuntime):
                 ),
             ),
             expected_exit_codes=(0, 42),
+            safe_error_prefix=STAGE_PREFIX,
+            safe_detail_prefix=DETAIL_PREFIX,
         )
         return result.exit_code

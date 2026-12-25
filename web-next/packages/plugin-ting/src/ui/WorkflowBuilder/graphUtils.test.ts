@@ -366,6 +366,38 @@ describe('workflowToYaml', () => {
     expect(yaml).toContain('runId: null');
   });
 
+  it("keeps a stage member's mcpServers", () => {
+    expect(
+      normalizedStageMembers({
+        id: 'stage-mcp',
+        kind: 'stage',
+        label: 'MCP',
+        runId: null,
+        personaIds: [],
+        stageMembers: [{ personaId: 'persona-a', mcpServers: ['example-mcp'] }],
+        position: { x: 0, y: 0 },
+      })[0]?.mcpServers,
+    ).toEqual(['example-mcp']);
+  });
+
+  it("keeps a stage member's effort and definition", () => {
+    const members = normalizedStageMembers({
+      id: 'stage-effort',
+      kind: 'stage',
+      label: 'Effort',
+      runId: null,
+      personaIds: [],
+      stageMembers: [
+        { personaId: 'persona-a', effort: 'high', definition: 'skuldCodex' },
+        { personaId: 'persona-b', reasoningEffort: 'low' },
+      ],
+      position: { x: 0, y: 0 },
+    });
+    expect(members[0]).toMatchObject({ effort: 'high', definition: 'skuldCodex' });
+    expect(members[1]?.reasoningEffort).toBe('low');
+    expect(members[1]).not.toHaveProperty('definition');
+  });
+
   it('normalizes stage members from legacy personaIds and explicit stageMembers', () => {
     expect(
       normalizedStageMembers({

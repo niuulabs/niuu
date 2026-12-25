@@ -135,6 +135,7 @@ class ForgeApp:
     tokens: ForgeSessionTokenService
     log: InMemoryLog
     participants: Any = None
+    projects: Any = None
 
     async def session(self, name: str = "self", owner: str = OWNER, **extra: Any) -> Session:
         session = Session(name=name, owner_id=owner, tenant_id=TENANT, **extra)
@@ -162,9 +163,12 @@ def build_forge_app(
     mcp_config: ForgeMcpHttpConfig | None = None,
     presented_file_store: Any = None,
     presented_file_quota: Any = None,
+    presented_file_max_bytes: int = 1 << 20,
     projects: bool = False,
+    project_instance_id: str = "thor",
     project_members: Any = None,
     no_notifications: bool = False,
+    router_kwargs: dict[str, Any] | None = None,
     **service_kwargs: Any,
 ):
     """The Forge app slice. ``tokens=None`` builds one; pass ``False`` for none."""
@@ -211,7 +215,7 @@ def build_forge_app(
             MemoryProjects(members),
             AsyncMock(spec=ProjectWorkspace),
             session_service,
-            instance_id="thor",
+            instance_id=project_instance_id,
             members=members,
             users=InMemoryUsers(),
         )
@@ -225,6 +229,7 @@ def build_forge_app(
             session_participant_service=participants,
             presented_file_store=presented_file_store,
             project_service=project_service,
+            **(router_kwargs or {}),
         )
     )
     if presented_file_store is not None:
@@ -236,7 +241,7 @@ def build_forge_app(
                 presented_file_store,
                 session_service,
                 public_base_url="http://thor.tail737f2a.ts.net:8380",
-                max_bytes=1 << 20,
+                max_bytes=presented_file_max_bytes,
                 quota=presented_file_quota or PresentedFileQuota(1 << 40),
                 prefix=PREFIX,
             )
@@ -278,6 +283,7 @@ def build_forge_app(
         tokens=minted,
         log=log,
         participants=participants,
+        projects=project_service,
     )
 
 

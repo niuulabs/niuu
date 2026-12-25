@@ -22,6 +22,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
@@ -124,15 +125,58 @@ class PresentedFile:
     stored_at: datetime
 
 
+@dataclass(frozen=True)
+class SpooledCopy:
+    """An upload received in full and held beside the store, not yet kept.
+
+    Receiving it needs no lock and no knowledge of the quota; its size is what the quota
+    admits, and :meth:`PresentedFileStore.put_spooled` then moves it into place. A large
+    file therefore never sits in memory, and the write lock is held only for the move.
+    """
+
+    path: Path
+    size: int
+    sha256: str
+
+
 class PresentedFileStore(ABC):
     """Durable storage for presented files."""
 
     @abstractmethod
+    async def spool(self, chunks: AsyncIterator[bytes]) -> SpooledCopy:
+        """Receive an upload chunk by chunk onto the store's own volume.
+
+        Whatever ``chunks`` raises (a refused or dropped upload) leaves nothing behind."""
+
+    @abstractmethod
+    async def put_spooled(
+        self, session_id: UUID, file_id: str, *, name: str, mime: str, spooled: SpooledCopy
+    ) -> PresentedFile:
+        """Keep a spooled copy once, moving it into place. Identical bytes already stored
+        return the stored record; different bytes under the same id raise
+        :class:`PresentedFileConflictError`. Call inside :meth:`exclusive`. The caller
+        always follows with :meth:`discard`, which removes a copy that was not moved."""
+
+    @abstractmethod
+    async def discard(self, spooled: SpooledCopy) -> None:
+        """Remove a spooled copy that was not kept (a no-op once it has been moved)."""
+
     async def put(
         self, session_id: UUID, file_id: str, *, name: str, mime: str, data: bytes
     ) -> PresentedFile:
-        """Store a file once. Re-storing identical bytes returns the stored record;
-        different bytes under the same id raise :class:`PresentedFileConflictError`."""
+        """Store bytes already in memory (a small file, or a test) through the same path
+        as an upload: spool, then :meth:`put_spooled`."""
+
+        async def once() -> AsyncIterator[bytes]:
+            yield data
+
+        spooled = await self.spool(once())
+        try:
+            return await self.put_spooled(
+                session_id, file_id, name=name, mime=mime, spooled=spooled
+            )
+        finally:
+            await self.discard(spooled)
 
     @abstractmethod
     async def get(
