@@ -542,6 +542,18 @@ that does not exist stops Forge at start. At start the renderer renders one Mark
 (`warm_up_timeout_seconds`) so its font caches exist before the first real render;
 `renderer.warmed_up` shows whether that worked.
 
+In Kubernetes, run the renderer in a pod of its own
+(`notificationThumbnails.renderer.enabled=true` in the Helm chart). Chromium's sandbox
+cannot start under the `RuntimeDefault` seccomp profile, and without it the files
+Chromium opens must not share a pod with Forge's secrets. The chart then deploys
+`<release>-thumbnails` from the same image (it carries `chromium-headless-shell`,
+`pdftoppm` and fonts) with no secrets, no service account token and no outbound network,
+and points Forge at it with
+`adapter: volundr.adapters.outbound.http_thumbnails.HttpThumbnailRenderer`. The limits
+above travel with each file. While it cannot be reached the render is tried again after
+its lease, and `/health` shows `renderer.reachable: false`. The CNI must enforce
+NetworkPolicy.
+
 The renderer's `work_dir` must be writable. When it cannot be created (a read-only root
 filesystem), Forge still starts: thumbnails are off, one error line names
 `notifications.attachments.thumbnails.kwargs.work_dir`, and `/health` shows

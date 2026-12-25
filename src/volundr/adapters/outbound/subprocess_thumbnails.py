@@ -59,6 +59,7 @@ FROZEN_SUBCOMMAND = ("platform", "thumbnail-render")
 CHROMIUM_CANDIDATES = (
     "~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell",
     "~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome",
+    "/usr/bin/chromium-headless-shell",
     "/usr/bin/chromium",
     "/usr/lib/chromium/chromium",
     "/usr/bin/google-chrome",

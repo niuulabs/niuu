@@ -329,6 +329,31 @@ Web component image (explicit local tag overrides global)
 {{- end }}
 
 {{/*
+Thumbnail renderer: name and labels. Its own app name, so the API's Service and
+PodDisruptionBudget never select it.
+*/}}
+{{- define "volundr.thumbnails.fullname" -}}
+{{- printf "%s-thumbnails" (include "volundr.fullname" . | trunc 52 | trimSuffix "-") }}
+{{- end }}
+
+{{- define "volundr.thumbnails.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "volundr.name" . }}-thumbnails
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "volundr.thumbnails.labels" -}}
+helm.sh/chart: {{ include "volundr.chart" . }}
+{{ include "volundr.thumbnails.selectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+{{ include "volundr.niuuLabels" . }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/component: thumbnails
+app.kubernetes.io/part-of: volundr
+{{- end }}
+
+{{/*
 Web Next component fullname
 */}}
 {{- define "volundr.webNext.fullname" -}}

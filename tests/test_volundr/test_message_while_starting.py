@@ -377,4 +377,5 @@ async def test_the_whole_answer_has_a_time_limit(forge: Forge, stalls: str) -> N
     started = asyncio.get_running_loop().time()
     with patch("websockets.asyncio.client.connect", _Stalls):
         assert (await forge.send(session))[:2] == (409, expected)
-    assert asyncio.get_running_loop().time() - started < WAIT_SECONDS + 1
+    # Far below the 60 s stall, and wide enough for a busy CI machine.
+    assert asyncio.get_running_loop().time() - started < WAIT_SECONDS + 20

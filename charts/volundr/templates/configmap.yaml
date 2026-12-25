@@ -150,7 +150,13 @@ data:
     {{- $attachments := get $notifications "attachments" | default dict }}
     {{- $thumbnails := get $attachments "thumbnails" | default dict }}
     {{- $defaultRenderer := "volundr.adapters.outbound.subprocess_thumbnails.SubprocessThumbnailRenderer" }}
-    {{- if eq (get $thumbnails "adapter" | default $defaultRenderer) $defaultRenderer }}
+    {{- $ownRenderer := .Values.notificationThumbnails.renderer.enabled }}
+    {{- if and $ownRenderer (not (get $thumbnails "adapter")) }}
+    {{- $_ := set $thumbnails "adapter" "volundr.adapters.outbound.http_thumbnails.HttpThumbnailRenderer" }}
+    {{- $_ := set $thumbnails "kwargs" (dict "url" (printf "http://%s:%d" (include "volundr.thumbnails.fullname" .) (int .Values.notificationThumbnails.renderer.port))) }}
+    {{- $_ := set $attachments "thumbnails" $thumbnails }}
+    {{- $_ := set $notifications "attachments" $attachments }}
+    {{- else if eq (get $thumbnails "adapter" | default $defaultRenderer) $defaultRenderer }}
     {{- $rendererKwargs := get $thumbnails "kwargs" | default dict }}
     {{- if not (hasKey $rendererKwargs "work_dir") }}
     {{- $_ := set $rendererKwargs "work_dir" .Values.notificationThumbnails.workDir }}
