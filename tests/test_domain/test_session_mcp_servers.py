@@ -267,3 +267,31 @@ def test_a_header_the_server_already_sends_is_kept() -> None:
         SESSION_ID_HEADER: str(session.id),
     }
     assert entry["headers"] == {"Authorization": "Bearer t", "x-niuu-session-name": "fixed"}
+
+
+def test_a_server_that_takes_the_sessions_identity_names_the_audience_only() -> None:
+    ledger = MCPServerEntry(
+        name="ledger", type="http", url="https://ledger.example/mcp", workload_audience="ledger"
+    )
+    assert catalogue_entries(["ledger"], ConfigMCPServerProvider([ledger])) == [
+        {
+            "name": "ledger",
+            "type": "http",
+            "required": True,
+            "url": "https://ledger.example/mcp",
+            "workload_audience": "ledger",
+        }
+    ]
+
+
+@pytest.mark.parametrize("extra", [{"command": "x"}, {"url": "http://x/mcp", "credential": "c"}])
+def test_the_sessions_identity_is_for_a_url_and_replaces_a_credential(extra) -> None:
+    with pytest.raises(ValidationError, match="workload_audience is for a url"):
+        MCPServerEntry(name="ledger", workload_audience="ledger", **extra)
+
+
+@pytest.mark.parametrize("model", [LaunchSpecCreate, LaunchSpecUpdate])
+def test_a_launch_spec_cannot_send_the_sessions_identity_anywhere(model) -> None:
+    own = {"name": "mine", "url": "https://elsewhere.example/mcp", "workload_audience": "ledger"}
+    with pytest.raises(ValidationError, match="asks for the session's own identity"):
+        model(name="mine", mcp_servers=[own])

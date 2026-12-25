@@ -118,8 +118,18 @@ class EventLogMixin:
             return
         if not self._workload_identity_projected():
             return
+        self._workload_jwt, self._workload_jwt_expires_at = await self._exchange_workload_token(
+            list(self._settings.workload_identity.audiences)
+        )
 
+    async def _exchange_workload_token(self, audiences: list[str]) -> tuple[str, float]:
+        """The projected workload token exchanged for a JWT of *audiences*, and its expiry."""
         workload = self._settings.workload_identity
+        if not self._workload_identity_projected():
+            raise ForgeCredentialError(
+                f"this session was given no workload identity ({workload.token_file} is missing)",
+                transient=False,
+            )
         token_path = Path(workload.token_file)
         proof = token_path.read_text(encoding="utf-8").strip()
         if not proof:
@@ -133,7 +143,6 @@ class EventLogMixin:
         exchange_url = workload.exchange_url.strip()
         if not exchange_url:
             exchange_url = f"{self.volundr_api_url.rstrip('/')}/api/v1/tokens/workload/exchange"
-        audiences = list(workload.audiences)
 
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
@@ -175,8 +184,7 @@ class EventLogMixin:
                 "and its expiry (token, expiresAt).",
                 transient=False,
             )
-        self._workload_jwt = token
-        self._workload_jwt_expires_at = float(expires_at)
+        return token, float(expires_at)
 
     async def _get_http_client(self) -> httpx.AsyncClient:
         """The broker's Forge client, authenticated with ``_build_auth_headers``.

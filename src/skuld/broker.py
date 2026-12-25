@@ -173,6 +173,7 @@ from skuld.websocket_auth import (  # noqa: F401
 )
 from skuld.websocket_lifecycle import WebSocketLifecycleMixin
 from skuld.workflow_steps import WorkflowStepMixin
+from skuld.workload_servers import WorkloadServers
 from sleipnir.adapters.in_process import InProcessBus
 from sleipnir.domain.events import SleipnirEvent
 from sleipnir.ports.events import SleipnirPublisher
@@ -805,6 +806,7 @@ class Broker(
         self._startup_failure = ""
         # The configured MCP servers with their programs installed; None until startup did.
         self._installed_mcp_servers: list[dict[str, Any]] | None = None
+        self._workload_servers: WorkloadServers | None = None
         self._shutdown_started = False
         self._peer_pending_commands: dict[str, list[str]] = {}
         self._git_workspace_checkpoint: GitWorkspaceCheckpoint | None = None

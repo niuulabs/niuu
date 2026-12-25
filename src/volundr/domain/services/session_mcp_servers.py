@@ -26,7 +26,9 @@ class ProgramNotInCatalogueError(ValueError):
 
 
 def refuse_own_programs(servers: Iterable[dict[str, Any]]) -> None:
-    """Refuse servers that name a program to install: what a Forge installs, its operator decides.
+    """Refuse servers that name a program to install, or whom to show the session's identity.
+
+    What a Forge installs and where a session signs in as itself, its operator decides.
 
     Raises:
         ProgramNotInCatalogueError: for the first server that does.
@@ -36,6 +38,11 @@ def refuse_own_programs(servers: Iterable[dict[str, Any]]) -> None:
             raise ProgramNotInCatalogueError(
                 f"MCP server {server.get('name')!r} brings its own program. Only this Forge's "
                 "mcp_servers catalogue may name one; give the server's catalogue name alone"
+            )
+        if "workload_audience" in server:
+            raise ProgramNotInCatalogueError(
+                f"MCP server {server.get('name')!r} asks for the session's own identity. Only "
+                "this Forge's mcp_servers catalogue may; give the server's catalogue name alone"
             )
 
 
@@ -125,6 +132,8 @@ def session_entry(server: MCPServerConfig) -> dict[str, Any]:
             entry[key] = value
     if server.credential:
         entry["credential_file"] = token_file(server)
+    if server.workload_audience:
+        entry["workload_audience"] = server.workload_audience
     if server.args:
         entry["args"] = list(server.args)
     for key in ("default_tools_approval_mode", "startup_timeout_sec", "tool_timeout_sec"):
