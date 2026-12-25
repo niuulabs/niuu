@@ -35,6 +35,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class PlatformGitCredentialRefusedError(PermissionError):
+    """A write to a Git host that only the platform's shared credentials could make."""
+
+    def __init__(self, repo_url: str) -> None:
+        super().__init__(
+            f"No Git account of yours serves {repo_url!r}, and only an administrator may "
+            "write with the platform's credentials. Connect your own Git account."
+        )
+
+
 def _path_matches(requested: str, file: ChangedFile) -> bool:
     """A requested path names a file exactly (also by its old name) or a directory."""
     wanted = requested.strip().lstrip("/")
@@ -159,10 +169,26 @@ class RepoService:
         repo_url: str,
         pr_number: int,
         merge_method: str,
-        user_id: str | None = None,
+        *,
+        user_id: str,
+        platform_credentials: bool,
     ) -> bool:
-        """Merge a pull request; ``False`` when the host refused the merge."""
-        provider = await self._workflow_provider(repo_url, user_id)
+        """Merge a pull request; ``False`` when the host refused the merge.
+
+        The caller's own Git account merges when one serves *repo_url*. The
+        platform's shared credentials are used only when *platform_credentials*.
+
+        Raises:
+            PlatformGitCredentialRefusedError: neither applies.
+        """
+        own = None
+        if self._user_integration:
+            own = await self._user_integration.find_own_git_provider_for(repo_url, user_id)
+        if own is None and not platform_credentials:
+            raise PlatformGitCredentialRefusedError(repo_url)
+        provider = self._require_workflow(
+            own or self._git_registry.get_provider(repo_url), repo_url
+        )
         return await provider.merge_pull_request(repo_url, pr_number, merge_method)
 
     async def get_ci_status(
@@ -323,6 +349,10 @@ class RepoService:
             provider = await self._user_integration.find_git_provider_for(repo_url, user_id)
         if provider is None:
             provider = self._git_registry.get_provider(repo_url)
+        return self._require_workflow(provider, repo_url)
+
+    @staticmethod
+    def _require_workflow(provider: GitProvider | None, repo_url: str) -> GitWorkflowProvider:
         if provider is None:
             raise ValueError(f"No git provider found for: {repo_url}")
         if not isinstance(provider, GitWorkflowProvider):

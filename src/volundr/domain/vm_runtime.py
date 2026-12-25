@@ -225,7 +225,15 @@ class VmRuntime(ABC):
 
     @abstractmethod
     async def stop(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
-        """Stop execution and durably preserve session data before machine disposal."""
+        """Stop execution and durably preserve session data before machine disposal.
+
+        A binding marked ``discard`` belongs to a session being deleted: its data goes with
+        the slot and is not preserved.
+        """
+
+    @abstractmethod
+    async def delete_preserved(self, session_id: UUID) -> None:
+        """Delete what earlier stops preserved of a deleted session; nothing kept is fine."""
 
     async def require_stoppable(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
         """Raise ``UnarchivedFilesError`` if ``stop`` would lose files no archive holds.

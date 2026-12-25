@@ -8,7 +8,7 @@ import pytest
 
 from volundr.adapters.outbound.config_launch_specs import ConfigLaunchSpecProvider
 from volundr.config import LaunchSpecConfig
-from volundr.domain.models import LaunchScope, LaunchSpec
+from volundr.domain.models import LaunchScope, LaunchSpec, Principal
 from volundr.domain.services.launch_spec import (
     LaunchSpecDuplicateNameError,
     LaunchSpecNotFoundError,
@@ -56,10 +56,15 @@ class InMemoryLaunchSpecRepository:
     async def delete(self, spec_id: UUID) -> bool:
         return self.specs.pop(spec_id, None) is not None
 
-    async def clear_default(self, cli_tool: str) -> None:
+    async def clear_default(self, cli_tool: str, owner_id: str, tenant_id: str) -> None:
         for spec in self.specs.values():
-            if spec.cli_tool == cli_tool:
+            if (spec.cli_tool, spec.owner_id, spec.tenant_id) == (cli_tool, owner_id, tenant_id):
                 spec.is_default = False
+
+
+OWNER = Principal(
+    user_id="alice", email="alice@example.test", tenant_id="acme", roles=["volundr:developer"]
+)
 
 
 def _provider() -> ConfigLaunchSpecProvider:
@@ -98,14 +103,14 @@ async def test_service_reads_system_and_handles_missing_user_store() -> None:
     assert service.get_system("standard").model == "claude-sonnet-4-6"
     assert service.get_default().name == "standard"
     assert [spec.name for spec in service.list_system("batch")] == ["batch"]
-    assert await service.list_user() == []
+    assert await service.list_user(OWNER) == []
     assert [spec.name for spec in await service.list_all(scope=LaunchScope.SYSTEM)] == [
         "batch",
         "standard",
     ]
 
     with pytest.raises(LaunchSpecNotFoundError, match="no store"):
-        await service.get_user(uuid4())
+        await service.get_user(uuid4(), OWNER)
 
 
 async def test_service_crud_enforces_uniqueness_and_default_clearing() -> None:
@@ -115,39 +120,41 @@ async def test_service_crud_enforces_uniqueness_and_default_clearing() -> None:
         scope=LaunchScope.USER,
         cli_tool="skuld",
         is_default=True,
+        owner_id=OWNER.user_id,
+        tenant_id=OWNER.tenant_id,
     )
     repo = InMemoryLaunchSpecRepository([existing_default])
     service = LaunchSpecService(_provider(), repository=repo)
 
     created = await service.create(
-        LaunchSpec(name="new-default", cli_tool="skuld", is_default=True)
+        LaunchSpec(name="new-default", cli_tool="skuld", is_default=True), OWNER
     )
     assert created.scope is LaunchScope.USER
     assert created.id is not None
     assert existing_default.is_default is False
 
     with pytest.raises(LaunchSpecDuplicateNameError):
-        await service.create(LaunchSpec(name="new-default"))
+        await service.create(LaunchSpec(name="new-default"), OWNER)
 
-    fetched = await service.get_user(created.id)
+    fetched = await service.get_user(created.id, OWNER)
     assert fetched.name == "new-default"
-    assert [spec.name for spec in await service.list_user(cli_tool="skuld", is_default=True)] == [
-        "new-default"
-    ]
+    assert [
+        spec.name for spec in await service.list_user(OWNER, cli_tool="skuld", is_default=True)
+    ] == ["new-default"]
 
-    other = await service.create(LaunchSpec(name="other", cli_tool="skuld"))
+    other = await service.create(LaunchSpec(name="other", cli_tool="skuld"), OWNER)
     with pytest.raises(LaunchSpecDuplicateNameError):
-        await service.update(other.id, {"name": "new-default"})
+        await service.update(other.id, {"name": "new-default"}, OWNER)
 
-    updated = await service.update(other.id, {"name": "renamed", "is_default": True})
+    updated = await service.update(other.id, {"name": "renamed", "is_default": True}, OWNER)
     assert updated.name == "renamed"
     assert updated.is_default is True
     assert created.is_default is False
 
     with pytest.raises(LaunchSpecNotFoundError):
-        await service.update(uuid4(), {"name": "missing"})
+        await service.update(uuid4(), {"name": "missing"}, OWNER)
 
-    deleted = await service.delete(updated.id)
+    deleted = await service.delete(updated.id, OWNER)
     assert deleted is True
     with pytest.raises(LaunchSpecNotFoundError):
-        await service.delete(updated.id)
+        await service.delete(updated.id, OWNER)

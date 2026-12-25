@@ -15,6 +15,7 @@ import os
 import pwd  # noqa: F401 - compatibility for tests patching the shared module
 import re
 import shlex
+import shutil
 import tempfile
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
@@ -1901,11 +1902,11 @@ class SshContainerVmRuntime(BrokeredCredentialPodManager, VmRuntime):
         if self._credential_delivery is not None:
             await self._credential_delivery.stop(lease, bootstrap)
         # Exit 42: cancelled before storage restore; retain any previous local archive.
-        if exit_code != 42:
+        if exit_code != 42 and not lease.discard:
             await self._archive_data(lease, bootstrap)
         if layout is not None:
-            # Archived: the slot's user, directories, namespaces and cgroup go,
-            # and the supervisor fails unless nothing of them is left.
+            # Archived, or its session is deleted: the slot's user, directories, namespaces
+            # and cgroup go, and the supervisor fails unless nothing of them is left.
             if isinstance(layout, SlotLayout):
                 await self._report_slot_limits(lease, bootstrap, layout)
             await self._supervise(lease, bootstrap, layout, "down")
@@ -1913,6 +1914,11 @@ class SshContainerVmRuntime(BrokeredCredentialPodManager, VmRuntime):
         for member in (self._launch(bootstrap) or {}).get("members") or []:
             await self._close_tunnel(f"{key}-m{member['port']}")
         await self._close_tunnel(key)
+
+    async def delete_preserved(self, session_id: UUID) -> None:
+        directory = self._data / str(session_id)
+        if directory.exists():
+            await asyncio.to_thread(shutil.rmtree, directory)
 
     async def _audit_slot(
         self, lease: AllocationRef, bootstrap: MachineBootstrap, program: str, slot: int

@@ -167,6 +167,11 @@ class ProfiledVmRuntime(VmRuntime):
     async def stop(self, lease: SlotLease, bootstrap: MachineBootstrap) -> None:
         await self._for_profile(lease.profile).stop(lease, bootstrap)
 
+    async def delete_preserved(self, session_id: UUID) -> None:
+        # Any profile may have run the session: each deletes what it kept.
+        for runtime in (self._default, *self._profiles.values()):
+            await runtime.delete_preserved(session_id)
+
     async def close(self) -> None:
         seen: set[int] = set()
         for runtime in (self._default, *self._profiles.values()):

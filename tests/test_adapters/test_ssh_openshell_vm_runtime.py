@@ -907,7 +907,7 @@ async def test_stop_archives_session_atomically_through_guest_access(tmp_path: P
     runtime._broker_port = 8081
     runtime._archive_excludes = ("home/.cache", "home/.codex/tmp")
     runtime._close_tunnel = AsyncMock()
-    lease = SimpleNamespace(id=uuid4(), session_id=uuid4())
+    lease = SimpleNamespace(id=uuid4(), session_id=uuid4(), discard=False)
 
     async def execute(lease, bootstrap, command, **kwargs):
         if destination := kwargs.get("stdout"):
@@ -929,6 +929,22 @@ async def test_stop_archives_session_atomically_through_guest_access(tmp_path: P
     assert "--exclude=./.allocation" in archive_command
     assert "--exclude=./home/.cache" in archive_command
     assert "--exclude=./home/.codex/tmp" in archive_command
+    runtime._close_tunnel.assert_awaited_once_with(str(lease.id))
+
+
+async def test_a_deleted_sessions_stop_archives_nothing(tmp_path: Path):
+    runtime = _bare_runtime()
+    runtime._data = tmp_path
+    runtime._sandbox_delete_timing = (120, 2, 30)
+    runtime._broker_port = 8081
+    runtime._execute_remote = AsyncMock(return_value=0)
+    runtime._close_tunnel = AsyncMock()
+    lease = SimpleNamespace(id=uuid4(), session_id=uuid4(), discard=True)
+
+    await runtime.stop(lease, _runtime_bootstrap())
+
+    runtime._execute_remote.assert_awaited_once()
+    assert not (tmp_path / str(lease.session_id)).exists()
     runtime._close_tunnel.assert_awaited_once_with(str(lease.id))
 
 
@@ -1379,7 +1395,7 @@ async def test_stop_stops_the_host_agents_and_their_delivery(tmp_path: Path):
     runtime._close_tunnel = AsyncMock()
     runtime._credential_delivery = AsyncMock()
     runtime._execute_remote = AsyncMock(return_value=0)
-    lease = SimpleNamespace(id=uuid4(), session_id=uuid4())
+    lease = SimpleNamespace(id=uuid4(), session_id=uuid4(), discard=False)
     bootstrap = _agent_bootstrap()
 
     await runtime.stop(lease, bootstrap)

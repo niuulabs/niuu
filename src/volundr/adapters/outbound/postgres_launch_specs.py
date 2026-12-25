@@ -29,9 +29,10 @@ class PostgresLaunchSpecRepository(LaunchSpecRepository):
                  session_definition, model, system_prompt, resource_config,
                  mcp_servers, terminal_sidecar, skills, rules, env_vars,
                  env_secret_refs, source, integration_ids, repos, setup_scripts,
-                 workspace_layout, workload_config, created_at, updated_at)
+                 workspace_layout, workload_config, created_at, updated_at,
+                 owner_id, tenant_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                    $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+                    $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
             """,
             spec.id,
             spec.name,
@@ -57,6 +58,8 @@ class PostgresLaunchSpecRepository(LaunchSpecRepository):
             json.dumps(spec.workload_config),
             spec.created_at,
             spec.updated_at,
+            spec.owner_id,
+            spec.tenant_id,
         )
         return spec
 
@@ -132,14 +135,16 @@ class PostgresLaunchSpecRepository(LaunchSpecRepository):
         result = await self._pool.execute("DELETE FROM volundr_launch_specs WHERE id = $1", spec_id)
         return result == "DELETE 1"
 
-    async def clear_default(self, cli_tool: str) -> None:
+    async def clear_default(self, cli_tool: str, owner_id: str, tenant_id: str) -> None:
         await self._pool.execute(
             """
             UPDATE volundr_launch_specs
             SET is_default = FALSE
-            WHERE cli_tool = $1 AND is_default = TRUE
+            WHERE cli_tool = $1 AND owner_id = $2 AND tenant_id = $3 AND is_default = TRUE
             """,
             cli_tool,
+            owner_id,
+            tenant_id,
         )
 
     @staticmethod
@@ -154,6 +159,8 @@ class PostgresLaunchSpecRepository(LaunchSpecRepository):
             id=row["id"],
             scope=LaunchScope.USER,
             name=row["name"],
+            owner_id=row["owner_id"],
+            tenant_id=row["tenant_id"],
             description=row["description"],
             is_default=row["is_default"],
             cli_tool=row["cli_tool"],

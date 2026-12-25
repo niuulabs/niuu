@@ -136,6 +136,15 @@ class UserIntegrationService:
                 return provider
         return None
 
+    async def find_own_git_provider_for(
+        self,
+        repo_url: str,
+        user_id: str,
+    ) -> GitProvider | None:
+        """The first of the user's own connections that serves *repo_url*."""
+        providers = await self._instantiate_providers(user_id, IntegrationType.SOURCE_CONTROL)
+        return next((p for p in providers if p.supports(repo_url)), None)
+
     async def find_session_git_provider(
         self,
         repo_url: str,

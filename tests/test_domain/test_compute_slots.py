@@ -131,6 +131,23 @@ def test_slot_settings_have_no_extra_keys_and_round_trip():
         ComputePoolPolicy.model_validate({"profile": "p", "max_machines": 1, "bogus": 1})
 
 
+def test_a_slots_discard_is_written_only_for_a_session_being_deleted():
+    """A release before the field reads every other slot: its model refuses unknown keys."""
+    slot = ComputeSlot(
+        id=uuid4(),
+        allocation_id=uuid4(),
+        slot=0,
+        pool_id="pool",
+        session_id=uuid4(),
+        tenant_id="tenant",
+        owner_id="owner",
+    )
+    deleted = slot.model_copy(update={"discard": True})
+
+    assert "discard" not in slot.model_dump_json()
+    assert ComputeSlot.model_validate_json(deleted.model_dump_json()) == deleted
+
+
 # -- errors ----------------------------------------------------------------------------------
 
 
