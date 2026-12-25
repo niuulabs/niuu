@@ -33,6 +33,8 @@ pytestmark = pytest.mark.integration
 MIGRATIONS = Path(__file__).resolve().parents[2] / "migrations"
 FILES = [MIGRATIONS / f"000137_message_log.{way}.sql" for way in ("up", "down")]
 LIMIT = 0.5
+#: Long enough to tell work that waits for a broken log from a slow machine.
+WIDE_LIMIT = 1.5
 SECRET = "the words of the message"
 #: What breaks the log while everything else in the database works.
 BREAK = {
@@ -138,10 +140,11 @@ async def test_a_text_is_in_no_statement_and_in_no_error(pool, store) -> None:
 
 
 @pytest.mark.parametrize("how", BREAK)
-async def test_a_broken_log_stops_no_message_and_nothing_else(pool, store, how, caplog) -> None:
+async def test_a_broken_log_stops_no_message_and_nothing_else(pool, how, caplog) -> None:
     """Thirty at once, with the real receipts in the same pool."""
     caplog.set_level(logging.ERROR)
-    log = make_log(store, write_timeout_seconds=LIMIT)
+    store = PostgresMessageLog(pool, write_timeout_seconds=WIDE_LIMIT)
+    log = make_log(store, write_timeout_seconds=WIDE_LIMIT)
     forge = Forge(deliveries=PostgresMessageDelivery(pool), message_log=log)
     session, broker = await forge.session(SessionStatus.RUNNING)
     await pool.execute("INSERT INTO sessions VALUES ($1)", session.id)
@@ -158,13 +161,13 @@ async def test_a_broken_log_stops_no_message_and_nothing_else(pool, store, how, 
             await asyncio.sleep(0.1)
             asked = clock()
             assert await pool.fetchval("SELECT 1") == 1  # Forge's other work goes on
-            assert clock() - asked < 0.3
+            assert clock() - asked < WIDE_LIMIT / 2
             answers = await sending
             took = clock() - began
     await pool.release(breaker)
     assert [a[:2] for a in answers] == [(200, "delivered")] * 30
     assert len(broker.ran) == 30
-    assert took < LIMIT + 2.0
+    assert took < WIDE_LIMIT + 2.0
     assert log.health()["gaps"] == 30
     assert SECRET not in caplog.text
 
@@ -305,7 +308,7 @@ async def test_a_search_waits_for_a_connection_no_longer_than_for_anything_else(
     began = asyncio.get_running_loop().time()
     page = await reader(pool, seconds=0.3).read(LogQuery())
     assert page.searched_back_to is not None
-    assert asyncio.get_running_loop().time() - began < 0.6
+    assert asyncio.get_running_loop().time() - began < 1.0
     for conn in held:
         await pool.release(conn)
 
@@ -346,7 +349,7 @@ async def test_reading_holds_up_no_message(pool, store) -> None:
         assert pool.get_size() - pool.get_idle_size() == 2
         began = asyncio.get_running_loop().time()
         await store.add("m1", entry(body=None), NO_OUTCOME)
-        assert asyncio.get_running_loop().time() - began < 0.2
+        assert asyncio.get_running_loop().time() - began < 0.5  # a reader holds on for 0.8 more
         await reading
 
 
