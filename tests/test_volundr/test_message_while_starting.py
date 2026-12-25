@@ -192,6 +192,24 @@ async def test_without_a_broker_no_message_is_pending(forge: Forge, status) -> N
         assert (await forge.deliveries.get(session.id, request_id)).status == "failed"
 
 
+async def test_a_last_try_that_stalls_does_not_make_a_starting_session_unreachable(forge: Forge):
+    """The broker said "starting" until then; a slow machine only cut the last try short."""
+    session, _ = await forge.session(SessionStatus.RUNNING)
+    asked = 0
+
+    allowed = forge.registry.resolve_room_role
+
+    async def slower(*who: object) -> object:
+        nonlocal asked
+        asked += 1
+        await asyncio.sleep(0 if asked == 1 else WAIT_SECONDS * 2)
+        return await allowed(*who)
+
+    with patch.object(forge.registry, "resolve_room_role", new=slower):
+        assert (await forge.send(session))[:2] == (409, "session_starting")
+    assert asked > 1
+
+
 async def test_a_message_waits_for_the_broker_and_arrives_once(forge: Forge) -> None:
     session, broker = await forge.session(SessionStatus.STARTING)
     # The same request twice at once, as a client that lost the first answer sends it.

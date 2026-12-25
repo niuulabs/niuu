@@ -6850,6 +6850,7 @@ def create_router(
             raise _refusal(status.HTTP_409_CONFLICT, code, detail)
 
         first = True
+        said_starting = False
         entered = logged is None
         claims = False
         while True:
@@ -6937,7 +6938,11 @@ def create_router(
                         "this is a Forge-to-broker authentication fault, not a dead session."
                     ),
                 )
-            starting = exchange.close_code == SESSION_STARTING_CLOSE_CODE or session.status in (
+            said_starting = exchange.close_code == SESSION_STARTING_CLOSE_CODE or (
+                # A try the deadline cut short says nothing: what the last one heard still holds.
+                said_starting and isinstance(failure, TimeoutError)
+            )
+            starting = said_starting or session.status in (
                 SessionStatus.STARTING,
                 SessionStatus.PROVISIONING,
             )

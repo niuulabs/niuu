@@ -377,6 +377,8 @@ class SubprocessThumbnailRenderer(AttachmentThumbnailRenderer):
             pass
         if process.returncode is None:
             await process.wait()
+        # asyncio keeps the pipes open while a stray process outside the group holds one.
+        process._transport.close()  # noqa: SLF001
 
     def _result(
         self,

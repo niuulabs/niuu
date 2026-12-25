@@ -22,6 +22,7 @@ import json
 import os
 import random
 import shutil
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -93,6 +94,14 @@ def renderer(tmp_path: Path, **overrides) -> SubprocessThumbnailRenderer:
         "max_reported_url_chars": 200,
     }
     return SubprocessThumbnailRenderer(**{**values, **overrides})
+
+
+@pytest.fixture
+def short_work_dir() -> Iterator[str]:
+    """Chromium puts a Unix socket in its temporary directory, and Linux takes 107 bytes
+    of path for one; pytest's own directory is longer than that."""
+    with tempfile.TemporaryDirectory(prefix="thumbs-", dir="/tmp") as path:
+        yield path
 
 
 def fake_python(path: Path, script: str) -> str:
@@ -186,13 +195,14 @@ class TestEachKind:
         assert image.getpixel((thumb.width // 2, thumb.height - 20))[1] > 200
 
     @needs_chromium
-    async def test_html_is_a_screenshot_of_the_top(self, tmp_path):
+    async def test_html_is_a_screenshot_of_the_top(self, tmp_path, short_work_dir):
         source = tmp_path / "page.html"
         source.write_text(
             "<!doctype html><body style='margin:0;background:#1040c0'>"
             "<div style='height:5000px'></div></body>"
         )
-        thumb = await renderer(tmp_path).render(AttachmentKind.HTML, source)
+        r = renderer(tmp_path, work_dir=short_work_dir)
+        thumb = await r.render(AttachmentKind.HTML, source)
         # 1024x1366 viewport scaled to 1024 on its long side.
         assert (thumb.width, thumb.height) == (768, 1024)
         assert len(thumb.content) <= MAX_BYTES
@@ -200,10 +210,11 @@ class TestEachKind:
         assert b > 150 and r < 60
 
     @needs_chromium
-    async def test_markdown_renders_in_the_lexi_preview_style(self, tmp_path):
+    async def test_markdown_renders_in_the_lexi_preview_style(self, tmp_path, short_work_dir):
         source = tmp_path / "digest.md"
         source.write_text("# Afternoon digest\n\n- Pricing call moved to **Thu**\n")
-        thumb = await renderer(tmp_path).render(AttachmentKind.MARKDOWN, source)
+        r = renderer(tmp_path, work_dir=short_work_dir)
+        thumb = await r.render(AttachmentKind.MARKDOWN, source)
         assert (thumb.width, thumb.height) == (768, 1024)
         assert len(thumb.content) <= MAX_BYTES
         # The Lexi dark surface (#0A0E1A) in an empty corner.
@@ -248,7 +259,7 @@ class TestEachKind:
 class TestSecurity:
     @needs_chromium
     async def test_html_makes_no_request_runs_no_script_and_reads_no_file(
-        self, tmp_path, local_server, caplog
+        self, tmp_path, short_work_dir, local_server, caplog
     ):
         red = png(tmp_path / "red.png", size=(64, 64), color=(255, 0, 0))
         source = tmp_path / "attack.html"
@@ -268,7 +279,8 @@ class TestSecurity:
             "</body></html>"
         )
         with caplog.at_level("INFO", logger=subprocess_thumbnails.__name__):
-            thumb = await renderer(tmp_path).render(AttachmentKind.HTML, source)
+            r = renderer(tmp_path, work_dir=short_work_dir)
+            thumb = await r.render(AttachmentKind.HTML, source)
         time.sleep(0.2)  # anything that slipped out would have arrived by now
         assert Hits.log == []
         image = decoded(thumb.content).convert("RGB")
@@ -400,8 +412,8 @@ class TestDeadlineAndFailures:
         assert r.describe()["warmed_up"] is False
 
     @needs_chromium
-    async def test_warm_up_renders_once(self, tmp_path):
-        r = renderer(tmp_path)
+    async def test_warm_up_renders_once(self, tmp_path, short_work_dir):
+        r = renderer(tmp_path, work_dir=short_work_dir)
         await r.warm_up()
         assert r.describe()["warmed_up"] is True
 
@@ -817,8 +829,7 @@ class TestDevToolsPipe:
         self._drains: list[int] = []
         yield
         for pipe in self._opened:
-            pipe._write.close()
-            pipe._read.close()
+            pipe.close()
         for drain in self._drains:
             os.close(drain)
 

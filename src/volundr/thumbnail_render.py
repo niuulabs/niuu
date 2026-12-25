@@ -287,6 +287,10 @@ class DevToolsPipe:
         self._next_id = 0
         self.events: list[dict[str, Any]] = []
 
+    def close(self) -> None:
+        self._write.close()
+        self._read.close()
+
     def send(self, method: str, params: dict[str, Any] | None = None, session: str = "") -> int:
         self._next_id += 1
         message: dict[str, Any] = {"id": self._next_id, "method": method, "params": params or {}}
@@ -428,6 +432,7 @@ def screenshot_html(request: RenderRequest, document: bytes) -> Encoded:
     finally:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
+        pipe.close()
     with Image.open(io.BytesIO(png)) as image:
         image.load()
         return fit(image, request)
