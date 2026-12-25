@@ -157,7 +157,8 @@ A node's own feed covers only that node: it has no `instances` and ignores
 GET /api/v1/forge/guild
 {"guild_url": "https://yggdrasil.niuu.world",
  "instance_id": "ae40cfda-426a-46b4-a080-1ad668000859",
- "instance_name": "Valhalla", "instance_slug": "valhalla"}
+ "instance_name": "Valhalla", "instance_slug": "valhalla",
+ "projects_url": "https://projects.yggdrasil.niuu.world"}
 ```
 
 and reads the merged feed from `guild_url`, where this node's items and read state are
@@ -173,6 +174,10 @@ The values come from the node's `guild:` config section:
 - a cluster its Guild registers from configuration (the Guild's `niuu.instances`) sets
   the Volundr chart's `guild.url`, `guild.instanceId`, `guild.instanceName` and
   `guild.instanceSlug` from the Guild's registry (`GET /api/v1/niuu/targets/volundr`).
+
+`projects_url` is where the owner reads their projects (a read-only page of a Ledger), from
+`guild.projectsUrl` of the Volundr and Guild charts; `null` when there is none. Lexi takes the
+address from here, so moving the page needs no new app.
 
 A Forge node with `guild.url` but no instance keeps running: its items carry `null`
 instance fields and only `GET /api/v1/forge/guild` reports it, with `503` and the remedy

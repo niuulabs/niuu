@@ -3895,6 +3895,7 @@ def create_volundr_router(
         return GuildMembership(
             guild_url=guild_membership.guild_url,
             instance=GuildInstance(id=default.id, name=default.name, slug=default.slug),
+            projects_url=guild_membership.projects_url,
         ).wire()
 
     # -- Notifications (contract §6) -------------------------------------------

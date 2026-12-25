@@ -50,6 +50,7 @@ def test_describes_the_guild_and_its_default_node() -> None:
         "instance_id": "valhalla",
         "instance_name": "Instance valhalla",
         "instance_slug": "valhalla",
+        "projects_url": None,
     }
 
 
@@ -76,6 +77,7 @@ def test_instance_fields_are_null_without_an_embedded_or_default_node() -> None:
         "instance_id": None,
         "instance_name": None,
         "instance_slug": None,
+        "projects_url": None,
     }
 
 
@@ -91,6 +93,7 @@ def test_a_joined_host_names_its_own_instance_in_the_remote_guild() -> None:
         "instance_id": "ae40",
         "instance_name": "Mac",
         "instance_slug": "mac",
+        "projects_url": None,
     }
 
 
