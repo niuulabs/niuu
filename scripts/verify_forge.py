@@ -70,6 +70,11 @@ def inspect_junit(path: Path, *, strict_skips: bool = False) -> dict:
     return result
 
 
+# A test still running after this long is stuck: pytest then prints every thread's stack, so a hang
+# that runs into --timeout names its test in the log.
+STALL_REPORT_S = 120
+
+
 def command_for(lane: str, report: Path, *, coverage: bool = False) -> list[str]:
     if lane == "web":
         return [
@@ -85,6 +90,7 @@ def command_for(lane: str, report: Path, *, coverage: bool = False) -> list[str]
     command = [sys.executable, "-m", "pytest", "-o", "addopts=", "--strict-markers", "-W", "error"]
     for warning in TOLERATED_UPSTREAM_WARNINGS:
         command += ["-W", warning]
+    command += ["-o", f"faulthandler_timeout={STALL_REPORT_S}"]
     if lane == "unit":
         # loadfile keeps each module on one worker, matching serial fixture scope.
         command += UNIT_PATHS + [
