@@ -1225,8 +1225,8 @@ class LaunchSpecRepository(ABC):
         """Delete a user launch spec. Returns True if deleted."""
 
     @abstractmethod
-    async def clear_default(self, cli_tool: str) -> None:
-        """Clear is_default for all user launch specs with the given cli_tool."""
+    async def clear_default(self, cli_tool: str, owner_id: str, tenant_id: str) -> None:
+        """Clear is_default on one owner's user launch specs for the given cli_tool."""
 
 
 class ResidentDeploymentProfileProvider(ABC):

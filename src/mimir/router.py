@@ -1102,6 +1102,19 @@ class MimirRouter:
         ):
             raise HTTPException(403, "Knowledge writes require an authenticated write role")
 
+    async def _require_registry_auth(self, request: Request) -> None:
+        """Require a verified caller to change the registry, unless auth_mode is none.
+
+        A registry entry names code to load, the secrets to hand it and where
+        knowledge is sent. A caller with no identity also has no tenant, which
+        ``_validate_registry_write`` would take for the unrestricted host operator.
+        """
+        await self._require_write_auth(request)
+        if self._auth_mode == "none":
+            return
+        if await self._verified_principal(request) is None:
+            raise HTTPException(401, "Changing the memory registry requires authentication")
+
     async def _request_scope(self, request: Request):
         # auth_mode: none means every caller is the unrestricted host
         # operator — tenant "" — same as this instance's behaviour before
@@ -1393,7 +1406,7 @@ class MimirRouter:
         @router.post("/registry/mounts", response_model=RegistryMountResponse)
         async def create_registry_mount(
             request: RegistryMountRequest,
-            _auth: None = Depends(self._require_write_auth),
+            _auth: None = Depends(self._require_registry_auth),
         ) -> RegistryMountResponse:
             if self._registry_store is None:
                 raise HTTPException(
@@ -1415,7 +1428,7 @@ class MimirRouter:
         async def update_registry_mount(
             entry_id: str,
             request: RegistryMountRequest,
-            _auth: None = Depends(self._require_write_auth),
+            _auth: None = Depends(self._require_registry_auth),
         ) -> RegistryMountResponse:
             if self._registry_store is None:
                 raise HTTPException(
@@ -1440,7 +1453,7 @@ class MimirRouter:
         @router.delete("/registry/mounts/{entry_id}", status_code=204)
         async def delete_registry_mount(
             entry_id: str,
-            _auth: None = Depends(self._require_write_auth),
+            _auth: None = Depends(self._require_registry_auth),
         ) -> None:
             if self._registry_store is None:
                 raise HTTPException(

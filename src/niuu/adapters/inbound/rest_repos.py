@@ -29,6 +29,7 @@ from niuu.domain.models import (
     RefComparison,
     VerifiedProvenance,
 )
+from niuu.domain.services.repo import PlatformGitCredentialRefusedError
 from niuu.ports.git import (
     AttestationNotFoundError,
     GitAuthError,
@@ -44,6 +45,9 @@ from niuu.ports.provenance import (
 
 if TYPE_CHECKING:
     from niuu.domain.services.repo import RepoService
+
+# Who may write to a Git host with the platform's shared credentials.
+ADMIN_ROLE = "volundr:admin"
 
 
 class RepoResponse(BaseModel):
@@ -623,9 +627,16 @@ def create_repos_router(repo_service: RepoService) -> APIRouter:
     ) -> MergeResultResponse:
         """Merge a pull request."""
         with _git_host_errors(repo_url):
-            merged = await _repo_service().merge_pull_request(
-                repo_url, pr_number, request.merge_method, user_id=principal.user_id
-            )
+            try:
+                merged = await _repo_service().merge_pull_request(
+                    repo_url,
+                    pr_number,
+                    request.merge_method,
+                    user_id=principal.user_id,
+                    platform_credentials=ADMIN_ROLE in principal.roles,
+                )
+            except PlatformGitCredentialRefusedError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         if not merged:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,

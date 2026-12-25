@@ -1748,6 +1748,11 @@ class LaunchSpec(BaseModel):
     name: str = Field(..., min_length=1, max_length=255, description="Reference key")
     scope: LaunchScope = Field(default=LaunchScope.SYSTEM, description="Ownership scope")
     id: UUID | None = Field(default=None, description="Stable id (user scope; DB)")
+    owner_id: str = Field(
+        default="",
+        description="Who saved it; empty on system specs and on specs saved before owners",
+    )
+    tenant_id: str = Field(default="", description="The owner's tenant; empty as owner_id is")
     description: str = Field(default="", description="Human-readable description")
     is_default: bool = Field(default=False, description="Default within its scope")
     session_definition: str | None = Field(
