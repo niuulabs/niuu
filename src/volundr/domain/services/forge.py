@@ -244,7 +244,9 @@ class ForgeService:
         *,
         principal: Principal | None = None,
     ) -> Session:
-        # Refuse an escalating create before a dispatch claim or session row exists.
+        # Refuse an unknown spec or an escalating create before a dispatch claim or
+        # session row exists.
+        self._session_service.require_launch_spec(data.launch_spec)
         coordination = getattr(data, "coordination", None)
         forge_mcp = getattr(data, "forge_mcp", None)
         self._session_service.check_forge_mcp_grants(
@@ -851,6 +853,7 @@ class ForgeService:
         principal: Principal | None = None,
         integration_ids: list[str] | None = None,
     ) -> Session:
+        self._session_service.require_launch_spec(launch_spec)
         session = await self._session_service.get_session(session_id)
         if isinstance(session, Session) and session.hosted_by is not None:
             return await self._start_member(session, launch_spec=launch_spec, principal=principal)

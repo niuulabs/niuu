@@ -1,9 +1,9 @@
 """Launch-spec contributor — merges a launch spec's runtime config into values.
 
 Replaces TemplateContributor. Resolves the session's launch spec (by name, from
-the system provider) and applies its runtime config; falls back to the default
-system spec. The merge semantics are identical to the former template/profile
-contributor so launch behaviour is unchanged.
+the system provider) and applies its runtime config; a launch that names no spec
+gets the default one, and a name this Forge does not define is refused. The merge
+semantics are identical to the former template/profile contributor.
 """
 
 import logging
@@ -17,6 +17,7 @@ from volundr.domain.ports import (
     SessionContribution,
     SessionContributor,
 )
+from volundr.domain.services.launch_spec import require_system_spec
 from volundr.domain.services.session_mcp_servers import (
     catalogue_entries,
     catalogue_servers,
@@ -57,14 +58,13 @@ class LaunchSpecContributor(SessionContributor):
         return SessionContribution(values=values)
 
     def _resolve(self, name: str | None) -> LaunchSpec | None:
+        """The named spec; the Forge's default only for a launch that names none."""
+        if name:
+            spec = require_system_spec(self._provider, name)
+            logger.info("Using launch spec: %s", name)
+            return spec
         if self._provider is None:
             return None
-        if name:
-            spec = self._provider.get(name)
-            if spec is not None:
-                logger.info("Using launch spec: %s", name)
-                return spec
-            logger.warning("Launch spec not found: %s, trying default", name)
         default = self._provider.get_default("session")
         if default is not None:
             logger.info("Using default launch spec: %s", default.name)

@@ -196,6 +196,39 @@ class TestPortablePersonas:
 
 
 class TestSpawnSession:
+    @pytest.mark.parametrize(
+        ("persona", "expected"),
+        [("reviewer", {"persona_name": "reviewer"}), (None, {})],
+    )
+    @pytest.mark.asyncio
+    @respx.mock
+    async def test_a_persona_is_sent_as_a_persona_never_as_a_launch_spec(
+        self, adapter: VolundrHTTPAdapter, persona: str | None, expected: dict
+    ):
+        route = respx.post(SESSIONS_URL).mock(
+            return_value=httpx.Response(
+                200, json={"id": "ses-1", "name": "s", "status": "creating"}
+            )
+        )
+        await adapter.spawn_session(
+            SpawnRequest(
+                name="s",
+                repo="org/repo",
+                branch="feat/alpha",
+                model="m",
+                tracker_issue_id="ALPHA-1",
+                tracker_issue_url="",
+                system_prompt="",
+                initial_prompt="",
+                base_branch="dev",
+                persona=persona,
+            )
+        )
+
+        body = json.loads(route.calls.last.request.content)
+        assert "launch_spec" not in body
+        assert {k: v for k, v in body.items() if k == "persona_name"} == expected
+
     @pytest.mark.asyncio
     @respx.mock
     async def test_a_refusal_keeps_the_reason_forge_gave(self, adapter: VolundrHTTPAdapter):

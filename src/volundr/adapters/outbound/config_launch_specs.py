@@ -6,9 +6,13 @@ read-only. Replaces the former ConfigProfileProvider + ConfigTemplateProvider.
 
 from __future__ import annotations
 
+import logging
+
 from volundr.config import LaunchSpecConfig
 from volundr.domain.models import LaunchScope, LaunchSpec
 from volundr.domain.ports import LaunchSpecProvider
+
+logger = logging.getLogger(__name__)
 
 
 class ConfigLaunchSpecProvider(LaunchSpecProvider):
@@ -17,6 +21,12 @@ class ConfigLaunchSpecProvider(LaunchSpecProvider):
     def __init__(self, configs: list[LaunchSpecConfig]):
         self._specs: dict[str, LaunchSpec] = {}
         for cfg in configs:
+            if cfg.setup_scripts:
+                logger.warning(
+                    "Launch spec %r sets setup_scripts, which no Forge runs: its sessions "
+                    "start without them",
+                    cfg.name,
+                )
             self._specs[cfg.name] = LaunchSpec(
                 name=cfg.name,
                 scope=LaunchScope.SYSTEM,

@@ -528,7 +528,7 @@ class EventTriggerAdapter:
                 tracker_issue_url="",
                 system_prompt="",
                 initial_prompt=tpl_run.prompt,
-                profile=tpl_run.persona or None,
+                persona=tpl_run.persona or None,
                 integration_ids=integration_ids,
             ),
             volundr,
