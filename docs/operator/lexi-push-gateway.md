@@ -102,6 +102,141 @@ curl -s http://127.0.0.1:8080/api/v1/forge/push/status | python3 -m json.tool
 - `POST /api/v1/forge/push/test {"kind": "alert", "title": "…", "body": "…"}` pushes once
   to the caller's own tokens.
 
+## Documents, senders and delivery (LEX-3059)
+
+Alerts carry what `notify` stores (contract §14, "Push"): a notification with attachments
+is a `FORGE_ARTIFACT` alert whose tap opens the primary document
+(`lexichat://artifact/<id>/<index>`), `delivery` sets the level (`passive`: quiet, no
+sound; `silent`: no alert), a named `stream` threads the alerts as `stream:<name>`,
+`supersedes` reuses the replaced alert's collapse id, and `private` shows only
+"New document from <agent>". The subtitle names the agent: give the gateway the registry
+once, for alerts and StandBy alike:
+
+```yaml
+push:
+  gateway:
+    agent_directory:
+      adapter: volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory
+      path: "~/.lexi/config/agents.json"
+```
+
+Without it (a node with no registry) an alert names the ticket in the session name
+(`alerts.ticket_prefixes`, default `[LEX]`), else the session. `live_activity.standby.
+agent_directory` still works and serves alerts too while the show is on; naming two
+different registries is refused at start. The status counts `alerts_passive`,
+`alerts_silent`, `alerts_private`, `supersedes_unmatched`, `alerts_superseded` (an older
+alert of a chain left unsent because a newer one arrived) and `alerts_quiet_passive`
+(new-shape alerts sent quietly inside `alerts.quiet_hours`; old-shape ones are still held
+back there). Questions and the attention kinds keep `FORGE_ACTIVITY` (their actions) even
+with a document, and only attachments Forge holds (`ready`) make a document alert.
+
+## StandBy slide show (LEX-3052, off by default)
+
+`push.gateway.live_activity.standby` makes the full-screen Live Activity in StandBy a
+slide show of session messages (the app side is LEX-3051). Each slide is one
+notification of an allowed session, shown as the session wrote it (its own Markdown,
+never transcript or tool output), under the agent's name for registered agents.
+
+```yaml
+push:
+  gateway:
+    public_api_url: "http://thor.tail737f2a.ts.net:8080"   # the phone fetches thumbnails here
+    live_activity:
+      standby:
+        enabled: true
+        projects: ["ec956870-f116-4730-85be-ae5c97c0e89c"]  # ids, not names; empty: nothing shows
+        agent_directory:                                   # empty: titles are session names
+          adapter: volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory
+          path: "~/.lexi/config/agents.json"
+        # exclude_agents: ["mail"]  discreet: false  images: true  (see config.py for all keys)
+notifications:
+  images:
+    standby_links: true   # on every node whose images should show on StandBy (default false)
+```
+
+Guard rails, refused at start: `dwell_seconds` at least 10, `priority` 5 or 1, and
+`heartbeat_seconds` shorter than `stale_seconds`.
+
+- **Order and timing.** The newest message not yet shown goes first; with nothing new
+  the show cycles the last `cycle_slides` (12) once, starting after the newest and ending
+  on it, then holds (no pushes). Each slide is one `apns-priority: 5` update and dwells
+  `dwell_seconds` (30); a message arriving mid-dwell waits. About 120 pushes an hour while
+  there is something to show, none while holding. Attention, decision and error items
+  still go out at once at `live_activity.priority` (10) and become the next slide; a
+  notification that is not a slide (filtered) still updates the Lock Screen card at once.
+- **Heartbeat.** Every owner with a show gets one: with no Live Activity push for
+  `heartbeat_seconds` (600) the gateway sends the same content again, slide or not (an empty
+  allowlist sends heartbeats only). An owner with a show gets `stale-date` = now +
+  `stale_seconds` (1200), so an outage shows as "not updated" on the phone; other owners
+  keep `live_activity.stale_seconds`.
+- **When a push cannot go out.** With no Live Activity token, or no Guild node answering, the
+  show waits a poll interval and tries again (it never spins the loop). A slide APNs asks to
+  retry (429, 5xx, no answer) is sent again after the alerts' backoff
+  (`alerts.backoff_base_seconds`, doubling), at most `alerts.max_attempts` times in a row;
+  then it is logged at error, counted in `standby_push_failures`, and left to the next
+  heartbeat. An immediate update (attention, decision, error) APNs refused is retried the
+  same way, once, by the show: the Lock Screen refresh does not send it again. A tick that
+  fails (the Guild, the database) backs the loop off by the alerts' backoff, up to the poll
+  interval, whatever slide is due.
+- **After a restart.** Each node's messages rebuild the shows the first time that node
+  answers (a node down at the restart is restored when it comes back): the messages already
+  alerted become the last slides (nothing is alerted again), the newest goes back up at
+  once, then the show holds and heartbeats. Messages new in that tick are new slides as
+  usual. When iOS ends the activity (8 hours), a new slide (or that restored one) starts it
+  again through a `live_activity_start` token: a quiet push-to-start titled `resume_title`,
+  at most once per `live_activity.start.min_interval_seconds` (needs
+  `live_activity.start.enabled`). A heartbeat never starts an activity, and nothing starts
+  one when there is no slide to show.
+- **Privacy, before anything leaves the server.** Only sessions of projects in
+  `projects`; never sessions whose name matches `exclude_session_patterns`
+  (`*voice-runner*`, `*voice-call*`) or carries an `exclude_words` word (`private`,
+  `personal`, `health`, `family`, `voice`, `call`; words are runs of letters and digits, so
+  `call-notes` is hidden and `recall` is not), nor agents in `exclude_agents` or whose
+  registry id, names or role carry one of those words (Lexi, Health and Travel today).
+  A registry entry with a `host` titles a session only on the node whose Guild slug or name
+  is that host; an agent's exclusion hides its session name on every node. Only `agent`
+  sources by default (`sources`; add `system` for reply_ready replies). Every string is
+  redacted: secrets (any value assigned to a key naming a password, secret, token, API key
+  or credential, quoted or not, in JSON, YAML or env form, in code blocks too, however
+  short), e-mail addresses, URLs (host kept), long hex/base64 runs, home directories. Then the Markdown is cut at a block boundary to 1500 bytes and the whole
+  `aps` payload is kept within 3800 bytes (further blocks, then the caption); every trim is
+  logged and counted. `discreet: true` sends who and when only; `images: false` sends text
+  only.
+- **Images.** The phone's notification service fetches a thumbnail with no Forge
+  credential, so the node that stores the image signs a link to its StandBy rendition
+  (`notifications.images.standby_links`): `/notifications/{id}/standby-image?expires=…
+  &signature=…`, an HMAC-SHA256 over the notification id, `standby` and the expiry with the
+  node's key (`standby_link_key_file`, created once with mode 0600), valid
+  `standby_link_ttl_seconds` (300 to 900) from the feed read. The gateway attaches a link
+  to an alert only with `standby.thumbnail_link_margin_seconds` (120) of life left, else
+  the slide stays text (`standby_links_too_old`). The node keeps its newest
+  `standby_cache_entries` (32) renditions in memory, so a link fetched again is not
+  rendered again. A link to another node's image carries `instance_id`; Thor's facade
+  relays it to that node without it, and the node's own facade serves it from its Forge. The link opens that one PNG
+  and nothing else (at most `standby_max_side` 600 px and `standby_max_bytes` 100 KB,
+  rendered from the stored original); a forged, moved or expired link gets 403. The Guild
+  facade passes it to the node with no identity; the auth middleware and the Guild and
+  Forge Envoy `jwt_authn` rules exempt exactly GET of that path. (A Kubernetes deployment
+  with the Cedar authorization gateway also needs that route allowed; Thor and the Macs run
+  mini mode without it.)
+  A message with a stored image and a valid link carries `standby_thumbnail: {key, url}` on
+  its alert (`key` = `<notification id>.png`); the slide names `media.key` only after that
+  alert was accepted. A text slide instead (counted in `standby_text_fallbacks`): an alert
+  the policy holds back, a node without signed links, a link that expired before the alert
+  went out (a retried alert), or an image still being copied when the alert left (the
+  thumbnail rides only the alert, so that slide stays text). PDFs and decks are not
+  rendered: a notification can only carry a raster image.
+- **Checking it.** `GET /push/status` has `standby` (enabled, shows, holding, pending) and
+  the counters `standby_slides`, `standby_heartbeats`, `standby_cycles`, `standby_holds`,
+  `standby_media_slides`, `standby_text_fallbacks`, `standby_trims`, `standby_hidden`,
+  `standby_superseded`, `standby_thumbnails_attached`, `standby_retries` and
+  `standby_push_failures`; `standby.agents` reports the registry (`reload_failures`,
+  `last_error`). A registry that cannot be read at start stops the gateway. A change that
+  turns it bad later, even one bad entry, is refused whole: the last good registry stays
+  in use (so an excluded agent can never drop out of the privacy rules), and it is logged
+  once per change. Slides already queued or on screen are checked against the current
+  registry every tick: a session whose agent becomes excluded leaves the show at once.
+
 ## Rotating the key
 
 1. In the Apple Developer portal (team 828357L924), create a new APNs auth key and

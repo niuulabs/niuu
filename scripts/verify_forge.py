@@ -70,6 +70,13 @@ def inspect_junit(path: Path, *, strict_skips: bool = False) -> dict:
     return result
 
 
+# A test still running after this long is stuck: pytest's faulthandler then prints every thread's
+# stack, so a hang that runs into --timeout names its test in the log. It only reports; the run's
+# own --timeout still decides the failure. The unit lane takes ~10 of its 15 min, so a hang in its
+# last tests has to be reported well within the other five.
+STALL_REPORT_S = 120
+
+
 def command_for(lane: str, report: Path, *, coverage: bool = False) -> list[str]:
     if lane == "web":
         return [
@@ -83,6 +90,7 @@ def command_for(lane: str, report: Path, *, coverage: bool = False) -> list[str]
             f"--outputFile.junit={report}",
         ]
     command = [sys.executable, "-m", "pytest", "-o", "addopts=", "--strict-markers", "-W", "error"]
+    command += ["-o", f"faulthandler_timeout={STALL_REPORT_S}"]
     for warning in TOLERATED_UPSTREAM_WARNINGS:
         command += ["-W", warning]
     if lane == "unit":
@@ -114,6 +122,8 @@ def command_for(lane: str, report: Path, *, coverage: bool = False) -> list[str]
             "tests/test_adapters/test_session_usage_postgres_integration.py",
             "tests/test_adapters/test_session_changes_postgres_integration.py",
             "tests/test_adapters/test_push_gateway_postgres_integration.py",
+            "tests/test_adapters/test_question_state_postgres_integration.py",
+            "tests/test_adapters/test_message_log_postgres_integration.py",
             "tests/test_skuld/test_forge_nul_persistence.py::test_nul_entries_persist_to_real_pg_and_round_trip",
             "tests/test_skuld/test_forge_nul_persistence.py::test_real_pg_rejects_raw_nul_without_sanitization",
             "-m",

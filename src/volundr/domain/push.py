@@ -174,8 +174,33 @@ class LiveActivityEvent(StrEnum):
 
 
 class InterruptionLevel(StrEnum):
+    PASSIVE = "passive"
     ACTIVE = "active"
     TIME_SENSITIVE = "time-sensitive"
+
+
+# -- Rich notifications (LEX-3059, design §5) --------------------------------------
+
+#: Feed values of a notification's ``sensitivity`` and ``delivery`` (LEX-3057); a feed
+#: without them (an older node, or the flag off) means the defaults.
+SENSITIVITY_PRIVATE = "private"
+DELIVERY_AUTO = "auto"
+DELIVERY_ALERT = "alert"
+DELIVERY_PASSIVE = "passive"
+DELIVERY_SILENT = "silent"
+KNOWN_DELIVERIES: frozenset[str] = frozenset(
+    {DELIVERY_AUTO, DELIVERY_ALERT, DELIVERY_PASSIVE, DELIVERY_SILENT}
+)
+#: An attachment's feed ``role`` when it is the tap target.
+PRIMARY_ROLE = "primary"
+#: An attachment's feed ``state`` when Forge holds its bytes (else ``missing``).
+READY_STATE = "ready"
+#: ``thread-id`` of a notification sent with an explicit ``stream``: digests stack as one.
+STREAM_THREAD_PREFIX = "stream:"
+#: The private alert (design §5.3): the real title and summary never reach APNs.
+PRIVATE_ALERT_TITLE = "Lexi"
+PRIVATE_DOCUMENT_BODY = "New document from {agent}"
+PRIVATE_NOTIFICATION_BODY = "New notification from {agent}"
 
 
 def apns_topic(bundle_id: str, push_type: ApnsPushType) -> str:
@@ -268,6 +293,83 @@ def _optional_text(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _speak_priority(value: Any) -> str | None:
+    """The ``speak`` object's priority; ``None`` without one (LEX-3067)."""
+    if not isinstance(value, Mapping):
+        return None
+    return _optional_text(value.get("priority"))
+
+
+def _positive_int(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+@dataclass(frozen=True)
+class AlertAttachment:
+    """What an alert needs of one attachment (LEX-3059): never its bytes or URL."""
+
+    index: int
+    role: str
+    kind: str
+    name: str | None = None
+    size: int | None = None
+    #: A thumbnail is (or will be) served for it.
+    thumb: bool = False
+    #: ``ready`` when Forge holds the bytes; ``missing`` when pinning or the copy failed.
+    state: str = READY_STATE
+
+    @property
+    def ready(self) -> bool:
+        return self.state == READY_STATE
+
+    def stored(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "role": self.role,
+            "kind": self.kind,
+            "name": self.name,
+            "size": self.size,
+            "thumb": self.thumb,
+            "state": self.state,
+        }
+
+
+def _delivery(notification_id: str, value: Any) -> str:
+    if value is None:
+        return DELIVERY_AUTO
+    if value not in KNOWN_DELIVERIES:
+        raise ValueError(f"Feed item {notification_id} has an unknown delivery {value!r}")
+    return str(value)
+
+
+def _attachments(notification_id: str, value: Any) -> tuple[AlertAttachment, ...]:
+    """The feed's ``attachments`` (``index``, ``role``, ``kind``, ``label``/``name``,
+    ``size``, ``thumb_url``); raises ``ValueError`` on a malformed one."""
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ValueError(f"Feed item {notification_id} has malformed attachments")
+    parsed: list[AlertAttachment] = []
+    for entry in value:
+        index = entry.get("index") if isinstance(entry, Mapping) else None
+        if type(index) is not int or index < 0:
+            raise ValueError(f"Feed item {notification_id} has an attachment without an index")
+        parsed.append(
+            AlertAttachment(
+                index=index,
+                role=str(entry.get("role") or ""),
+                kind=str(entry.get("kind") or "other"),
+                name=_optional_text(entry.get("label")) or _optional_text(entry.get("name")),
+                size=_positive_int(entry.get("size")),
+                # The feed's thumb_url, or the flag a stored delivery row keeps.
+                thumb=bool(_optional_text(entry.get("thumb_url"))) or entry.get("thumb") is True,
+                # A row stored before r2 kept no state: it was pushed as ready.
+                state=_optional_text(entry.get("state")) or READY_STATE,
+            )
+        )
+    return tuple(parsed)
+
+
 @dataclass(frozen=True)
 class GuildNotification:
     """One notification as the Guild's merged feed serves it.
@@ -301,6 +403,64 @@ class GuildNotification:
     tenant_id: str | None = None
     #: The question this item is or is about (LEX-1932): its alert collapses under it.
     question_ref: str | None = None
+    #: The Forge project of its session (LEX-3052: the StandBy allowlist).
+    project_id: str | None = None
+    #: The stored image's upright size and alt text; ``None`` while it is being copied.
+    image_width: int | None = None
+    image_height: int | None = None
+    image_alt: str | None = None
+    #: LEX-3052 r1: the node's signed, expiring link to the StandBy rendition, which
+    #: the phone fetches without credentials; ``None`` while copying or unsigned.
+    image_standby_url: str | None = None
+    #: The recording node's Guild slug and name (the agent registry's ``host``).
+    instance_slug: str | None = None
+    instance_name: str | None = None
+    #: LEX-3057 rich fields as the feed serves them (LEX-3059 pushes them).
+    correlation_id: str | None = None
+    sensitivity: str = "normal"
+    delivery: str = DELIVERY_AUTO
+    #: The grouping key: the one sent, else the session id (as the feed serves it).
+    stream: str | None = None
+    supersedes: str | None = None
+    attachments: tuple[AlertAttachment, ...] = ()
+    #: The ``apns-collapse-id`` the gateway chose when it recorded the notification
+    #: (a superseding one reuses the one it replaces); ``None`` before that.
+    apns_collapse_id: str | None = None
+    #: LEX-3067: the ``speak`` priority (``now``, ``next_window``) when it carries one.
+    #: Only the priority: the gateway never sees or stores the words.
+    speak_priority: str | None = None
+    #: When a voice client reported it spoke it; its alert then goes out passive.
+    spoken_at: datetime | None = None
+    #: Whether the node's feed item carried the ``spoken_at`` key at all (r2). A node
+    #: running an older Forge, or with rich notifications off, never reports it: its
+    #: alerts are not held for a report that cannot come.
+    reports_spoken: bool = False
+
+    @property
+    def private(self) -> bool:
+        return self.sensitivity == SENSITIVITY_PRIVATE
+
+    @property
+    def explicit_stream(self) -> str | None:
+        """The ``stream`` the sender named; ``None`` when it is the session default."""
+        if self.stream is None or self.stream == self.session_id:
+            return None
+        return self.stream
+
+    @property
+    def ready_attachments(self) -> tuple[AlertAttachment, ...]:
+        """The attachments whose bytes Forge holds (a missing one opens to nothing)."""
+        return tuple(attachment for attachment in self.attachments if attachment.ready)
+
+    @property
+    def primary_attachment(self) -> AlertAttachment | None:
+        """The tap target among the ready attachments: the one marked primary, else
+        the first ready one; ``None`` when none is ready (the alert stays text)."""
+        ready = self.ready_attachments
+        for attachment in ready:
+            if attachment.role == PRIMARY_ROLE:
+                return attachment
+        return ready[0] if ready else None
 
     @classmethod
     def from_feed_item(cls, item: Mapping[str, Any]) -> GuildNotification:
@@ -319,9 +479,14 @@ class GuildNotification:
         if not isinstance(kind, str) or not kind or not isinstance(title, str) or not title:
             raise ValueError(f"Feed item {notification_id} has no kind or title")
         image = item.get("image")
+        width = height = None
+        alt = standby_url = None
         if isinstance(image, Mapping):
             image_url = _optional_text(image.get("url"))
             thumbnail_url = _optional_text(image.get("thumbnail_url"))
+            width, height = _positive_int(image.get("width")), _positive_int(image.get("height"))
+            alt = _optional_text(image.get("alt"))
+            standby_url = _optional_text(image.get("standby_url"))
         elif item.get("image_state") == IMAGE_PENDING_STATE:
             # A push must not wait for the copy; the paths are the same once stored.
             image_url = notification_image_url(notification_id, instance_id=instance_id)
@@ -350,6 +515,23 @@ class GuildNotification:
             image_thumbnail_url=thumbnail_url,
             tenant_id=_optional_text(item.get("tenant_id")),
             question_ref=_optional_text(item.get("question_ref")),
+            project_id=_optional_text(item.get("project_id")),
+            image_width=width,
+            image_height=height,
+            image_alt=alt,
+            image_standby_url=standby_url,
+            instance_slug=_optional_text(item.get("instance_slug")),
+            instance_name=_optional_text(item.get("instance_name")),
+            correlation_id=_optional_text(item.get("correlation_id")),
+            sensitivity=_optional_text(item.get("sensitivity")) or "normal",
+            delivery=_delivery(notification_id, item.get("delivery")),
+            stream=_optional_text(item.get("stream")),
+            supersedes=_optional_text(item.get("supersedes")),
+            attachments=_attachments(notification_id, item.get("attachments")),
+            apns_collapse_id=_optional_text(item.get("apns_collapse_id")),
+            speak_priority=_speak_priority(item.get("speak")),
+            spoken_at=_parse_time(item.get("spoken_at")),
+            reports_spoken="spoken_at" in item,
         )
 
     def stored(self) -> dict[str, Any]:
@@ -372,9 +554,30 @@ class GuildNotification:
             "read": self.read,
             "tenant_id": self.tenant_id,
             "question_ref": self.question_ref,
+            "project_id": self.project_id,
+            "instance_slug": self.instance_slug,
+            "instance_name": self.instance_name,
+            "correlation_id": self.correlation_id,
+            "sensitivity": self.sensitivity,
+            "delivery": self.delivery,
+            "stream": self.stream,
+            "supersedes": self.supersedes,
+            "attachments": [attachment.stored() for attachment in self.attachments],
+            "apns_collapse_id": self.apns_collapse_id,
+            # The priority only: the speak text is never kept by the gateway.
+            "speak": {"priority": self.speak_priority} if self.speak_priority else None,
         }
+        if self.reports_spoken:
+            data["spoken_at"] = self.spoken_at.isoformat() if self.spoken_at else None
         if self.image_url:
-            data["image"] = {"url": self.image_url, "thumbnail_url": self.image_thumbnail_url}
+            data["image"] = {
+                "url": self.image_url,
+                "thumbnail_url": self.image_thumbnail_url,
+                "width": self.image_width,
+                "height": self.image_height,
+                "alt": self.image_alt,
+                "standby_url": self.image_standby_url,
+            }
         return data
 
 
@@ -422,6 +625,63 @@ def activity_deep_link(
     return f"{link}?{urlencode(query, quote_via=quote)}"
 
 
+def artifact_deep_link(
+    base: str,
+    notification_id: str,
+    index: int,
+    *,
+    instance_id: str | None = None,
+    session_id: str | None = None,
+) -> str:
+    """``<base>/<notification id>/<index>?inst=&session=`` (LEX-3059).
+
+    ``base`` is the app's artifact link (``lexichat://artifact``); the grammar is the
+    app's ``V2DeepLink.artifact``: the id one percent-encoded segment, the attachment
+    index a decimal segment, and the same ``inst``/``session`` query keys as the
+    activity link (it has no ``turn``). Absent query items are left out.
+    """
+    if index < 0:
+        raise ValueError("An attachment index is never negative")
+    link = f"{base.rstrip('/')}/{quote(notification_id, safe='')}/{index}"
+    query = [
+        (name, value) for name, value in (("inst", instance_id), ("session", session_id)) if value
+    ]
+    if not query:
+        return link
+    return f"{link}?{urlencode(query, quote_via=quote)}"
+
+
+def alert_thread_id(notification: GuildNotification) -> str | None:
+    """``stream:<stream>`` when the sender named a stream, else the session (today)."""
+    stream = notification.explicit_stream
+    if stream is not None:
+        return STREAM_THREAD_PREFIX + stream
+    return notification.session_id
+
+
+def document_summary(notification: GuildNotification) -> dict[str, Any] | None:
+    """The ``art`` key of a document alert (design §5.1): how many, and the primary's
+    index, kind, size and whether it has a thumbnail (ready attachments only). Its name
+    is left out of a private one. ``None`` without a ready attachment."""
+    primary = notification.primary_attachment
+    if primary is None:
+        return None
+    entry: dict[str, Any] = {"i": primary.index, "k": primary.kind}
+    if primary.name and not notification.private:
+        entry["name"] = primary.name
+    if primary.size is not None:
+        entry["size"] = primary.size
+    entry["thumb"] = primary.thumb
+    return {"n": len(notification.ready_attachments), "primary": entry}
+
+
+def private_alert_body(notification: GuildNotification, agent_name: str) -> str:
+    """The private alert's only line (design §5.3): who sent a document or a notice."""
+    has_document = notification.primary_attachment is not None
+    template = PRIVATE_DOCUMENT_BODY if has_document else PRIVATE_NOTIFICATION_BODY
+    return template.format(agent=agent_name)
+
+
 def absolute_url(base: str, path: str | None) -> str | None:
     """``path`` on the origin ``base``; ``None`` without both. Absolute URLs pass through."""
     if not path:
@@ -446,8 +706,12 @@ def alert_payload(
     attention: bool = False,
     image_url: str | None = None,
     image_thumbnail_url: str | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     """The alert push: what iOS shows, plus the keys the app reads on a tap.
+
+    ``thread_id`` groups the alert (LEX-3059: ``stream:<stream>``); without it the
+    alert groups by its session, as before.
 
     An ``attention`` push (a kind that needs the user) also lets the app's notification
     service extension run (``mutable-content``) and carries what it needs to show the
@@ -469,8 +733,9 @@ def alert_payload(
     payload: dict[str, Any] = {"aps": aps, "deepLink": deep_link}
     if notification is None:
         return payload
+    if thread_id or notification.session_id:
+        aps["thread-id"] = thread_id or notification.session_id
     if notification.session_id:
-        aps["thread-id"] = notification.session_id
         payload["session_id"] = notification.session_id
     payload["notification_id"] = notification.id
     payload["instance_id"] = notification.instance_id

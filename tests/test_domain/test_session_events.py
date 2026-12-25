@@ -140,6 +140,43 @@ class TestSessionEventStream:
         assert await _received(stream, T1_ADMIN) == [hint]
         assert await _received(stream, ALICE) == []
 
+    async def test_bookmark_change_goes_only_to_its_reader(self, sessions):
+        change = _event(
+            EventType.SESSION_BOOKMARK,
+            session_id="alice-s",
+            owner_id="root",
+            tenant_id="t1",
+            turn_id="t-1",
+        )
+        stream = _stream(_FiniteBroadcaster([change]), sessions)
+        assert await _received(stream, T1_ADMIN) == [change]
+        assert await _received(stream, ALICE) == []
+
+    async def test_r2_item3_a_bookmark_hint_needs_the_subscribers_tenant(self, sessions):
+        # An older Forge sent no tenant (and a snapshot): it never crosses tenants.
+        tenantless = _event(
+            EventType.SESSION_BOOKMARK, session_id="s", owner_id="root", turn_id="t-1"
+        )
+        other = _event(EventType.SESSION_BOOKMARK, session_id="s", owner_id="root", tenant_id="t2")
+        stream = _stream(_FiniteBroadcaster([tenantless, other]), sessions)
+        assert await _received(stream, T1_ADMIN) == []
+
+    async def test_r2_item3_read_state_keeps_matching_on_the_reader(self, sessions):
+        hint = _event(EventType.SESSION_READ_STATE, session_id="s", owner_id="root")
+        stream = _stream(_FiniteBroadcaster([hint]), sessions)
+        assert await _received(stream, T1_ADMIN) == [hint]
+
+    async def test_r2_item13_no_anonymous_subscriber_gets_a_reader_hint(
+        self, repository, pod_manager
+    ):
+        hints = [
+            _event(EventType.SESSION_BOOKMARK, session_id="s", owner_id="root", tenant_id="t1"),
+            _event(EventType.SESSION_READ_STATE, session_id="s", owner_id="root"),
+        ]
+        unscoped = _service(repository, pod_manager)  # no identity: the stream is unscoped
+        stream = _stream(_FiniteBroadcaster(hints), unscoped)
+        assert await _received(stream, None) == []
+
     async def test_notification_goes_to_its_owner_and_tenant_admin_only(self, sessions):
         session_bound = _event(
             EventType.SESSION_NOTIFICATION,

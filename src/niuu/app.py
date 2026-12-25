@@ -693,8 +693,11 @@ def build_root_app(
     )
 
     if "skuld-proxy" in active_mounts:
-        register_session_proxy_routes(root, skuld_reg)
-        preview_config = NiuuSettings().host.session_preview
+        host_settings = NiuuSettings()
+        register_session_proxy_routes(
+            root, skuld_reg, session_file_stream=host_settings.session_file_stream
+        )
+        preview_config = host_settings.host.session_preview
         if preview_config.enabled:
             # Outermost (added last): <port>--<session>.localhost:<host port> is a
             # session's live preview, and none of the host's own middleware

@@ -18,6 +18,7 @@ from volundr.domain.models import (
 from volundr.domain.ports import SessionRepository
 from volundr.domain.projects import SessionCoordination
 from volundr.domain.session_changes import SessionChanges
+from volundr.domain.session_icons import SessionIconImages
 from volundr.domain.session_read_state import (
     SessionReadState,
     SessionReadStateChange,
@@ -172,8 +173,13 @@ class PostgresSessionRepository(SessionRepository):
         )
         return [self._row_to_session(row) for row in rows]
 
-    async def update(self, session: Session) -> Session:
-        """Update an existing session."""
+    async def update(self, session: Session, *, opens_launch: bool = False) -> Session:
+        """Update an existing session.
+
+        ``workload_config.forge_mcp`` is written only when ``opens_launch`` (a start
+        recording its new launch); any other update keeps the stored block, so a
+        stale snapshot never reverts an operator's grant change or a newer launch.
+        """
         source_json = json.dumps(session.source.model_dump())
         row = await self._pool.fetchrow(
             """
@@ -195,8 +201,14 @@ class PostgresSessionRepository(SessionRepository):
                 activity_state_since = CASE
                     WHEN activity_state_since IS NULL OR $27 >= activity_state_since
                     THEN $27 ELSE activity_state_since END,
-                workload_config = CASE WHEN coordination_revision = $30
-                    THEN $28::jsonb ELSE ($28::jsonb - 'project_context') END,
+                workload_config = (CASE WHEN coordination_revision = $30
+                    THEN $28::jsonb ELSE ($28::jsonb - 'project_context') END - 'forge_mcp')
+                    || CASE
+                        WHEN $31 AND $28::jsonb ? 'forge_mcp'
+                        THEN jsonb_build_object('forge_mcp', $28::jsonb -> 'forge_mcp')
+                        WHEN NOT $31 AND workload_config ? 'forge_mcp'
+                        THEN jsonb_build_object('forge_mcp', workload_config -> 'forge_mcp')
+                        ELSE '{}'::jsonb END,
                 turn_started_at = CASE
                     WHEN activity_state_since IS NULL OR $27 >= activity_state_since
                     THEN $29 ELSE turn_started_at END
@@ -207,7 +219,7 @@ class PostgresSessionRepository(SessionRepository):
                       short_description, description,
                       short_description_updated_at, description_updated_at,
                       last_work_at, open_tool_count, session_usage, startup,
-                      hosted_by, hosted_port
+                      hosted_by, hosted_port, icon_etag
             """,
             session.id,
             session.name,
@@ -239,6 +251,7 @@ class PostgresSessionRepository(SessionRepository):
             json.dumps(session.workload_config or {}),
             session.turn_started_at,
             session.coordination_revision,
+            opens_launch,
         )
         if row is None:
             raise LookupError(f"Session no longer exists: {session.id}")
@@ -255,6 +268,8 @@ class PostgresSessionRepository(SessionRepository):
                 "last_active": row["last_active"],
                 # Never written here: the stored description wins over a stale copy.
                 **self._description_fields(row),
+                # Never written here either: only set_icon moves the icon's etag.
+                "icon_etag": row.get("icon_etag"),
                 # Folded at log ingest (F12d), never by this update: the stored facts win.
                 **self._work_fact_fields(row),
                 # Projection-owned: an unrelated stale update must preserve newer usage.
@@ -352,6 +367,48 @@ class PostgresSessionRepository(SessionRepository):
             now,
         )
         return self._row_to_session(row) if row is not None else None
+
+    async def set_icon(
+        self, session_id: UUID, icon: SessionIconImages | None, now: datetime
+    ) -> Session | None:
+        etag = icon.etag if icon is not None else None
+        async with self._pool.acquire() as conn, conn.transaction():
+            # The session row first: it locks the row, and a missing session ends here
+            # before any rendition could be written for it.
+            row = await conn.fetchrow(
+                """UPDATE sessions SET
+                       updated_at = CASE WHEN icon_etag IS DISTINCT FROM $2::text
+                                         THEN $3 ELSE updated_at END,
+                       icon_etag = $2
+                   WHERE id = $1
+                   RETURNING *""",
+                session_id,
+                etag,
+                now,
+            )
+            if row is None:
+                return None
+            await conn.execute("DELETE FROM session_icons WHERE session_id = $1", session_id)
+            if icon is not None:
+                await conn.executemany(
+                    """INSERT INTO session_icons (session_id, size, etag, png, updated_at)
+                       VALUES ($1, $2, $3, $4, $5)""",
+                    [
+                        (session_id, size, icon.etag, png, now)
+                        for size, png in sorted(icon.renditions.items())
+                    ],
+                )
+        return self._row_to_session(row)
+
+    async def get_icon(self, session_id: UUID, size: int) -> tuple[str, bytes] | None:
+        row = await self._pool.fetchrow(
+            "SELECT etag, png FROM session_icons WHERE session_id = $1 AND size = $2",
+            session_id,
+            size,
+        )
+        if row is None:
+            return None
+        return row["etag"], bytes(row["png"])
 
     async def update_forge_mcp_grants(
         self, session_id: UUID, grants: list[str], now: datetime
@@ -574,6 +631,7 @@ class PostgresSessionRepository(SessionRepository):
             hosted_port=row.get("hosted_port"),
             **self._description_fields(row),
             **self._work_fact_fields(row),
+            icon_etag=row.get("icon_etag"),
         )
 
     @staticmethod

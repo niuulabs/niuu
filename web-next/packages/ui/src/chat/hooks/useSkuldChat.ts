@@ -689,6 +689,17 @@ export function transformTurns(turns: ConversationTurn[]): ChatMessage[] {
 }
 
 /** Broker-appended notification turns (contract §1) that must render live, not only on reload. */
+/**
+ * The row a present-file fragment was cut from (LEX-2929): the server serves the agent's
+ * turn as rows around a card, each marked with `metadata.present_file_fragment`.
+ */
+export function presentedFragmentSource(turn: ConversationTurn): string | undefined {
+  const fragment = turn.metadata?.present_file_fragment;
+  if (!fragment || typeof fragment !== 'object') return undefined;
+  const source = (fragment as Record<string, unknown>).source_turn_id;
+  return typeof source === 'string' ? source : undefined;
+}
+
 export function isNotificationTurn(turn: ConversationTurn | undefined): turn is ConversationTurn {
   if (!turn || typeof turn.id !== 'string' || !turn.id) return false;
   if (turn.metadata?.kind === 'notification') return true;
@@ -1114,8 +1125,14 @@ export function useSkuldChat(
       // A truncated part sequence cannot seed a complete live turn. Keep its
       // explicit reader in history; subsequent socket items form the live tail.
       const active = [...turns].reverse().find((turn) => turn.in_progress && !turn.history_preview);
+      // Rows cut from the running turn around a present-file card (LEX-2929) are part of
+      // that turn: their native turn is still open, and it is the live row's when that row
+      // has no part of its own yet.
+      const runningFragments = active
+        ? turns.filter((turn) => presentedFragmentSource(turn) === active.id && turn !== active)
+        : [];
       for (const turn of turns) {
-        if (turn.in_progress) continue;
+        if (turn.in_progress || runningFragments.includes(turn)) continue;
         for (const part of turn.parts ?? []) {
           if (typeof part.turn_id === 'string') closedNativeTurnsRef.current.add(part.turn_id);
         }
@@ -1128,7 +1145,11 @@ export function useSkuldChat(
       streamingMessageIdRef.current = active.id;
       streamingPartsRef.current = (active.parts ?? []) as unknown as ChatMessagePart[];
       streamingTextRef.current = active.content;
-      activeNativeTurnRef.current = streamingPartsRef.current.find((part) => part.turn_id)?.turn_id;
+      activeNativeTurnRef.current =
+        streamingPartsRef.current.find((part) => part.turn_id)?.turn_id ??
+        (runningFragments
+          .flatMap((turn) => turn.parts ?? [])
+          .find((part) => typeof part.turn_id === 'string')?.turn_id as string | undefined);
       if (activeNativeTurnRef.current)
         closedNativeTurnsRef.current.delete(activeNativeTurnRef.current);
       setStreamingParts([...streamingPartsRef.current]);

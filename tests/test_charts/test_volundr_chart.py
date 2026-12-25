@@ -9,6 +9,10 @@ import pytest
 import yaml
 
 CHART_DIR = Path(__file__).parent.parent.parent / "charts" / "volundr"
+#: What the chart renders for thumbnails by default (LEX-3062 r1).
+THUMBNAILS_ON_TMP = {
+    "attachments": {"thumbnails": {"kwargs": {"work_dir": "/tmp/notification-thumbnails"}}}
+}
 BIFROST_URL = ("--set", "bifrost.url=http://bifrost.test")
 #: The smallest cluster setup for durable presented files: the quota and a signing key
 #: for session credentials, which then follow into session pods by themselves.
@@ -878,6 +882,36 @@ class TestConfigMapTemplate:
         assert rendered == catalogue
         assert MCPServerEntry.model_validate(rendered[0]).program.version == "0.46.0"
 
+    def test_session_file_stream_renders_defaults_overrides_and_survives_null(self):
+        """LEX-3349: the file timeouts render; a null or missing ``sessionFileStream``
+        (review r1) renders the defaults instead of failing the template."""
+        from niuu.config import SessionFileStreamConfig
+
+        def render(*extra: str) -> SessionFileStreamConfig:
+            result = subprocess.run(
+                ["helm", "template", "test", str(CHART_DIR), *BIFROST_URL, *extra],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            documents = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+            configmap = next(
+                doc
+                for doc in documents
+                if doc.get("kind") == "ConfigMap"
+                and doc.get("metadata", {}).get("name") == "test-volundr"
+            )
+            config = yaml.safe_load(configmap["data"]["config.yaml"])
+            return SessionFileStreamConfig.model_validate(config["session_file_stream"])
+
+        defaults = (10.0, 60.0)
+        rendered = render()
+        assert (rendered.connect_timeout_seconds, rendered.read_timeout_seconds) == defaults
+        nulled = render("--set", "config.sessionFileStream=null")
+        assert (nulled.connect_timeout_seconds, nulled.read_timeout_seconds) == defaults
+        set_ = render("--set", "config.sessionFileStream.readTimeoutSeconds=90")
+        assert (set_.connect_timeout_seconds, set_.read_timeout_seconds) == (10.0, 90.0)
+
     def test_artifact_and_presented_file_sections_render_into_config(self):
         from volundr.config import ArtifactsConfig, HostIdentityConfig, PresentedFilesConfig
 
@@ -940,7 +974,8 @@ class TestConfigMapTemplate:
             )
             return yaml.safe_load(configmap["data"]["config.yaml"])
 
-        assert "notifications" not in render()
+        # Only the thumbnail renderer's workspace, on the writable /tmp volume.
+        assert render()["notifications"] == THUMBNAILS_ON_TMP
         sinks = '[{"name":"ops","adapter":"a.B","url":"https://x"}]'
         config = render(
             "--set-json",
@@ -964,6 +999,68 @@ class TestConfigMapTemplate:
         assert parsed.dispatcher.max_attempts == 5
         assert parsed.dispatcher.default_rate_limit is None
         assert parsed.sinks[0]["secret_kwargs_env"] == {"secret": "FORGE_OPS_WEBHOOK_SECRET"}
+
+    def test_the_thumbnail_renderer_works_on_the_writable_tmp_volume(self):
+        """LEX-3062 r1 (Codex P1): the root filesystem is read-only, so the renderer's
+        workspace must be on the /tmp scratch volume or Forge cannot start."""
+        from volundr.config import Settings
+
+        def render(*extra: str) -> list[dict]:
+            result = subprocess.run(
+                ["helm", "template", "test", str(CHART_DIR), *BIFROST_URL, *extra],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+
+        def config(documents: list[dict]) -> dict:
+            configmap = next(
+                doc
+                for doc in documents
+                if doc.get("kind") == "ConfigMap"
+                and doc.get("metadata", {}).get("name") == "test-volundr"
+            )
+            return yaml.safe_load(configmap["data"]["config.yaml"])
+
+        documents = render(*PRESENTED_FILES_ON)
+        thumbnails = Settings(
+            notifications=config(documents)["notifications"]
+        ).notifications.attachments.thumbnails
+        work_dir = thumbnails.kwargs["work_dir"]
+        assert work_dir == "/tmp/notification-thumbnails"
+        assert thumbnails.kwargs["chromium_sandbox"] is True  # the other defaults stay
+        deployment = next(
+            doc
+            for doc in documents
+            if doc.get("kind") == "Deployment"
+            and doc.get("metadata", {}).get("name") == "test-volundr"
+        )
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        assert container["securityContext"]["readOnlyRootFilesystem"] is True
+        mounts = {m["mountPath"]: m["name"] for m in container["volumeMounts"]}
+        assert work_dir.startswith("/tmp/") and mounts["/tmp"] == "scratch"
+        volumes = {v["name"]: v for v in deployment["spec"]["template"]["spec"]["volumes"]}
+        assert "emptyDir" in volumes["scratch"]
+
+        own = config(
+            render(
+                "--set-json",
+                'notifications={"attachments":{"thumbnails":{"kwargs":'
+                '{"work_dir":"/data/thumbs","chromium_path":"/opt/chrome"}}}}',
+            )
+        )
+        assert own["notifications"]["attachments"]["thumbnails"]["kwargs"] == {
+            "work_dir": "/data/thumbs",
+            "chromium_path": "/opt/chrome",
+        }
+        other = config(
+            render(
+                "--set-json",
+                'notifications={"attachments":{"thumbnails":{"adapter":"x.Renderer"}}}',
+            )
+        )
+        assert other["notifications"]["attachments"]["thumbnails"] == {"adapter": "x.Renderer"}
 
     def test_push_renders_with_the_sink_the_needs_input_push_needs(self):
         from volundr.config import Settings
@@ -998,7 +1095,7 @@ class TestConfigMapTemplate:
 
         off = config(render())
         assert off["push"]["enabled"] is False
-        assert "notifications" not in off
+        assert off["notifications"] == THUMBNAILS_ON_TMP
         assert Settings(push=off["push"]).push.adapter.endswith("LoggingNotificationChannel")
 
         documents = render(
@@ -1071,7 +1168,7 @@ class TestConfigMapTemplate:
         )
         config = yaml.safe_load(configmap["data"]["config.yaml"])
         # The gateway alerts for the needs-input moment itself: no push sink is added.
-        assert "notifications" not in config
+        assert config["notifications"] == THUMBNAILS_ON_TMP  # no needs-input sink
         push = Settings(push=config["push"]).push
         assert push.enabled and push.gateway.enabled
         # One registry: every token kind on this (the gateway's) node, tokens in the
@@ -2402,6 +2499,15 @@ class TestSessionCredentialsNeedNoSetup:
 GUEST_METADATA_ON = ("--set", "guestMetadata.enabled=true")
 
 
+#: The signed StandBy image link: open at the gateway on every install (its node checks the
+#: signature), pinned by test_standby_link_bypass.py.
+STANDBY_IMAGE_ROUTE = "/standby-image$"
+
+
+def _is_standby_image(match: dict) -> bool:
+    return match.get("safe_regex", {}).get("regex", "").endswith(STANDBY_IMAGE_ROUTE)
+
+
 def _gateway_http(config: dict) -> dict:
     return config["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0][
         "typed_config"
@@ -2434,7 +2540,7 @@ class TestGuestMetadataEndpoint:
         bypasses = [
             rule["match"]
             for rule in jwt_filter["typed_config"]["rules"]
-            if "safe_regex" in rule["match"]
+            if "safe_regex" in rule["match"] and not _is_standby_image(rule["match"])
         ]
         assert bypasses == [
             {
@@ -2460,6 +2566,7 @@ class TestGuestMetadataEndpoint:
             .get("envoy.filters.http.ext_authz", {})
             .get("disabled")
             and "safe_regex" in route["match"]
+            and not _is_standby_image(route["match"])
         ]
         assert [match["safe_regex"]["regex"] for match in skipped] == [
             "^/api/v1/internal/compute/metadata/credentials$"
@@ -2470,9 +2577,16 @@ class TestGuestMetadataEndpoint:
         from tests.test_charts.test_cedar_authz import envoy_config, render_cedar
 
         http = _gateway_http(envoy_config(render_cedar()))
-        assert "safe_regex" not in json.dumps(http["route_config"])
         jwt_filter = next(f for f in http["http_filters"] if f["name"].endswith("jwt_authn"))
-        assert "safe_regex" not in json.dumps(jwt_filter)
+        matches = [
+            entry["match"]
+            for entry in [
+                *http["route_config"]["virtual_hosts"][0]["routes"],
+                *jwt_filter["typed_config"]["rules"],
+            ]
+            if "safe_regex" in entry["match"]
+        ]
+        assert matches and all(_is_standby_image(match) for match in matches)
 
     def test_ssh_push_gets_the_token_role_without_the_gateway_bypass(self):
         docs = _rendered_documents(

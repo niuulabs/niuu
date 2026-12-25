@@ -34,7 +34,12 @@ from niuu.forge_mcp.models import ForgeApiError, ForgeMcpLimits
 from niuu.forge_mcp.tools import ForgeMcpToolbox
 from skuld.forge_mcp.forge_client import HttpForgeClient
 from skuld.forge_mcp.host import BrokerForgeMcpHost
-from skuld.forge_mcp.routes import DESCRIBE_TOOL_PATH, REQUEST_SECRET_TOOL_PATH
+from skuld.forge_mcp.routes import (
+    DESCRIBE_TOOL_PATH,
+    ICON_TOOL_PATH,
+    NOTIFY_TOOL_PATH,
+    REQUEST_SECRET_TOOL_PATH,
+)
 from skuld.forge_mcp.skill import (
     FORGE_NOTIFY_SKILL,
     materialize_claude_plugin,
@@ -46,12 +51,22 @@ from skuld.memory_mcp.gateway import (
     MemoryGatewayClient,
     MemoryGatewayError,
 )
+from skuld.open_url import OPEN_URL_PATH
 from skuld.session_runtime import SessionRuntime
-from skuld.transports.mcp_config import mcp_server_names, with_default_mcp_servers
+from skuld.transports.mcp_config import (
+    mcp_server_names,
+    mcp_servers_from_claude_config,
+    with_default_mcp_servers,
+    workspace_config_file,
+)
 from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
     FORGE_DESCRIBE_URL_ENV,
+    FORGE_ICON_URL_ENV,
+    FORGE_NOTIFY_TIMEOUT_ENV,
+    FORGE_NOTIFY_URL_ENV,
     FORGE_REQUEST_SECRET_URL_ENV,
+    OPEN_URL_URL_ENV,
     PRESENT_FILE_URL_ENV,
     SessionTools,
     capability_instructions,
@@ -176,14 +191,35 @@ class ForgeSessionMixin:
         return servers
 
     def _effective_mcp_servers(self) -> list[dict[str, Any]]:
-        """Configured servers plus the built-ins (a configured same-name entry wins)."""
-        configured = self._installed_mcp_servers
-        if configured is None:
-            configured = list(self._settings.mcp_servers)
+        """Configured servers plus the built-ins (a configured same-name entry wins).
+
+        ``claude_stream.mcp_config_file`` adds the servers of a Claude MCP config
+        file in the workspace (the voiceRunner launch spec's ``lexi_runner``).
+        With ``claude_stream.read_only_mcp_only`` or ``claude_stream.full_tools``
+        (the strict runner modes) the session runs those servers and the built-ins
+        only: node ``mcp_servers`` are left out, since every server must
+        connect and, with tool search off, loads all its schemas.
+        """
+        file_servers = self._mcp_config_file_servers()
+        stream = self._settings.claude_stream
+        if stream.read_only_mcp_only or stream.full_tools:
+            configured = file_servers
+        else:
+            installed = self._installed_mcp_servers
+            node = list(self._settings.mcp_servers) if installed is None else installed
+            configured = [*node, *file_servers]
         builtins = self._builtin_mcp_servers()
         if not builtins:
             return configured
         return with_default_mcp_servers(configured, builtins)
+
+    def _mcp_config_file_servers(self) -> list[dict[str, Any]]:
+        configured = self._settings.claude_stream.mcp_config_file.strip()
+        if not configured:
+            return []
+        return mcp_servers_from_claude_config(
+            workspace_config_file(Path(self.workspace_dir), configured)
+        )
 
     def _effective_mcp_server_names(self) -> list[str]:
         return mcp_server_names(self._effective_mcp_servers())
@@ -213,12 +249,16 @@ class ForgeSessionMixin:
             runtime_dir=runtime.root,
             env={
                 PRESENT_FILE_URL_ENV: f"{self._loopback_base_url()}/api/present-file",
+                OPEN_URL_URL_ENV: f"{self._loopback_base_url()}{OPEN_URL_PATH}",
                 BROKER_TOKEN_FILE_ENV: str(runtime.token_file),
-                # forge-describe and request-secret ride the Forge MCP loopback route, served
-                # only when enabled.
+                # forge-describe, forge-icon, forge-notify, present-file --notify and
+                # request-secret ride the Forge MCP loopback route, served only when enabled.
                 **(
                     {
                         FORGE_DESCRIBE_URL_ENV: f"{self._loopback_base_url()}{DESCRIBE_TOOL_PATH}",
+                        FORGE_ICON_URL_ENV: f"{self._loopback_base_url()}{ICON_TOOL_PATH}",
+                        FORGE_NOTIFY_URL_ENV: f"{self._loopback_base_url()}{NOTIFY_TOOL_PATH}",
+                        FORGE_NOTIFY_TIMEOUT_ENV: f"{cfg.broker_request_timeout_s:g}",
                         FORGE_REQUEST_SECRET_URL_ENV: (
                             f"{self._loopback_base_url()}{REQUEST_SECRET_TOOL_PATH}"
                         ),

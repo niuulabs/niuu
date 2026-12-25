@@ -24,11 +24,16 @@ from skuld.config import SkuldSettings
 from skuld.transports.session_tools import (
     BROKER_TOKEN_FILE_ENV,
     FORGE_DESCRIBE_URL_ENV,
+    FORGE_ICON_URL_ENV,
+    FORGE_NOTIFY_TIMEOUT_ENV,
+    FORGE_NOTIFY_URL_ENV,
     FORGE_REQUEST_SECRET_URL_ENV,
+    OPEN_URL_URL_ENV,
     PRESENT_FILE_URL_ENV,
     claude_cli_args,
 )
 from skuld.transports.tool_shims import ensure_codex_tool_shims
+from tests.test_skuld.test_grok_transport import _handshake
 from tests.test_skuld.workflow_support import MEMBER_MESH, MEMBER_STEPS, PERSONA
 
 ADAPTERS = {
@@ -97,19 +102,31 @@ class TestBrokerComposition:
         tools = kwargs["session_tools"]
         assert tools.env == {
             PRESENT_FILE_URL_ENV: "http://127.0.0.1:18765/api/present-file",
+            OPEN_URL_URL_ENV: "http://127.0.0.1:18765/api/open-url",
             BROKER_TOKEN_FILE_ENV: str(token_file),
             FORGE_DESCRIBE_URL_ENV: "http://127.0.0.1:18765/api/forge-mcp/tools/describe_session",
             FORGE_REQUEST_SECRET_URL_ENV: (
                 "http://127.0.0.1:18765/api/forge-mcp/tools/request_secret"
             ),
+            FORGE_ICON_URL_ENV: "http://127.0.0.1:18765/api/forge-mcp/tools/set_session_icon",
+            FORGE_NOTIFY_URL_ENV: "http://127.0.0.1:18765/api/forge-mcp/tools/notify",
+            FORGE_NOTIFY_TIMEOUT_ENV: "150",
         }
         # Secrets are asked for through the shim or tool, never in chat.
         assert "request-secret NAME" in tools.instructions
         assert "`request_secret`" in tools.instructions
+        # The one-line document notification is advertised with the notify text.
+        assert 'present-file <path> --notify "title"' in tools.instructions
+        assert "forge-notify --kind" in tools.instructions
         assert "notify" in tools.instructions and "present-file" in tools.instructions
+        assert "open-url <https-url>" in tools.instructions
         # Agents are told to keep their session description current, both ways.
         assert "forge-describe --short" in tools.instructions
         assert "`describe_session`" in tools.instructions
+        # ...and to register an icon once, never every turn.
+        assert "forge-icon <path>" in tools.instructions
+        assert "`set_session_icon`" in tools.instructions
+        assert "Never generate a new icon every turn" in tools.instructions
         # The agent owns the "done" signal now that Forge no longer notifies on turn end.
         assert "Forge sends nothing when a turn ends" in tools.instructions
         assert "reply ready" not in tools.instructions
@@ -127,6 +144,14 @@ class TestBrokerComposition:
         )
 
         assert hosted["args"] == plain["args"]
+
+    def test_the_secret_file_settings_reach_the_transport(self, tmp_path) -> None:
+        """LEX-3019: non-default values prove the kwargs are wired, not defaulted."""
+        kwargs = _broker(
+            tmp_path, tmux_bash_edit_diff=True, tmux_secret_file_guard=False
+        )._build_transport_kwargs()
+        assert kwargs["bash_edit_diff"] is True
+        assert kwargs["secret_file_guard"] is False
 
     def test_the_confirm_settle_reaches_the_transport(self, tmp_path) -> None:
         kwargs = _broker(tmp_path, effort_confirm_settle_s=2.5)._build_transport_kwargs()
@@ -165,6 +190,10 @@ class TestBrokerComposition:
         assert FORGE_DESCRIBE_URL_ENV not in kwargs["session_tools"].env
         assert FORGE_REQUEST_SECRET_URL_ENV not in kwargs["session_tools"].env
         assert "request-secret" not in kwargs["session_tools"].instructions
+        assert FORGE_ICON_URL_ENV not in kwargs["session_tools"].env
+        assert FORGE_NOTIFY_URL_ENV not in kwargs["session_tools"].env
+        assert "forge-notify" not in kwargs["session_tools"].instructions
+        assert "--notify" not in kwargs["session_tools"].instructions
         assert "forge-describe" not in kwargs["session_tools"].instructions
         assert broker._effective_mcp_server_names() == []
 
@@ -334,7 +363,7 @@ class TestCodex:
         overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
         assert f'mcp_servers.forge.command="{sys.executable}"' in overrides
         assert any(o.startswith("mcp_servers.forge.args=[") for o in overrides)
-        assert "mcp_servers.forge.tool_timeout_sec=120.0" in overrides
+        assert "mcp_servers.forge.tool_timeout_sec=180.0" in overrides
         # Unattended Codex (approval policy "never") refuses an MCP call that needs approval.
         assert 'mcp_servers.forge.default_tools_approval_mode="approve"' in overrides
         env = spawn.call_args.kwargs["env"]
@@ -381,7 +410,9 @@ class TestGrok:
         broker = _broker(tmp_path, "grok")
         transport = broker._create_transport()
         transport._mcp_capabilities = {"http": True, "sse": True}
-        transport._acp_send = AsyncMock(return_value={"sessionId": "g-1"})
+        transport._acp_send = AsyncMock(
+            return_value=json.loads(_handshake(transport._model)[2])["result"]
+        )
         await transport._acp_new_session()
         params = transport._acp_send.await_args.args[1]
         [forge] = params["mcpServers"]

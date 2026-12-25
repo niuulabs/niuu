@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -57,10 +58,15 @@ from volundr.domain.ports import (
     PodManager,
     PodStartResult,
     SessionCapacity,
+    SessionRepository,
 )
 from volundr.domain.services.compute_leases import ComputeLeaseService
 from volundr.domain.services.execution_catalog import ExecutionPlanResolver
-from volundr.domain.services.forge_session_launch import launch_id_of
+from volundr.domain.services.forge_session_launch import (
+    REVOKED_STATUSES,
+    credential_launch_of,
+    launch_id_of,
+)
 from volundr.domain.session_runtimes import (
     ReadinessState,
     RuntimeReadiness,
@@ -82,6 +88,22 @@ from volundr.domain.vm_runtime import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def launch_mark(session_id: UUID | None, launch_id: str | None) -> str:
+    """The non-secret marker of the launch a runtime was started for.
+
+    Stored beside the allocation for comparison only (never the launch id itself):
+    ``<session id>:<sha256 of the launch id>``, or ``<session id>:-`` for a start
+    given no launch (no session credential).
+    """
+    digest = "-" if launch_id is None else hashlib.sha256(launch_id.encode()).hexdigest()
+    return f"{session_id}:{digest}"
+
+
+def mark_belongs(mark: str | None, session_id: UUID | None) -> bool:
+    """Whether ``mark`` was recorded for this session's runtime (else: none known)."""
+    return mark is not None and mark.split(":", 1)[0] == str(session_id)
 
 
 class VmPodManager(PodManager):
@@ -167,6 +189,9 @@ class VmPodManager(PodManager):
         # Member id -> the launch its Skuld was started under in its unit, so a new launch
         # the unit did not start (a member started again by itself) is restarted in place.
         self._member_launches: dict[UUID, str] = {}
+        # The stored sessions (set_session_repository, at composition): the recovery of a
+        # launch decides from a session's current row, never from a caller's snapshot.
+        self._sessions: SessionRepository | None = None
 
     def _runtimes(self) -> tuple[VmRuntime, ...]:
         return (
@@ -176,12 +201,13 @@ class VmPodManager(PodManager):
 
     @property
     def delivers_forge_session_token(self) -> bool:
-        """Every configured runtime writes the launch credential into its guest."""
+        """Every configured runtime gets the launch credential into its guest.
+
+        The token is never part of a bootstrap: Forge writes it into the guest at each
+        start, or the guest fetches it (see :attr:`VmRuntime.delivers_forge_session_token`).
+        """
         runtimes = self._runtimes()
-        return bool(runtimes) and all(
-            isinstance(runtime, ForgeSessionVmRuntime) and runtime.delivers_forge_session_token
-            for runtime in runtimes
-        )
+        return bool(runtimes) and all(r.delivers_forge_session_token for r in runtimes)
 
     def configure_compute(
         self,
@@ -866,7 +892,7 @@ class VmPodManager(PodManager):
                         bootstrap,
                     )
                 bootstrap = await service.bootstrap_for(lease)
-                lease = await self._retry_failed_runtime(lease)
+                lease = await self._reopen_when_free(lease)
                 self._set_stage(
                     session.id,
                     "allocate",
@@ -955,9 +981,13 @@ class VmPodManager(PodManager):
                 )
             # Survives the timeout's cancellation of the wait, so the failure says why.
             wait: dict = {"count": 0, "reason": None}
+            # Non-secret: the launch this start is for, never persisted with the bootstrap.
+            launch_id = spec.forge_session.launch_id if spec.forge_session is not None else None
             try:
                 async with asyncio.timeout(self._provisioning_timeout):
-                    lease = await self._wait_and_start(service, session, lease, bootstrap, wait)
+                    lease = await self._wait_and_start(
+                        service, session, lease, bootstrap, wait, launch_id
+                    )
             except TimeoutError:
                 if wait["reason"] is None:
                     raise
@@ -1009,6 +1039,7 @@ class VmPodManager(PodManager):
         lease: SlotLease,
         bootstrap: MachineBootstrap,
         wait: dict,
+        launch_id: str | None = None,
     ) -> SlotLease:
         _, repository, _ = self._configured()
         while True:
@@ -1045,7 +1076,7 @@ class VmPodManager(PodManager):
                 and lease.machine.addresses
             ):
                 try:
-                    await self._start_runtime(lease.id, lease.binding.id, bootstrap)
+                    await self._start_runtime(lease.id, lease.binding.id, bootstrap, launch_id)
                     self._wait_reasons.pop(session.id, None)
                     return lease
                 except ComputeLeaseBusyError:
@@ -1105,8 +1136,29 @@ class VmPodManager(PodManager):
     def _runtime_not_ready(self, reason: str) -> str:
         return f"VM runtime did not become ready within {self._provisioning_timeout:g}s: {reason}"
 
+    async def _reopen_when_free(self, view: SlotLease) -> SlotLease:
+        """Reopen the runtime start, waiting out another operation on the allocation.
+
+        A status-driven recovery may hold the allocation's claim lock briefly (it
+        re-checks the binding under it). This start waits for it, within the
+        provisioning timeout, instead of failing as a startup error.
+        """
+        async with asyncio.timeout(self._provisioning_timeout):
+            while True:
+                try:
+                    return await self._retry_failed_runtime(view)
+                except ComputeLeaseBusyError:
+                    await asyncio.sleep(self._poll)
+
     async def _retry_failed_runtime(self, view: SlotLease) -> SlotLease:
-        """Re-open only a failed guest-runtime start on the same running machine."""
+        """Re-open the guest-runtime start for this start of the session.
+
+        A failed start on the same running machine is retried. Where the guest fetches
+        its credential, a runtime that a previous start completed is marked not started:
+        this start is a new launch, so until its own runtime start completes, an
+        interrupted start is recovered (``status``) instead of reporting the previous
+        launch's broker as running.
+        """
         service, repository, _ = self._configured()
         async with repository.operation(view.id):
             machine = await repository.get(view.id)
@@ -1115,7 +1167,11 @@ class VmPodManager(PodManager):
                 raise RuntimeError("VM claim disappeared before runtime retry")
             current = SlotLease(allocation=machine, binding=binding)
             if binding.state != SlotState.FAILED:
-                return current
+                runtime = await self._runtime_for_lease(current)
+                if not (binding.runtime_started and runtime.fetches_forge_session_token):
+                    return current
+                binding = await self._reopen_start(binding, repository)
+                return SlotLease(allocation=machine, binding=binding)
             if (
                 binding.error != "Runtime startup failed; inspect guest and stop session"
                 or machine.state not in {LeaseState.READY, LeaseState.IDLE}
@@ -1125,11 +1181,7 @@ class VmPodManager(PodManager):
                 or not await service.compatible(machine)
             ):
                 return current
-            timeout = (
-                (await self._pool_service.policy()).provisioning_timeout_seconds
-                if self._pool_service
-                else self._provisioning_timeout
-            )
+            timeout = await self._runtime_start_timeout()
             binding = binding.model_copy(
                 update={
                     "state": SlotState.STARTING,
@@ -1141,6 +1193,12 @@ class VmPodManager(PodManager):
             )
             await repository.save_slot(binding)
             return SlotLease(allocation=machine, binding=binding)
+
+    async def _runtime_start_timeout(self) -> float:
+        """The configured provisioning timeout a reopened runtime start gets."""
+        if self._pool_service:
+            return (await self._pool_service.policy()).provisioning_timeout_seconds
+        return self._provisioning_timeout
 
     async def _claim_warm(self, session: Session, spec: SessionSpec) -> SlotLease | None:
         if self._pool_service is None:
@@ -1337,7 +1395,11 @@ class VmPodManager(PodManager):
         return requested
 
     async def _start_runtime(
-        self, allocation_id: UUID, binding_id: UUID, bootstrap: MachineBootstrap
+        self,
+        allocation_id: UUID,
+        binding_id: UUID,
+        bootstrap: MachineBootstrap,
+        launch_id: str | None = None,
     ) -> None:
         service, repository, _ = self._configured()
         async with repository.operation(allocation_id):
@@ -1353,65 +1415,80 @@ class VmPodManager(PodManager):
             lease = SlotLease(allocation=machine, binding=binding)
             if bootstrap != await service.bootstrap_for(lease):
                 raise ComputeLeaseBusyError("Allocation was rebound before runtime startup")
-            runtime = await self._runtime_for_lease(lease)
-            try:
-                remaining = self._provisioning_timeout
-                # The deadline is the first start's: a slot that has served its session
-                # since (its machine restarted, say) has the whole timeout to start again.
-                if binding.state is SlotState.STARTING and binding.start_deadline is not None:
-                    remaining = (binding.start_deadline - datetime.now(UTC)).total_seconds()
-                session_id = binding.session_id
-                async with asyncio.timeout(max(0, remaining)):
-                    if lease.execution_plan is not None:
-                        self._set_stage(
-                            session_id, "host", "Preparing the host", StartupStageState.ACTIVE
-                        )
-                    machine = await self._ensure_host_prepared(machine, service, repository)
-                    lease = SlotLease(allocation=machine, binding=binding)
-                    if self._stage_pending(session_id, "guest"):
-                        # Retries keep the reason the last attempt gave.
-                        self._set_stage(
-                            session_id,
-                            "guest",
-                            "Waiting for the guest",
-                            StartupStageState.ACTIVE,
-                            "Connecting to the guest",
-                        )
-                    await runtime.prepare(lease, bootstrap)
+            await self._start_runtime_locked(lease, bootstrap, launch_id)
+
+    async def _start_runtime_locked(
+        self, lease: SlotLease, bootstrap: MachineBootstrap, launch_id: str | None
+    ) -> None:
+        """Start the guest runtime for ``launch_id``; the caller holds the claim lock."""
+        service, repository, _ = self._configured()
+        machine, binding = lease.allocation, lease.binding
+        runtime = await self._runtime_for_lease(lease)
+        try:
+            remaining = self._provisioning_timeout
+            # The deadline is the first start's: a slot that has served its session
+            # since (its machine restarted, say) has the whole timeout to start again.
+            if binding.state is SlotState.STARTING and binding.start_deadline is not None:
+                remaining = (binding.start_deadline - datetime.now(UTC)).total_seconds()
+            session_id = binding.session_id
+            async with asyncio.timeout(max(0, remaining)):
+                if lease.execution_plan is not None:
+                    self._set_stage(
+                        session_id, "host", "Preparing the host", StartupStageState.ACTIVE
+                    )
+                machine = await self._ensure_host_prepared(machine, service, repository)
+                lease = SlotLease(allocation=machine, binding=binding)
+                if self._stage_pending(session_id, "guest"):
+                    # Retries keep the reason the last attempt gave.
                     self._set_stage(
                         session_id,
                         "guest",
                         "Waiting for the guest",
-                        StartupStageState.DONE,
-                        "The guest answered",
-                    )
-                    if not isinstance(runtime, StartupReportingVmRuntime):
-                        self._runtime_step(session_id, "guest_start", "Starting the runtime")
-                    binding = binding.model_copy(update={"runtime_data_started": True})
-                    await repository.save_slot(binding)
-                    lease = SlotLease(allocation=machine, binding=binding)
-                    await runtime.start(lease, bootstrap)
-                    binding = binding.model_copy(update={"runtime_started": True})
-                    await repository.save_slot(binding)
-                    self._set_stage(
-                        session_id,
-                        "broker",
-                        "Waiting for the broker",
                         StartupStageState.ACTIVE,
+                        "Connecting to the guest",
                     )
-            except VmRuntimeUnavailableError:
-                raise
-            except Exception as error:
-                detail = (
-                    f"Runtime startup failed at stage {error.stage}; inspect guest and stop session"
-                    if isinstance(error, VmRuntimeStageError)
-                    else "Runtime startup failed; inspect guest and stop session"
+                await runtime.prepare(lease, bootstrap)
+                self._set_stage(
+                    session_id,
+                    "guest",
+                    "Waiting for the guest",
+                    StartupStageState.DONE,
+                    "The guest answered",
                 )
-                # A runtime failure fails this session's slot, not the machine.
-                await repository.save_slot(
-                    binding.model_copy(update={"state": SlotState.FAILED, "error": detail})
+                if not isinstance(runtime, StartupReportingVmRuntime):
+                    self._runtime_step(session_id, "guest_start", "Starting the runtime")
+                binding = binding.model_copy(update={"runtime_data_started": True})
+                await repository.save_slot(binding)
+                lease = SlotLease(allocation=machine, binding=binding)
+                launched = bootstrap
+                if runtime.fetches_forge_session_token:
+                    launched = runtime.for_forge_launch(lease, bootstrap, launch_id)
+                await runtime.start(lease, launched)
+                binding = binding.model_copy(update={"runtime_started": True})
+                await repository.save_slot(binding)
+                if runtime.fetches_forge_session_token:
+                    await repository.set_runtime_launch_mark(
+                        binding, launch_mark(session_id, launch_id)
+                    )
+                self._set_stage(
+                    session_id,
+                    "broker",
+                    "Waiting for the broker",
+                    StartupStageState.ACTIVE,
                 )
-                raise
+        except VmRuntimeUnavailableError:
+            raise
+        except Exception as error:
+            detail = (
+                f"Runtime startup failed at stage {error.stage}; inspect guest and stop session"
+                if isinstance(error, VmRuntimeStageError)
+                else "Runtime startup failed; inspect guest and stop session"
+            )
+            # A runtime failure fails this session's slot, not the machine.
+            await repository.save_slot(
+                binding.model_copy(update={"state": SlotState.FAILED, "error": detail})
+            )
+            raise
 
     async def _ensure_host_prepared(
         self,
@@ -1439,20 +1516,130 @@ class VmPodManager(PodManager):
         await repository.save(machine)
         return machine
 
+    def set_session_repository(self, repository: SessionRepository) -> None:
+        """The stored sessions, read when a runtime's launch must be recovered."""
+        self._sessions = repository
+
+    async def _stored_session(self, session_id: UUID) -> Session | None:
+        if self._sessions is None:
+            raise RuntimeError(
+                "VmPodManager needs the session repository (set_session_repository) "
+                "to recover a runtime for its session's current launch"
+            )
+        return await self._sessions.get(session_id)
+
+    async def _runs_current_launch(
+        self, binding: ComputeSlot, repository: ComputeLeaseRepository
+    ) -> bool:
+        """Whether a started runtime that fetches its credential runs the current launch.
+
+        A runtime started before launch markers existed (an upgrade of a live
+        Forge) has none: it counts as running the current launch, and a recovery
+        records the marker once without restarting anything. Otherwise the marker is
+        compared with the stored session's launch, never with a caller's snapshot,
+        which may predate a restart.
+        """
+        mark = await repository.runtime_launch_mark(binding.id)
+        if not mark_belongs(mark, binding.session_id):
+            self._schedule_launch_recovery(binding)
+            return True
+        stored = await self._stored_session(binding.session_id)
+        if stored is None:
+            return True
+        return mark == launch_mark(binding.session_id, self._recovery_launch(stored))
+
+    def _recovery_launch(self, session: Session) -> str | None:
+        """The launch a recovered start is for: the session's current one.
+
+        Only when the start recorded that this launch gets a credential
+        (``forge_mcp.launch_credential``): with session tokens off, no owner, or a
+        launch started by an earlier Forge, recovery passes none and calls nothing.
+        """
+        if not self.delivers_forge_session_token:
+            return None
+        return credential_launch_of(session.workload_config)
+
+    def _schedule_launch_recovery(self, binding: ComputeSlot) -> None:
+        key = (binding.allocation_id, binding.id)
+        if key not in self._recoveries:
+            self._recoveries[key] = asyncio.create_task(self._recover_launch(*key))
+
+    async def _recover_launch(self, allocation_id: UUID, binding_id: UUID) -> None:
+        """Bring a runtime that fetches its credential to the session's current launch.
+
+        Everything is re-checked with the claim lock held before anything starts: the
+        binding is still live, the launch is the stored session's current one (never a
+        caller's snapshot, never a superseded launch), and a runtime already running
+        that launch, or started before launch markers (it only gets its marker), is not
+        restarted. A start gets a fresh deadline: a long-running binding's has passed.
+        """
+        await self._recovering(
+            (allocation_id, binding_id), self._start_current_launch(allocation_id, binding_id)
+        )
+
+    async def _start_current_launch(self, allocation_id: UUID, binding_id: UUID) -> None:
+        service, repository, _ = self._configured()
+        async with repository.operation(allocation_id):
+            machine = await repository.get(allocation_id)
+            binding = await repository.get_slot(binding_id)
+            if (
+                machine is None
+                or binding is None
+                or binding.stop_requested
+                or machine.state not in {LeaseState.READY, LeaseState.IDLE}
+                or binding.state not in {SlotState.STARTING, SlotState.BUSY}
+            ):
+                return
+            stored = await self._stored_session(binding.session_id)
+            if stored is None or stored.status in REVOKED_STATUSES:
+                return
+            launch_id = self._recovery_launch(stored)
+            if binding.runtime_started:
+                wanted = launch_mark(binding.session_id, launch_id)
+                mark = await repository.runtime_launch_mark(binding.id)
+                if not mark_belongs(mark, binding.session_id):
+                    await repository.set_runtime_launch_mark(binding, wanted)
+                    return
+                if mark == wanted:
+                    return
+            binding = await self._reopen_start(binding, repository)
+            lease = SlotLease(allocation=machine, binding=binding)
+            bootstrap = await service.bootstrap_for(lease)
+            await self._start_runtime_locked(lease, bootstrap, launch_id)
+
+    async def _reopen_start(
+        self, binding: ComputeSlot, repository: ComputeLeaseRepository
+    ) -> ComputeSlot:
+        """Record that ``binding``'s runtime is to start again, with a fresh deadline."""
+        timeout = await self._runtime_start_timeout()
+        binding = binding.model_copy(
+            update={
+                "runtime_started": False,
+                "start_deadline": datetime.now(UTC) + timedelta(seconds=timeout),
+            }
+        )
+        await repository.save_slot(binding)
+        return binding
+
     async def _recover_runtime(
         self, allocation_id: UUID, binding_id: UUID, bootstrap: MachineBootstrap
     ) -> None:
+        await self._recovering(
+            (allocation_id, binding_id), self._start_runtime(allocation_id, binding_id, bootstrap)
+        )
+
+    async def _recovering(self, key: tuple[UUID, UUID], start: Awaitable[None]) -> None:
         try:
-            await self._start_runtime(allocation_id, binding_id, bootstrap)
+            await start
         except (VmRuntimeUnavailableError, ComputeLeaseBusyError):
             # Booting/busy claims are retried by the next reconciliation.
             return
         except Exception:
-            # _start_runtime persists failure while holding the claim lock.
+            # _start_runtime_locked persists failure while holding the claim lock.
             # Do not log exception data, which may include adapter credentials.
-            logger.error("VM runtime recovery failed for allocation %s", allocation_id)
+            logger.error("VM runtime recovery failed for allocation %s", key[0])
         finally:
-            self._recoveries.pop((allocation_id, binding_id), None)
+            self._recoveries.pop(key, None)
 
     async def session_proxy_target(self, session: Session) -> SessionProxyTarget | None:
         service, repository, _ = self._configured()
@@ -1524,6 +1711,17 @@ class VmPodManager(PodManager):
             return SessionStatus.PROVISIONING
         bootstrap = await service.bootstrap_for(lease)
         runtime = await self._runtime_for_lease(lease)
+        if runtime.fetches_forge_session_token and not (
+            binding.runtime_started and await self._runs_current_launch(binding, repository)
+        ):
+            # A controller can die after allocation or any guest startup step, including
+            # after a restart recorded its new launch but before that launch's runtime
+            # start (the runtime still runs the previous launch, whose credential the
+            # restart revoked). The recovery decides under the claim lock, from the
+            # stored session; start is idempotent and never restores over an
+            # initialized allocation.
+            self._schedule_launch_recovery(binding)
+            return SessionStatus.PROVISIONING
         ready = binding.runtime_started and await runtime.ready(lease, bootstrap)
         if binding.runtime_started and not ready:
             if binding.stop_requested or not await runtime.launch_lost(lease, bootstrap):
@@ -1537,6 +1735,10 @@ class VmPodManager(PodManager):
             # A controller can die after allocation or any guest startup step.
             # Replay the persisted bootstrap under the same claim lock; start is
             # idempotent and never restores over an initialized allocation.
+            if runtime.fetches_forge_session_token:
+                # Its guest fetches the credential of the launch the replay names.
+                self._schedule_launch_recovery(binding)
+                return SessionStatus.PROVISIONING
             key = (machine.id, binding.id)
             if key not in self._recoveries:
                 self._recoveries[key] = asyncio.create_task(

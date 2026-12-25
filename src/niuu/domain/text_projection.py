@@ -13,6 +13,7 @@ from collections import defaultdict
 from typing import Any
 
 from niuu.domain.conversation_timeline import timeline
+from niuu.domain.presented_placement import has_presented_placement, is_presented_fragment
 from niuu.domain.transcript_reducer import Frame, reduce_frames
 
 REPAIR_KIND = "conversation.projection"
@@ -48,12 +49,18 @@ def projection_revision(turns: list[dict]) -> str:
             json.dumps(repairs, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()[:24]
     timed = any(
-        timeline(turn.get("metadata")) is not None
+        (timeline(turn.get("metadata")) is not None and not is_presented_fragment(turn))
         or any(timeline(part) is not None for part in turn.get("parts", []))
         for turn in turns
         if isinstance(turn, dict)
     )
-    return f"text-items-{SCHEMA}:{suffix}" + (";timeline-1" if timed else "")
+    # Placing present-file cards (LEX-2929) reorders rows a client may have cached, so
+    # it is a projection of its own. The live stamp on a card's open-turn rows is not.
+    return (
+        f"text-items-{SCHEMA}:{suffix}"
+        + (";timeline-1" if timed else "")
+        + (";presented-1" if has_presented_placement(turns) else "")
+    )
 
 
 def is_legacy_text_turn(turn: dict) -> bool:

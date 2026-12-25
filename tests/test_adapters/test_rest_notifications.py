@@ -343,7 +343,10 @@ class TestStructuredQuestions:
         assert retry.json() == created.json()
         [session_notice] = client.get(url, headers=headers()).json()
         [feed_notice] = client.get(f"{PREFIX}/notifications", headers=headers()).json()["items"]
-        assert session_notice == feed_notice == created.json()
+        # The submit adds the sender's per-attachment receipts to the item (LEX-3057).
+        submitted = {k: v for k, v in created.json().items() if k != "attachment_receipts"}
+        assert created.json()["attachment_receipts"] == []
+        assert session_notice == feed_notice == submitted
         assert feed_notice["question"] is True
         assert feed_notice["ask"] == (ask if structured else None)
         assert len(store.notifications) == 1

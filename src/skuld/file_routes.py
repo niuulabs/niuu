@@ -1,8 +1,10 @@
 """Workspace file-management and git-diff HTTP routes for Skuld."""
 
 import asyncio
+import contextlib
 import logging
 import os
+import secrets
 import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -13,6 +15,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, UploadFil
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from skuld.host_path_links import in_secret_store
 from skuld.path_security import UnsafePathError, resolve_contained_path
 from skuld.session_artifacts import _resolve_git_workspace_root
 
@@ -36,6 +39,73 @@ class _BrokerProxy:
 
 
 broker = _BrokerProxy()
+
+
+#: Seeded in a secret store (``.lexi/secrets/``) before a file is uploaded into it, as
+#: ``.gitignore`` (git never stages its files) and ``.ignore`` (ripgrep, Claude's Grep,
+#: skips them inside or outside a git repository). LEX-3019.
+SECRET_STORE_IGNORE = (
+    "# Seeded by Forge (LEX-3019): secret files stay out of git and searches.\n*\n"
+)
+SECRET_STORE_IGNORE_FILES = (".gitignore", ".ignore")
+
+
+def _seed_one(store: Path, name: str) -> None:
+    """Publish *name* in *store* whole or not at all.
+
+    The text is written to a fresh temp name (``O_EXCL|O_NOFOLLOW``) and then linked into
+    place, so a failed write never leaves a partial ignore file that reads as seeded. An
+    existing file is left alone (a user's own, or a symlink, which is never followed)
+    unless it is a regular file holding a strict prefix of the seed: an earlier write that
+    failed part-way, which is replaced.
+    """
+    target = store / name
+    partial = False
+    if os.path.lexists(target):
+        if target.is_symlink() or not target.is_file():
+            return
+        current = target.read_bytes()
+        seed = SECRET_STORE_IGNORE.encode("utf-8")
+        if current == seed or not seed.startswith(current):
+            return
+        partial = True
+    temp = store / f"{name}.seed-{secrets.token_hex(8)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(temp, flags, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(SECRET_STORE_IGNORE)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if partial:
+            os.replace(temp, target)
+            return
+        try:
+            os.link(temp, target, follow_symlinks=False)
+        except FileExistsError:
+            pass
+    except OSError as exc:
+        raise HTTPException(
+            500, f"Cannot seed {name} in the secret store {store.name}: {exc.strerror}"
+        ) from exc
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp)
+
+
+def _seed_secret_store_ignores(destination: Path, base: Path) -> None:
+    """Create the ignore files in the secret store that will hold *destination*.
+
+    Called before the upload's bytes are written; any failure refuses the upload (500)
+    before anything is written.
+    """
+    for directory in reversed(destination.relative_to(base).parents):
+        store = base / directory
+        if not directory.parts or not in_secret_store(store):
+            continue
+        for name in SECRET_STORE_IGNORE_FILES:
+            _seed_one(store, name)
+        return
 
 
 # --- Workspace File Listing API ---
@@ -216,6 +286,7 @@ async def upload_files(
                 413,
                 f"File {safe_name} exceeds maximum upload size ({max_size} bytes)",
             )
+        _seed_secret_store_ignores(safe_destination, Path(canonical_base))
         with safe_destination.open("wb") as destination_file:
             destination_file.write(content)
         stat = safe_destination.stat()
@@ -274,6 +345,7 @@ async def upload_file_raw(
     parent = Path(checked_parent)
     parent.mkdir(parents=True, exist_ok=True)
 
+    _seed_secret_store_ignores(target, Path(canonical_base))
     with target.open("wb") as target_file:
         target_file.write(body)
 

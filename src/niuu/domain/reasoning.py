@@ -8,6 +8,10 @@ Unknown models have no assumed effort support.
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 CODEX_EFFORTS = (*CLAUDE_EFFORTS, "ultra")
 MUSE_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "ultra")
+AGY_BASE_EFFORTS = ("low", "medium", "high")
+AGY_NEON_EFFORTS = (*AGY_BASE_EFFORTS, "xhigh")
+#: Models the Antigravity CLI serves (agy 1.5.16 `agy models`, without the effort suffix).
+AGY_MODELS = ("gemini-4-neon", "gemini-4-hydrogen", "gemini-4-argon", "gemini-3.8-flash")
 
 MODEL_EFFORTS: dict[str, tuple[str, ...]] = {
     "claude-fable-5-2": CLAUDE_EFFORTS,
@@ -36,13 +40,15 @@ MODEL_EFFORTS: dict[str, tuple[str, ...]] = {
     "grok-4.7": ("low", "medium", "high", "xhigh"),
     "grok-4.6": ("low", "medium", "high", "xhigh"),
     "grok-4.5": ("low", "medium", "high"),
-    # Effort levels `agy models` (Antigravity CLI 1.5.23) lists for each Gemini 4 model.
-    "gemini-4-neon": ("low", "medium", "high", "xhigh"),
-    "gemini-4-carbon": ("low", "medium", "high"),
-    "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
     "muse-spark-1.3": MUSE_EFFORTS,
     "muse-spark-1.2": MUSE_EFFORTS,
     "muse-spark-1.3-contributor": MUSE_EFFORTS,
+    # Antigravity CLI (agy 1.5.15 to 1.5.23 `agy models`): each id is `<model>-<effort>`.
+    "gemini-4-neon": AGY_NEON_EFFORTS,
+    "gemini-4-carbon": AGY_BASE_EFFORTS,
+    "gemini-4-hydrogen": AGY_NEON_EFFORTS,
+    "gemini-4-argon": AGY_BASE_EFFORTS,
+    "gemini-3.8-flash": AGY_BASE_EFFORTS,
     "openai-codex/gpt-6-astra": ("minimal", "low", "medium", "high", "xhigh", "max"),
     "openai-codex/gpt-5.6-sol": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
 }
@@ -52,6 +58,11 @@ MODEL_EFFORTS: dict[str, tuple[str, ...]] = {
 # Claude Fable 5.2 defaults to high (LEX-2021).
 MODEL_DEFAULT_EFFORTS: dict[str, str] = {
     "claude-fable-5-2": "high",
+    # agy signs a Google AI Pro account in at high (its status line, 24 Nov 2026).
+    "gemini-4-neon": "high",
+    "gemini-4-hydrogen": "high",
+    "gemini-4-argon": "high",
+    "gemini-3.8-flash": "high",
 }
 
 

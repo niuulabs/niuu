@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import json
 
 import pytest
 from pydantic import ValidationError
@@ -11,26 +12,33 @@ from niuu.adapters.outbound.http_auth import (
     NoAuthHeaderAdapter,
     WorkloadIdentityBearerTokenAuthAdapter,
 )
-from niuu.domain.notifications import NotificationKind, NotificationSeverity
+from niuu.domain.notifications import NotificationKind, NotificationSeverity, NotificationSource
 from tests.helpers.apns_keys import generate_rsa_pem, write_p8
-from tests.support.push_fakes import Clock, FakeDeviceRepository
+from tests.support.push_fakes import Clock, FakeDeviceRepository, guild_notification
 from volundr.adapters.outbound.apns_client import ApnsClient, ApnsConfigurationError
 from volundr.adapters.outbound.http_guild_feed import HttpGuildFeed
+from volundr.adapters.outbound.json_agent_directory import JsonAgentDirectory
 from volundr.adapters.outbound.postgres_push_gateway import PostgresPushDeliveryRepository
 from volundr.config import (
     ApnsConfig,
     PushAlertsConfig,
     PushGatewayConfig,
+    PushLiveActivityConfig,
     PushNotificationConfig,
+    PushStandbyConfig,
     Settings,
 )
+from volundr.domain.push_ports import AgentDirectory
 from volundr.domain.services.push_gateway import PushGateway
+from volundr.domain.standby import AgentIdentity
 from volundr.push_composition import (
+    create_agent_directory,
     create_apns_client,
     create_push_gateway,
     create_reader_auth,
     push_gateway_settings,
     read_reader_token,
+    standby_settings,
 )
 
 LOGGING = "volundr.adapters.outbound.push_channels.LoggingNotificationChannel"
@@ -80,6 +88,14 @@ class TestDefaults:
         assert gateway.alerts.rate_limit.max_count == 30
         assert gateway.alerts.rate_limit.window_seconds == 3600
         assert gateway.alerts.quiet_hours is None
+        # LEX-3067 (design §8): passive at ½, 1 sounding alert per stream per 30 min,
+        # a 20 s speak hold.
+        assert gateway.alerts.rate_passive_weight == 0.5
+        assert (gateway.alerts.stream_cap.max_count, gateway.alerts.stream_cap.window_seconds) == (
+            1,
+            1800,
+        )
+        assert gateway.alerts.speak_hold_seconds == 20.0
         assert gateway.alerts.category == "FORGE_ACTIVITY"
         assert gateway.alerts.deep_link_base == "lexichat://activity"
         assert gateway.live_activity.stale_seconds == 28800
@@ -128,6 +144,23 @@ class TestValidation:
     def test_the_gateway_replaces_the_per_node_channel(self, tmp_path, extra):
         with pytest.raises(ValidationError, match="which the gateway replaces"):
             PushNotificationConfig(**push_config(write_p8(tmp_path)), **extra)
+
+    def test_the_speak_hold_must_end_before_the_stale_cut_off(self):
+        with pytest.raises(ValueError, match="speak_hold_seconds must be below max_age_seconds"):
+            PushAlertsConfig(speak_hold_seconds=900, max_age_seconds=900)
+        assert PushAlertsConfig(stream_cap=None, speak_hold_seconds=0).stream_cap is None
+
+    @pytest.mark.parametrize(("max_age", "hold"), [(39, 19.5), (20, 10.0), (5, 2.5)])
+    def test_an_unset_hold_fits_any_max_age(self, max_age, hold):
+        # LEX-3067 r2 (L6): a config written before the knob still starts.
+        assert PushAlertsConfig(max_age_seconds=max_age).speak_hold_seconds == hold
+        loaded = PushAlertsConfig.model_validate({"max_age_seconds": max_age})
+        assert loaded.speak_hold_seconds == hold
+
+    def test_a_hold_set_explicitly_is_still_checked(self):
+        with pytest.raises(ValueError, match="speak_hold_seconds must be below max_age_seconds"):
+            PushAlertsConfig.model_validate({"max_age_seconds": 10, "speak_hold_seconds": 20})
+        assert PushAlertsConfig(max_age_seconds=10, speak_hold_seconds=0).speak_hold_seconds == 0
 
     def test_backoff_order(self):
         with pytest.raises(ValidationError, match="backoff_base_seconds must not exceed"):
@@ -213,6 +246,9 @@ class TestComposition:
         assert settings.alerts.low_priority_kinds == frozenset({"info"})
         assert settings.alerts.attention_kinds == frozenset({"error"})
         assert settings.alerts.rate_limit.max_count == 30
+        assert settings.alerts.rate_passive_weight == 0.5
+        assert settings.alerts.stream_cap.max_count == 1
+        assert settings.alerts.speak_hold_seconds == 20.0
         assert settings.live_activity.priority == 5
         assert settings.live_activity.start_enabled is True
         assert settings.live_activity.start_min_interval_seconds == 60
@@ -362,3 +398,252 @@ class TestReaderAuth:
         push = PushNotificationConfig(**push_config(write_p8(tmp_path)))
         with pytest.raises(ValueError, match="every token kind"):
             create_push_gateway(push, object(), object(), instance_id=INSTANCE)  # type: ignore[arg-type]
+
+
+JSON_ADAPTER = "volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory"
+
+
+class TestStandby:
+    """LEX-3052: ``push.gateway.live_activity.standby``."""
+
+    def test_off_by_default_with_an_empty_allowlist(self):
+        standby = PushGatewayConfig().live_activity.standby
+        assert standby.enabled is False and standby.projects == []
+        assert standby.discreet is False and standby.images is True
+        assert standby.dwell_seconds == 30.0 and standby.cycle_slides == 12
+        assert standby.priority == 5 and standby.heartbeat_seconds == 600.0
+        assert standby.stale_seconds == 1200
+        assert standby.sources == [NotificationSource.AGENT]
+        assert set(standby.kinds) == set(NotificationKind)
+        assert standby.exclude_words == [
+            "private",
+            "personal",
+            "health",
+            "family",
+            "voice",
+            "call",
+        ]
+        assert standby.exclude_session_patterns == ["*voice-runner*", "*voice-call*"]
+        assert standby.agent_directory == {}
+
+    def test_settings_mapping(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                public_api_url="http://thor:8080",
+                live_activity={
+                    "standby": {
+                        "enabled": True,
+                        "projects": [" p-1 ", ""],
+                        "exclude_words": ["Private"],
+                        "exclude_agents": [" Mail "],
+                        "discreet": True,
+                        "dwell_seconds": 20,
+                    }
+                },
+            )
+        )
+        standby = push_gateway_settings(push, instance_id=INSTANCE).live_activity.standby
+        assert standby.enabled and standby.discreet and standby.dwell_seconds == 20
+        assert standby.policy.projects == frozenset({"p-1"})
+        assert standby.policy.exclude_words == frozenset({"private"})
+        assert standby.policy.exclude_agents == frozenset({"mail"})
+        assert standby.policy.sources == frozenset({"agent"})
+
+    def test_images_need_alerts_and_the_public_origin(self, tmp_path):
+        for gateway in (
+            {"live_activity": {"standby": {"enabled": True}}},
+            {
+                "public_api_url": "http://thor:8080",
+                "alerts": {"enabled": False},
+                "live_activity": {"standby": {"enabled": True}},
+            },
+        ):
+            with pytest.raises(ValidationError, match="standby.images needs"):
+                PushNotificationConfig(**push_config(write_p8(tmp_path), **gateway))
+        for standby in ({"enabled": True, "images": False}, {"enabled": True, "discreet": True}):
+            PushNotificationConfig(
+                **push_config(write_p8(tmp_path), live_activity={"standby": standby})
+            )
+
+    def test_the_show_needs_the_live_activity(self, tmp_path):
+        with pytest.raises(ValidationError, match="needs push.gateway.live_activity.enabled"):
+            PushNotificationConfig(
+                **push_config(
+                    write_p8(tmp_path),
+                    live_activity={"enabled": False, "standby": {"enabled": True, "images": False}},
+                )
+            )
+
+    def test_empty_exclude_words_are_refused(self):
+        with pytest.raises(ValidationError, match="empty words"):
+            PushStandbyConfig(exclude_words=["private", " "])
+
+    async def test_the_agent_registry_is_read_at_startup(self, tmp_path):
+        registry = tmp_path / "agents.json"
+        registry.write_text(
+            json.dumps({"agents": [{"handle": "steve", "displayName": "Steve", "session": "lc"}]})
+        )
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={
+                    "standby": {
+                        "enabled": True,
+                        "images": False,
+                        "agent_directory": {"adapter": JSON_ADAPTER, "path": str(registry)},
+                    }
+                },
+            )
+        )
+        gateway = create_push_gateway(
+            push, object(), FakeDeviceRepository(Clock()), instance_id=INSTANCE
+        )
+        assert isinstance(gateway._agents, JsonAgentDirectory)
+        assert gateway._agents.lookup("lc").display_name == "Steve"
+        await gateway.stop()
+
+    async def test_no_registry_without_a_path_or_with_the_show_off(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={
+                    "standby": {
+                        "enabled": False,
+                        "agent_directory": {"adapter": JSON_ADAPTER, "path": "/nope.json"},
+                    }
+                },
+            )
+        )
+        gateway = create_push_gateway(
+            push, object(), FakeDeviceRepository(Clock()), instance_id=INSTANCE
+        )
+        assert gateway._agents is None
+        await gateway.stop()
+
+    def test_an_unreadable_registry_is_fatal(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={
+                    "standby": {
+                        "enabled": True,
+                        "images": False,
+                        "agent_directory": {
+                            "adapter": JSON_ADAPTER,
+                            "path": str(tmp_path / "missing.json"),
+                        },
+                    }
+                },
+            )
+        )
+        with pytest.raises(ValueError, match="agent registry .* cannot be read"):
+            create_push_gateway(push, object(), FakeDeviceRepository(Clock()), instance_id=INSTANCE)
+
+
+class TestStandbyReviewRound1:
+    """LEX-3052 r1: the registry is a dynamic adapter, and the guard rails hold."""
+
+    def test_the_registry_adapter_is_any_agent_directory_class(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={
+                    "standby": {
+                        "enabled": True,
+                        "images": False,
+                        "agent_directory": {
+                            "adapter": "tests.test_push_composition.StaticAgents",
+                            "names": {"lc": "Steve"},
+                        },
+                    }
+                },
+            )
+        )
+        agents = create_agent_directory(push.gateway)
+        assert isinstance(agents, StaticAgents)
+        assert agents.lookup("lc").display_name == "Steve"
+
+    def test_an_adapter_that_is_no_agent_directory_is_refused(self):
+        standby = PushStandbyConfig(
+            enabled=True, images=False, agent_directory={"adapter": "pathlib.Path"}
+        )
+        gateway = PushGatewayConfig(live_activity=PushLiveActivityConfig(standby=standby))
+        with pytest.raises(ValueError, match="standby.agent_directory.adapter .* is not an"):
+            create_agent_directory(gateway)
+
+    def test_a_registry_without_an_adapter_is_refused(self):
+        with pytest.raises(ValidationError, match="needs 'adapter'"):
+            PushStandbyConfig(agent_directory={"path": "/x.json"})
+
+    @pytest.mark.parametrize(
+        ("values", "message"),
+        [
+            ({"dwell_seconds": 9}, "greater than or equal to 10"),
+            ({"priority": 10}, "Input should be 1 or 5"),
+            ({"heartbeat_seconds": 1200, "stale_seconds": 1200}, "shorter than"),
+        ],
+    )
+    def test_the_guard_rails_refuse_a_bad_config(self, values, message):
+        with pytest.raises(ValidationError, match=message):
+            PushStandbyConfig(**values)
+
+    def test_voice_and_call_sessions_never_show_by_default(self):
+        policy = standby_settings(PushStandbyConfig(enabled=True, projects=["p"])).policy
+        for name in ("grok-voice-test", "call-notes", "Voice-Memo"):
+            notification = guild_notification(
+                "n", session_name=name, session_id="s", project_id="p"
+            )
+            assert policy.hidden_reason(notification, None) is not None, name
+        notification = guild_notification(
+            "n", session_name="recall-index", session_id="s", project_id="p"
+        )
+        assert policy.hidden_reason(notification, None) is None
+
+
+class StaticAgents(AgentDirectory):
+    """Another AgentDirectory, built from config kwargs alone."""
+
+    def __init__(self, names: dict[str, str]) -> None:
+        self._agents = {
+            session: AgentIdentity(agent_id=name.lower(), display_name=name, session=session)
+            for session, name in names.items()
+        }
+
+    def agents(self, session_name: str) -> tuple[AgentIdentity, ...]:
+        agent = self._agents.get(session_name)
+        return (agent,) if agent else ()
+
+    def health(self) -> dict[str, object]:
+        return {}
+
+
+class TestStandbyReviewRound2:
+    """LEX-3052 r2 item 9: the link margin is configured and leaves the link a window."""
+
+    def test_the_margin_reaches_the_gateway(self, tmp_path):
+        push = PushNotificationConfig(
+            **push_config(
+                write_p8(tmp_path),
+                live_activity={
+                    "standby": {
+                        "enabled": True,
+                        "images": False,
+                        "thumbnail_link_margin_seconds": 180,
+                    }
+                },
+            )
+        )
+        standby = push_gateway_settings(push, instance_id=INSTANCE).live_activity.standby
+        assert standby.thumbnail_link_margin_seconds == 180
+
+    @pytest.mark.parametrize("margin", [10, 300])
+    def test_a_margin_out_of_its_window_is_refused(self, margin):
+        with pytest.raises(ValidationError, match="thumbnail_link_margin_seconds"):
+            PushStandbyConfig(thumbnail_link_margin_seconds=margin)
+
+    def test_a_link_shorter_than_the_margin_window_is_refused(self):
+        from volundr.config import NotificationImagesConfig
+
+        with pytest.raises(ValidationError, match="standby_link_ttl_seconds"):
+            NotificationImagesConfig(standby_link_ttl_seconds=120)

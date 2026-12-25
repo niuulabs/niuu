@@ -100,7 +100,14 @@ from volundr.domain.models import (  # noqa: F401
 )
 from volundr.domain.projects import SessionCoordination
 from volundr.domain.push import PushTokenKind
+from volundr.domain.session_bookmarks import (
+    BookmarkCursor,
+    BookmarkTarget,
+    SessionBookmark,
+    SessionBookmarkListing,
+)
 from volundr.domain.session_changes import SessionChanges
+from volundr.domain.session_icons import SessionIconImages
 from volundr.domain.session_participants import (
     ParticipantCandidate,
     ParticipantRole,
@@ -197,8 +204,13 @@ class SessionRepository(ABC):
         tenants, oldest first. Callers scope the result to the caller they answer."""
 
     @abstractmethod
-    async def update(self, session: Session) -> Session:
-        """Update an existing session."""
+    async def update(self, session: Session, *, opens_launch: bool = False) -> Session:
+        """Update an existing session.
+
+        ``workload_config.forge_mcp`` (grants and launch, managed independently) is
+        written only when ``opens_launch`` is true, by a start recording its new
+        launch. Every other update keeps the stored block, whatever the snapshot holds.
+        """
 
     @abstractmethod
     async def attach_to_unit(
@@ -240,6 +252,21 @@ class SessionRepository(ABC):
         when its stored value actually changes. Returns the stored session, or
         ``None`` when it no longer exists. Ordinary updates never write these columns.
         """
+
+    @abstractmethod
+    async def set_icon(
+        self, session_id: UUID, icon: SessionIconImages | None, now: datetime
+    ) -> Session | None:
+        """Store (or, with ``None``, remove) the session's icon renditions.
+
+        ``icon_etag`` follows in the same transaction; ``updated_at`` moves to ``now``
+        only when the stored etag changes. Returns the stored session, or ``None`` when
+        it no longer exists. Ordinary updates never write ``icon_etag``.
+        """
+
+    @abstractmethod
+    async def get_icon(self, session_id: UUID, size: int) -> tuple[str, bytes] | None:
+        """The stored ``(etag, png)`` of one rendition, or ``None`` when there is no icon."""
 
     @abstractmethod
     async def update_forge_mcp_grants(
@@ -824,6 +851,16 @@ class PodManager(ABC):
         this pod manager does not declare what its sessions run in.
         """
         return ()
+
+    @property
+    def carries_claude_stream(self) -> bool:
+        """Whether ``start`` hands the broker its ``claudeStream`` values.
+
+        The voiceRunner launch spec (LEX-3002) restricts Claude through them
+        (read-only, MCP-only, the allowlist). A manager that drops them would
+        launch an unrestricted agent, so Forge refuses voiceRunner on it.
+        """
+        return False
 
     @property
     def delivers_forge_session_token(self) -> bool:
@@ -1569,6 +1606,44 @@ class SessionEventRepository(ABC):
     @abstractmethod
     async def delete_by_session(self, session_id: UUID) -> int:
         """Delete all events for a session. Returns count deleted."""
+
+
+class SessionBookmarkRepository(ABC):
+    """One reader's bookmarks on session messages (LEX-3516); a session's go with it."""
+
+    @abstractmethod
+    async def add(
+        self, session_id: UUID, user_id: str, target: BookmarkTarget
+    ) -> tuple[SessionBookmark, bool]:
+        """Bookmark a message; an existing bookmark is kept unchanged.
+
+        ``seq`` is read from the session's durable log: the first ``conversation.turn``
+        row whose turn id is ``target.source_turn_id`` (none while the log has no such
+        row; a repeat, or a list, fills it once it has). Returns the stored bookmark and
+        whether this call created it.
+
+        Raises:
+            BookmarkSessionGoneError: the session was deleted meanwhile.
+            BookmarkChangedError: the bookmark was removed while it was being added.
+        """
+
+    @abstractmethod
+    async def remove(self, session_id: UUID, user_id: str, turn_id: str) -> bool:
+        """Remove a bookmark; returns whether one existed."""
+
+    @abstractmethod
+    async def list_for_session(self, session_id: UUID, user_id: str) -> list[SessionBookmark]:
+        """This reader's bookmarks in one session, newest first."""
+
+    @abstractmethod
+    async def list_for_user(
+        self, user_id: str, *, before: BookmarkCursor | None, limit: int | None
+    ) -> list[SessionBookmarkListing]:
+        """This reader's bookmarks across the instance, newest first by (created_at, id).
+
+        ``before`` keeps only bookmarks strictly older than that position; ``limit``
+        bounds the batch (``None`` returns every remaining bookmark).
+        """
 
 
 class SessionEventLogRepository(ABC):

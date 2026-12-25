@@ -1,5 +1,8 @@
 """Tests for configuration module."""
 
+import pytest
+from pydantic import ValidationError
+
 from volundr.config import (
     AgentDirectoryConfig,
     DatabaseConfig,
@@ -102,6 +105,22 @@ class TestSettings:
         )
 
         assert settings.database.host == "db.local"
+
+    def test_the_message_log_leaves_sending_half_of_the_pool(self):
+        """Four writers and a reader; sending takes its connections from the same pool."""
+        both = {"enabled": True, "reader_devices": ["42:nPhone1CNTRL"]}
+        assert Settings(message_log=both, database=DatabaseConfig(max_pool_size=10))
+        with pytest.raises(ValidationError, match="more than half"):
+            Settings(message_log=both, database=DatabaseConfig(max_pool_size=9))
+        assert Settings(database=DatabaseConfig(max_pool_size=1)).message_log.enabled is False
+
+    @pytest.mark.parametrize(
+        "limit",
+        [{"write_timeout_seconds": 10}, {"max_parallel_writes": 5}, {"pause_seconds": 0}],
+    )
+    def test_the_message_logs_limits_cannot_be_loosened(self, limit):
+        with pytest.raises(ValidationError):
+            Settings(message_log=limit)
 
     def test_git_config_included(self):
         """Test that Settings includes GitConfig."""

@@ -162,5 +162,57 @@
       "filename": "000097_forge_question_states.up.sql",
       "sha256": "b40da2fe13b6b97004ee6fdeb455d1c895f3930458854124da5b3defbd54df1e"
     }
+  ],
+  "000130_session_icons.up.sql": [
+    {
+      "filename": "000098_session_icons.up.sql",
+      "sha256": "5ecf080ce706377ac958ee788e5ec3a5c3bb6c00cdc60c943baa853393c9067b"
+    }
+  ],
+  "000131_forge_notification_attachments.up.sql": [
+    {
+      "filename": "000099_forge_notification_attachments.up.sql",
+      "sha256": "7d44b0079e8044a70bf719b557549a6c60473d9e47688e1129b83a53746c1718"
+    }
+  ],
+  "000132_forge_notification_attachment_thumbs.up.sql": [
+    {
+      "filename": "000100_forge_notification_attachment_thumbs.up.sql",
+      "sha256": "a620d41d8d1be601e17bcffad96de9aa22f7b5a27e8b8651a8e952fe28f4131d"
+    }
+  ],
+  "000133_forge_storage_watch.up.sql": [
+    {
+      "filename": "000101_forge_storage_watch.up.sql",
+      "sha256": "ff684bb9de5a655109e4bc88b68421163f617a27767bc80b9d244454cc83dde1"
+    }
+  ],
+  "000134_forge_push_delivery_rules.up.sql": [
+    {
+      "filename": "000102_forge_push_delivery_rules.up.sql",
+      "sha256": "4964d97434a42076fbef070653492b34f86fb7a2d72ba159e3b7d22657477f79"
+    }
+  ],
+  "000135_compute_lease_launch_mark.up.sql": [
+    {
+      "filename": "000087_compute_lease_launch_mark.up.sql",
+      "sha256": "36a6b8c2c1e9f88de8dd0869258d2b63f8acaa9e5290b10be58ec22f33baa545"
+    },
+    {
+      "filename": "000103_compute_lease_launch_mark.up.sql",
+      "sha256": "36a6b8c2c1e9f88de8dd0869258d2b63f8acaa9e5290b10be58ec22f33baa545"
+    }
+  ],
+  "000136_session_bookmarks.up.sql": [
+    {
+      "filename": "000104_session_bookmarks.up.sql",
+      "sha256": "2accdd70e06ccd810d88e292158a6a749102ab00eb7b61ca766dcc120bbba0de"
+    }
+  ],
+  "000137_message_log.up.sql": [
+    {
+      "filename": "000105_message_log.up.sql",
+      "sha256": "ac87e186c5ac4cfe4583282db196291e14440fd6fd450381cff515119565f816"
+    }
   ]
 }

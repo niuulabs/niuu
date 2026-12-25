@@ -127,6 +127,7 @@ async def test_migration_is_idempotent_and_reversible(pool):
         "forge_notification_rules",
         "forge_notification_deliveries",
         "forge_notification_images",
+        "forge_notification_attachments",
     }
     assert await _tables(pool) == expected
     up = (MIGRATIONS / f"{MIGRATION}.up.sql").read_text()
@@ -136,9 +137,19 @@ async def test_migration_is_idempotent_and_reversible(pool):
     item_down = (MIGRATIONS / "000086_forge_notification_reads.down.sql").read_text()
     image_up = (MIGRATIONS / "000093_forge_notification_images.up.sql").read_text()
     image_down = (MIGRATIONS / "000093_forge_notification_images.down.sql").read_text()
+    attachments = (
+        "000131_forge_notification_attachments",
+        "000132_forge_notification_attachment_thumbs",
+    )
+    attachments_up = [(MIGRATIONS / f"{name}.up.sql").read_text() for name in attachments]
+    attachments_down = [
+        (MIGRATIONS / f"{name}.down.sql").read_text() for name in reversed(attachments)
+    ]
     await pool.execute(item_up)  # every migration is idempotent
     await pool.execute(image_up)
-    await pool.execute(image_down)  # children before the parent migration
+    for sql in (*attachments_up, *attachments_down):  # children before the parent migration
+        await pool.execute(sql)
+    await pool.execute(image_down)
     await pool.execute(image_down)
     await pool.execute(item_down)
     await pool.execute(item_down)
@@ -149,6 +160,8 @@ async def test_migration_is_idempotent_and_reversible(pool):
     await pool.execute(up)
     await pool.execute(item_up)
     await pool.execute(image_up)
+    for sql in attachments_up:
+        await pool.execute(sql)
     assert await _tables(pool) == expected
 
 

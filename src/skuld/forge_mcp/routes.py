@@ -24,6 +24,13 @@ FORGE_MCP_TOOLS_PATH = "/api/forge-mcp/tools"
 DESCRIBE_TOOL_PATH = f"{FORGE_MCP_TOOLS_PATH}/describe_session"
 #: The ``request-secret`` shim calls the ``request_secret`` tool through this route.
 REQUEST_SECRET_TOOL_PATH = f"{FORGE_MCP_TOOLS_PATH}/request_secret"
+#: The ``forge-icon`` shim calls the ``set_session_icon`` tool through this route.
+ICON_TOOL_PATH = f"{FORGE_MCP_TOOLS_PATH}/set_session_icon"
+#: ``present-file --notify`` and ``forge-notify`` call the ``notify`` tool through this route.
+NOTIFY_TOOL_PATH = f"{FORGE_MCP_TOOLS_PATH}/notify"
+#: The same shims send here instead when staging a file was refused because the store
+#: is full (507 ``storage_full``): the notification goes text-only (design §10).
+NOTIFY_STORAGE_FULL_PATH = f"{NOTIFY_TOOL_PATH}/storage-full"
 
 
 def register_forge_mcp_routes(
@@ -40,6 +47,22 @@ def register_forge_mcp_routes(
     @app.get(FORGE_MCP_TOOLS_PATH, dependencies=list(dependencies))
     async def list_forge_mcp_tools() -> dict[str, Any]:
         return {"tools": _toolbox().list_tools()}
+
+    @app.post(NOTIFY_STORAGE_FULL_PATH, dependencies=list(dependencies))
+    async def notify_storage_full(request: Request) -> dict[str, Any]:
+        """``{"arguments": <notify arguments>, "detail": <the 507's text>}``."""
+        toolbox = _toolbox()
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, "the body must be a JSON object") from exc
+        arguments = body.get("arguments") if isinstance(body, dict) else None
+        detail = body.get("detail") if isinstance(body, dict) else None
+        if not isinstance(arguments, dict) or not isinstance(detail, str) or not detail.strip():
+            raise HTTPException(400, "send {arguments: {...}, detail: '<why storage refused>'}")
+        result = await toolbox.notify_storage_full(arguments, detail=detail.strip())
+        logger.info("forge-mcp: notify (storage full) -> %s", "error" if result.is_error else "ok")
+        return result.to_mcp()
 
     @app.post(FORGE_MCP_TOOLS_PATH + "/{name}", dependencies=list(dependencies))
     async def call_forge_mcp_tool(name: str, request: Request) -> dict[str, Any]:

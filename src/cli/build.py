@@ -97,6 +97,12 @@ DATA_FILE_MAPPINGS = [
     (REPO_ROOT / "migrations" / "ting" / "*.sql", "cli/migrations/ting/"),
     # The archived built-in persona names, read at import by personas.archived
     (REPO_ROOT / "src" / "personas" / "archived-personas.txt", "personas/"),
+    # The Ledger API contract, where an installed niuu.ledger_api reads it (the wheel's layout).
+    (REPO_ROOT / "contracts" / "ledger-api" / "v1" / "*.json", "niuu/ledger_api/_contract/v1/"),
+    (
+        REPO_ROOT / "contracts" / "ledger-api" / "v1" / "schemas" / "*.json",
+        "niuu/ledger_api/_contract/v1/schemas/",
+    ),
 ]
 
 # Imports to exclude from the binary

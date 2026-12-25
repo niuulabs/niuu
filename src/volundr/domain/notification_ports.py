@@ -1,18 +1,23 @@
-"""Ports for Forge notifications: the feed, reader watermarks, rules, the outbox and
-the durable image copies."""
+"""Ports for Forge notifications: the feed, reader watermarks, rules, the outbox, the
+durable image copies and the attachment thumbnails."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime
+from pathlib import Path
 from uuid import UUID
 
+from niuu.domain.notifications import AttachmentKind
 from niuu.ports.notifications import NotificationSink
 from volundr.domain.models import Session
 from volundr.domain.notifications import (
+    AttachmentThumbContent,
     ClaimedDelivery,
     FetchedImage,
+    LegacyNotificationImage,
     Notification,
+    NotificationAttachment,
     NotificationCandidate,
     NotificationDelivery,
     NotificationImageContent,
@@ -21,9 +26,13 @@ from volundr.domain.notifications import (
     NotificationQuery,
     NotificationRule,
     NotificationScope,
+    PendingAttachmentThumb,
     PendingNotificationImage,
     ProcessedNotificationImage,
     ReadWatermark,
+    RenderedThumbnail,
+    ThumbnailOutcome,
+    ThumbSettle,
 )
 
 
@@ -44,7 +53,19 @@ class NotificationRepository(ABC):
 
         Every notification this port returns carries its ``image`` state (``None``
         when it has no image); none of them carries image bytes.
+
+        In the same transaction, each new row with ``supersedes`` marks the owner's
+        earlier rows of that ``correlation_id`` in the same stream (LEX-3057) as
+        superseded by it; :meth:`list_superseded_by` reads them back.
         """
+
+    @abstractmethod
+    async def existing_ids(self, notification_ids: list[UUID]) -> set[UUID]:
+        """Which of these notifications are recorded already."""
+
+    @abstractmethod
+    async def referenced_attachment_digests(self, digests: list[str]) -> set[str]:
+        """Which of these sha256 digests a recorded attachment names (LEX-3057)."""
 
     @abstractmethod
     async def get(self, notification_id: UUID) -> Notification | None:
@@ -137,6 +158,20 @@ class NotificationRepository(ABC):
         Returns only the rows this call resolved; one already resolved keeps its
         first resolution. Rows of other owners are never touched.
         """
+
+    @abstractmethod
+    async def mark_spoken(
+        self, owner_id: str, notification_id: UUID, *, spoken_at: datetime
+    ) -> Notification | None:
+        """Record that a voice client spoke ``owner_id``'s notification (LEX-3067).
+
+        The first report wins: returns the row when this call set ``spoken_at``, and
+        ``None`` when it was already set or the row is not ``owner_id``'s.
+        """
+
+    @abstractmethod
+    async def list_superseded_by(self, notification_id: UUID) -> list[Notification]:
+        """The rows ``notification_id`` superseded when it was projected, in feed order."""
 
     @abstractmethod
     async def latest_milestone_seqs(self, session_ids: list[UUID]) -> dict[UUID, int]:
@@ -322,6 +357,24 @@ class NotificationImageRepository(ABC):
         """Return stored bytes for a ``ready`` image, else ``None``."""
 
 
+class LegacyImageBackfillRepository(ABC):
+    """The legacy image rows still to map to attachments (LEX-3065)."""
+
+    @abstractmethod
+    async def list_unmapped(
+        self, *, after: tuple[datetime, UUID] | None, limit: int
+    ) -> list[LegacyNotificationImage]:
+        """Up to ``limit`` settled image rows whose notification has no attachments,
+        oldest first, after the keyset ``after`` (``(created_at, notification_id)``)."""
+
+    @abstractmethod
+    async def insert_attachment(
+        self, notification_id: UUID, attachment: NotificationAttachment
+    ) -> bool:
+        """Record ``attachment`` unless the notification already has one at its index;
+        returns whether it was recorded now."""
+
+
 class NotificationImageFetcher(ABC):
     """Fetches the bytes an image reference points at, once.
 
@@ -348,6 +401,34 @@ class NotificationImageProcessor(ABC):
     def process(self, fetched: FetchedImage) -> ProcessedNotificationImage:
         """Return the image to store."""
 
+    @abstractmethod
+    def standby(self, original: bytes) -> NotificationImageContent:
+        """The StandBy slide's rendition of a stored original (LEX-3052): PNG, upright,
+        first frame, long side and size bounded by configuration. Raises
+        :class:`volundr.domain.notifications.NotificationImageError` when it cannot be
+        made within those bounds."""
+
+
+class NotificationImageRenderer(ABC):
+    """Renders a stored image's on-request variants (the StandBy rendition, LEX-3052)."""
+
+    @abstractmethod
+    async def standby(self, original: bytes) -> NotificationImageContent:
+        """The StandBy rendition, made off the event loop."""
+
+
+class NotificationAttachmentUrlFetcher(ABC):
+    """Copies an https attachment once, at send time (LEX-3057).
+
+    Raises :class:`volundr.domain.notifications.NotificationImageError` with a
+    reader-facing reason when the URL is refused, unreachable or larger than
+    ``max_bytes``.
+    """
+
+    @abstractmethod
+    async def fetch_document(self, url: str, *, max_bytes: int) -> FetchedImage:
+        """The bytes behind ``url`` and the type its server declared."""
+
 
 class NotificationImageScheduler(ABC):
     """Lets the projection ask for pending image copies to be made now."""
@@ -355,3 +436,84 @@ class NotificationImageScheduler(ABC):
     @abstractmethod
     def wake(self) -> None:
         """Start working on pending copies without waiting for the next poll."""
+
+
+class NotificationThumbnailRepository(ABC):
+    """Attachment thumbnails (LEX-3062) and the queue of renders still to make.
+
+    Attachments are recorded with ``thumb_state = pending`` by
+    ``NotificationRepository.project`` when their kind has a thumbnail. Claims follow
+    the image copies: ``FOR UPDATE SKIP LOCKED``, a lease, and settle calls fenced by
+    ``(notification_id, index, attempts)`` that return whether they applied.
+    """
+
+    @abstractmethod
+    async def claim_pending(
+        self, *, limit: int, lease_seconds: float
+    ) -> list[PendingAttachmentThumb]:
+        """Lease up to ``limit`` pending renders (unclaimed, or whose lease expired)."""
+
+    @abstractmethod
+    async def mark_ready(
+        self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail
+    ) -> ThumbSettle:
+        """Store the thumbnail bytes and settle the claim as ``ready``; says whether it
+        applied and whether it was the notification's last pending thumbnail."""
+
+    @abstractmethod
+    async def mark_settled(
+        self, pending: PendingAttachmentThumb, *, outcome: ThumbnailOutcome, error: str
+    ) -> ThumbSettle:
+        """Settle the claim as ``failed`` or ``none`` with the reason (see :meth:`mark_ready`)."""
+
+    @abstractmethod
+    async def release_for_retry(self, pending: PendingAttachmentThumb, *, error: str) -> bool:
+        """Keep the render pending but drop its lease, so it is claimed again at once.
+
+        Fenced like the settles; ``error`` records why the attempt did not settle.
+        """
+
+    @abstractmethod
+    async def settle_all_pending(self, *, outcome: ThumbnailOutcome, error: str) -> int:
+        """Settle every pending render that no worker holds (no lease, or an expired
+        one) with ``outcome``; returns how many.
+
+        Used when the operator turned rendering off, so none is left pending for ever;
+        a render another replica is working on keeps its claim.
+        """
+
+    @abstractmethod
+    async def get_thumb(self, notification_id: UUID, index: int) -> AttachmentThumbContent | None:
+        """Return the stored thumbnail of a ``ready`` attachment thumbnail, else ``None``."""
+
+
+class AttachmentThumbnailRenderer(ABC):
+    """Renders the thumbnail of one attachment's bytes (design §4).
+
+    Raises :class:`volundr.domain.notifications.ThumbnailRenderError` when no
+    thumbnail comes out: its ``outcome`` is the state to settle in and its message
+    the reason. Untrusted bytes are rendered out of process, under a hard deadline.
+    """
+
+    @abstractmethod
+    async def render(self, kind: AttachmentKind, source: Path) -> RenderedThumbnail:
+        """The thumbnail of the file at ``source``, detected as ``kind``."""
+
+    @abstractmethod
+    def describe(self) -> dict[str, object]:
+        """What this renderer can render with (tools found), for the health surface."""
+
+    @abstractmethod
+    async def warm_up(self) -> None:
+        """Prepare caches so the first real render fits its deadline.
+
+        Never raises for a failed warm-up: it is logged and shown by :meth:`describe`.
+        """
+
+
+class NotificationThumbnailScheduler(ABC):
+    """Lets the projection ask for pending thumbnails to be rendered now."""
+
+    @abstractmethod
+    def wake(self) -> None:
+        """Start rendering pending thumbnails without waiting for the next poll."""

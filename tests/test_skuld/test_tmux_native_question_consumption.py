@@ -339,18 +339,20 @@ async def test_other_never_pastes_or_submits_before_editor_transition(native_bri
     transport.capture_stdout = screen("other-before-digit")
     rid = await transport.surface()
     transport.steps.append(("3", screen("other-before-digit")))
-    with pytest.raises(ControlRecoveryError, match="uncertain"):
+    # LEX-3081: the menu is still on screen and Claude recorded nothing, so the card
+    # opens again instead of locking.
+    with pytest.raises(ValueError, match="open again"):
         await transport.send_control(
             "ask_user_answer", request_id=rid, answers=[{"answer": "Copper", "free_text": "Copper"}]
         )
     assert _send_keys(transport) == ["3"]
     assert not transport.loaded_buffers and not receipts(events)
-    assert _ask_user_questions(events)[-1]["metadata"]["answerable"] is False
-    with pytest.raises(ControlRecoveryError, match="previous answer"):
-        await transport.send_control(
-            "ask_user_answer", request_id=rid, answers=[{"answer": "Amber"}]
-        )
-    assert _send_keys(transport) == ["3"]
+    assert "answerable" not in _ask_user_questions(events)[-1]["metadata"]
+    transport.steps.append(("2", screen("other-before-digit")))
+    transport.consumed = {"answers": {"Which label should be written?": "Amber"}}
+    await transport.send_control("ask_user_answer", request_id=rid, answers=[{"answer": "Amber"}])
+    assert _send_keys(transport) == ["3", "2"]
+    assert [r["decision"] for r in receipts(events)] == ["Amber"]
 
 
 async def test_other_does_not_submit_text_that_native_editor_did_not_render(native_bridge):
@@ -360,7 +362,7 @@ async def test_other_does_not_submit_text_that_native_editor_did_not_render(nati
     transport.steps.extend(
         [("3", screen("other-after-digit-250ms")), ("paste", screen("other-after-digit-250ms"))]
     )
-    with pytest.raises(ControlRecoveryError):
+    with pytest.raises(ValueError, match="open again"):
         await transport.send_control(
             "ask_user_answer", request_id=rid, answers=[{"answer": "Copper", "free_text": "Copper"}]
         )
@@ -591,7 +593,7 @@ async def test_wrong_review_answer_never_submits(native_bridge):
     rid = await transport.surface(MULTI)
     review = screen("multi-04-texture-enter").replace("→ Amber", "→ Blue")
     transport.steps.extend([("2", screen("multi-01-tone-digit")), ("2", review)])
-    with pytest.raises(ControlRecoveryError):
+    with pytest.raises(ValueError, match="open again"):
         await transport.send_control(
             "ask_user_answer", request_id=rid, answers=[{"answer": "Amber"}, {"answer": "Glossy"}]
         )
@@ -710,9 +712,8 @@ def test_checkbox_custom_label_collision_is_rejected_before_keys():
 
 
 @pytest.mark.parametrize("accepted", [True, False])
-async def test_resolution_callback_failure_retains_unanswerable_native_tombstone(
-    native_bridge, accepted
-):
+async def test_a_failed_receipt_is_sent_again_at_once(native_bridge, accepted):
+    """LEX-3081: Claude has the result; only its receipt failed. It is sent again."""
     transport, events = native_bridge
     transport.capture_stdout = screen("other-before-digit")
     rid = await transport.surface()
@@ -729,17 +730,47 @@ async def test_resolution_callback_failure_retains_unanswerable_native_tombstone
         await original(frame)
 
     transport._emit = fail_resolution
-    with pytest.raises(ControlRecoveryError):
+    if accepted:
+        await transport.send_control(
+            "ask_user_answer", request_id=rid, answers=[{"answer": "Amber"}]
+        )
+    else:
+        with pytest.raises(ValueError, match="did not consume"):
+            await transport.send_control(
+                "ask_user_answer", request_id=rid, answers=[{"answer": "Amber"}]
+            )
+    assert rid not in transport._pending_tty_prompts
+    assert _send_keys(transport) == ["2"]
+    [receipt] = [e for e in events if e.get("type") == "ask_user_resolved"]
+    assert receipt["accepted"] is accepted
+
+
+async def test_a_receipt_that_keeps_failing_keeps_the_card_until_a_check_sends_it(native_bridge):
+    transport, events = native_bridge
+    transport.capture_stdout = screen("other-before-digit")
+    rid = await transport.surface()
+    transport.steps.append(("2", "❯\n"))
+    transport.consumed = {"answers": {SINGLE[0]["question"]: "Amber"}}
+    original = transport._emit
+    broken = True
+
+    async def fail_resolution(frame):
+        if frame.get("type") == "ask_user_resolved" and broken:
+            raise RuntimeError("receipt persistence unavailable")
+        await original(frame)
+
+    transport._emit = fail_resolution
+    with pytest.raises(ControlRecoveryError, match="acknowledgment"):
         await transport.send_control(
             "ask_user_answer", request_id=rid, answers=[{"answer": "Amber"}]
         )
     assert rid in transport._pending_tty_prompts
     assert _ask_user_questions(events)[-1]["metadata"]["answerable"] is False
-    with pytest.raises(ControlRecoveryError):
-        await transport.send_control(
-            "ask_user_answer", request_id=rid, answers=[{"answer": "Amber"}]
-        )
-    assert _send_keys(transport) == ["2"] and not receipts(events)
+    broken = False
+    assert await transport.sweep_native_controls() == [rid]
+    assert _send_keys(transport) == ["2"]
+    [receipt] = [e for e in events if e.get("type") == "ask_user_resolved"]
+    assert receipt["accepted"] is True and receipt["decision"] == "Amber"
 
 
 @pytest.mark.parametrize(
@@ -876,7 +907,7 @@ async def test_checkbox_other_waits_for_actual_focus_before_paste(native_bridge)
     transport.capture_stdout = screen("mixed-00-initial")
     rid = await transport.surface(MIXED)
     transport.steps.extend([("1", screen("mixed-01-auth")), ("Down", screen("mixed-01-auth"))])
-    with pytest.raises(ControlRecoveryError):
+    with pytest.raises(ValueError, match="open again"):
         await transport.send_control(
             "ask_user_answer",
             request_id=rid,
@@ -901,7 +932,7 @@ async def test_checkbox_unchecked_custom_text_is_never_submitted(native_bridge):
         ]
     )
     text = "Copper focus café 東京"
-    with pytest.raises(ControlRecoveryError):
+    with pytest.raises(ValueError, match="open again"):
         await transport.send_control(
             "ask_user_answer",
             request_id=rid,
@@ -915,7 +946,7 @@ async def test_checkbox_unknown_focus_is_rejected_without_typing(native_bridge):
     transport, events = native_bridge
     transport.capture_stdout = screen("mixed-01-auth").replace("❯", " ")
     rid = await transport.surface(MIXED)
-    with pytest.raises(ControlRecoveryError):
+    with pytest.raises(ValueError, match="open again"):
         await transport.send_control(
             "ask_user_answer",
             request_id=rid,

@@ -10,22 +10,18 @@ Authentication: relies on the grok CLI (XAI_API_KEY or cached auth.json).
 Install via the official xAI CLI installer so `grok` is on PATH inside the
 Skuld container/pod (or mount the binary).
 
-Forge offers "grok-4.7" (default) and "grok-4.6".
-Hosts must use a Grok CLI that lists the selected model (update with `grok update`).
-Pass via Skuld session.model. An unknown id is fatal: the CLI answers
-`Couldn't set model '<id>': Invalid params: "unknown model id"` and exits non-zero.
+The model is set after session/new with session/set_config_option and confirmed;
+`grok agent -m` alone is not honoured by grok 1.0.96. A model the host's account does
+not offer is fatal before the first prompt, with the account's list in the message.
 "grok-build" was such an id for months, which is why every Grok session died on
 its first prompt; the id is validated against `grok models` by the E2E suite.
 """
 
-import asyncio
 import logging
 import shutil
 from typing import Any, ClassVar
 
-from skuld.transports import _stop_process
 from skuld.transports.acp_stdio import AcpStdioTransport
-from skuld.transports.session_env import session_process_env
 
 logger = logging.getLogger("skuld.transport")
 
@@ -143,7 +139,8 @@ class GrokACPTransport(AcpStdioTransport):
 
     - Spawns one long-lived `grok agent --always-approve -m <model> stdio` process
       (agent-level flags MUST precede the `stdio` subcommand).
-    - Hydrates grok auth with a headless `grok -p` run before the agent starts.
+    - Authenticates the ACP connection with the credential the host holds.
+    - Selects the requested model after `session/new` and confirms it.
     - Maps Grok's tool ids (two namespaces) onto the cross-engine tool names.
     - Upgrades retired model ids to a current one.
     """
@@ -162,7 +159,6 @@ class GrokACPTransport(AcpStdioTransport):
         system_prompt: str = "",
         reasoning_effort: str = "",
         acp_prompt_timeout_s: float = 300.0,
-        acp_auth_preflight_timeout_s: float = 60.0,
         live_frame_max_bytes: int = 8 * 1024 * 1024,
         mcp_servers: list[dict] | None = None,
         **_: Any,
@@ -180,7 +176,9 @@ class GrokACPTransport(AcpStdioTransport):
             mcp_servers=mcp_servers,
         )
         self._grok_bin_override = grok_bin
-        self._auth_preflight_timeout = acp_auth_preflight_timeout_s
+        self._auth_methods: list[str] = []
+        self._agent_version = ""
+        self._model_options: dict[str, Any] = {}
 
     # ------------------------------------------------------------------
     # Engine contract
@@ -191,9 +189,12 @@ class GrokACPTransport(AcpStdioTransport):
 
     def _command(self, binary: str) -> list[str]:
         # IMPORTANT: agent-level options (--always-approve, -m) MUST come before
-        # the "stdio" subcommand
+        # the "stdio" subcommand, and `--no-auto-update` is a top-level flag that MUST
+        # come before "agent" (clap rejects it after). A session must never update the
+        # CLI under itself; hosts update with `grok update`.
         return [
             binary,
+            "--no-auto-update",
             "agent",
             # yolo equivalent; non-interactive for Skuld (matches Codex --full-auto)
             "--always-approve",
@@ -202,48 +203,103 @@ class GrokACPTransport(AcpStdioTransport):
             "stdio",
         ]
 
-    async def _before_start(self, binary: str) -> None:
-        # Hydrate auth first — a cold `grok agent stdio` otherwise fails with
-        # Auth(AuthorizationRequired). (Mirrors the working manual launch flow.)
-        await self._preflight_auth(binary)
-
     def _tool_name(self, name: str, label: str | None) -> str:
         return _map_grok_tool(name, label)
 
     def _tool_meta(self, update: dict) -> dict:
         return _grok_tool_meta(update)
 
-    async def _preflight_auth(self, grok_bin: str) -> None:
-        """Hydrate grok auth before starting the persistent ACP agent.
+    async def _on_initialized(self, result: dict) -> None:
+        self._auth_methods = [
+            str(method["id"])
+            for method in result.get("authMethods") or []
+            if isinstance(method, dict) and method.get("id")
+        ]
+        meta = result.get("_meta")
+        self._agent_version = str(meta.get("agentVersion") or "") if isinstance(meta, dict) else ""
+        await self._acp_authenticate()
 
-        A cold ``grok agent stdio`` can die with ``Auth(AuthorizationRequired)``
-        and a closed transport channel. A short headless ``grok -p`` run first
-        refreshes the cached auth/session state so the agent authenticates.
-        Best-effort: failures are logged, never fatal (the agent may still work,
-        or fail with a clearer error of its own).
+    async def _on_session_created(self, result: dict) -> None:
+        self._read_model_options(result)
+        self._read_effort_options(result)
+        await self._select_model()
+        if self._reasoning_effort:
+            # After the model: efforts are per model, and switching model resets them.
+            await self.send_control("set_effort", effort=self._reasoning_effort)
+
+    async def _acp_authenticate(self) -> None:
+        """Authenticate the ACP connection with the credential this host holds.
+
+        An API key in the session environment wins (``xai.api_key``); otherwise the
+        signed-in login in ``$GROK_HOME/auth.json`` (``cached_token``). Neither is
+        fatal: the interactive ``grok.com`` method needs a browser nobody is watching.
         """
-        proc = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                grok_bin,
-                "-p",
-                "ok",
-                "--output-format",
-                "json",
-                "--yolo",
-                "--no-auto-update",
-                cwd=self.workspace_dir,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=session_process_env(),
+        methods = self._auth_methods
+        if self._process_env().get("XAI_API_KEY") and "xai.api_key" in methods:
+            method_id = "xai.api_key"
+        elif "cached_token" in methods:
+            method_id = "cached_token"
+        else:
+            raise RuntimeError(
+                "Grok Build is not signed in on this host "
+                f"(the CLI offers only {methods or 'no'} auth methods). "
+                "Sign in once with `grok login --device-auth` as the user that runs the "
+                "session, or set XAI_API_KEY."
             )
-            await asyncio.wait_for(proc.communicate(), timeout=self._auth_preflight_timeout)
-            logger.info("Grok auth preflight complete (rc=%s)", proc.returncode)
-        except Exception as exc:
-            logger.warning("Grok auth preflight skipped (%r); continuing to ACP agent", exc)
-        finally:
-            if proc is not None and proc.returncode is None:
-                await _stop_process(proc)
+        result = await self._acp_send(
+            "authenticate", {"methodId": method_id, "_meta": {"headless": True}}
+        )
+        meta = (result or {}).get("_meta")
+        team = meta.get("team_name") if isinstance(meta, dict) else None
+        logger.info("Grok ACP authenticated with %s (team=%s)", method_id, team or "-")
+
+    def _read_model_options(self, result: dict) -> None:
+        self._model_options = next(
+            (
+                option
+                for option in result.get("configOptions", [])
+                if option.get("category") == "model"
+            ),
+            {},
+        )
+
+    @property
+    def available_models(self) -> list[str]:
+        """Model ids this host's Grok account offers (from session/new)."""
+        return [
+            str(item["value"]) for item in self._model_options.get("options", []) if "value" in item
+        ]
+
+    async def _select_model(self) -> None:
+        """Put the session on the requested model, or fail before the first prompt.
+
+        `grok agent -m <id>` is not honoured by 1.0.96: session/new reports the
+        account default (measured: `-m grok-4.6` -> currentModelId `grok-4.7`), so
+        the model is set explicitly and confirmed.
+        """
+        option = self._model_options
+        if not option:
+            raise RuntimeError(
+                "Grok did not report a model option in session/new "
+                f"(CLI {self._agent_version or 'unknown version'}); update it with `grok update`."
+            )
+        available = self.available_models
+        if self._model not in available:
+            raise RuntimeError(
+                f"Grok model {self._model!r} is not offered to this host's Grok account "
+                f"(available: {', '.join(available) or 'none'}). Pick one of those, or sign "
+                "in with an account whose plan includes it."
+            )
+        if option.get("currentValue") == self._model:
+            return
+        result = await self._acp_send(
+            "session/set_config_option",
+            {"sessionId": self._session_id, "configId": option["id"], "value": self._model},
+        )
+        self._read_model_options(result)
+        self._read_effort_options(result)
+        if self._model_options.get("currentValue") != self._model:
+            raise RuntimeError(f"Grok did not confirm the requested model {self._model!r}")
 
 
 # Re-export for convenience (mirrors codex style)

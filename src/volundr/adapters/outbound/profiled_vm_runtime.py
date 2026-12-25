@@ -74,10 +74,24 @@ class ProfiledVmRuntime(VmRuntime):
 
     @property
     def delivers_forge_session_token(self) -> bool:
-        return all(
-            isinstance(runtime, ForgeSessionVmRuntime) and runtime.delivers_forge_session_token
-            for runtime in self._all()
-        )
+        return all(runtime.delivers_forge_session_token for runtime in self._all())
+
+    @property
+    def fetches_forge_session_token(self) -> bool:
+        if not self.delivers_forge_session_token:
+            return False
+        fetching = {runtime.fetches_forge_session_token for runtime in self._all()}
+        if len(fetching) > 1:
+            raise ValueError(
+                "Profiled VM runtime profiles must all receive the Forge session credential "
+                "the same way: written by Forge, or fetched by the guest"
+            )
+        return fetching.pop()
+
+    def for_forge_launch(
+        self, lease: SlotLease, bootstrap: MachineBootstrap, launch_id: str | None
+    ) -> MachineBootstrap:
+        return self._for_profile(lease.profile).for_forge_launch(lease, bootstrap, launch_id)
 
     def stage_forge_session(self, session_id: UUID, credential: IssuedForgeSessionToken) -> None:
         for runtime in self._all():

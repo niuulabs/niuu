@@ -63,7 +63,23 @@ data:
     conversation_shallow_sessions: {{ .Values.config.conversationShallowSessions | default 16 }}
     conversation_turn_page_size: {{ .Values.config.conversationTurnPageSize | default 50 }}
     conversation_rebuild_concurrency: {{ .Values.config.conversationRebuildConcurrency | default 1 }}
+    bookmark_excerpt_chars: {{ .Values.config.bookmarkExcerptChars | default 280 }}
+    bookmark_list_scan_batch: {{ .Values.config.bookmarkListScanBatch | default 200 }}
+    {{- $messageLog := (.Values.config | default dict).messageLog | default dict }}
+    message_log:
+      enabled: {{ $messageLog.enabled | default false }}
+      write_timeout_seconds: {{ $messageLog.writeTimeoutSeconds | default 2.0 }}
+      max_parallel_writes: {{ $messageLog.maxParallelWrites | default 4 }}
+      pause_seconds: {{ $messageLog.pauseSeconds | default 60.0 }}
+      reader_devices: {{ $messageLog.readerDevices | default list | toJson }}
+      reader_time_zone: {{ $messageLog.readerTimeZone | default "UTC" | quote }}
+      page_entries: {{ $messageLog.pageEntries | default 50 }}
+      read_timeout_seconds: {{ $messageLog.readTimeoutSeconds | default 5.0 }}
     runtime_health_timeout_seconds: {{ .Values.config.runtimeHealthTimeoutSeconds | default 3.0 }}
+    {{- $sessionFileStream := (.Values.config | default dict).sessionFileStream | default dict }}
+    session_file_stream:
+      connect_timeout_seconds: {{ $sessionFileStream.connectTimeoutSeconds | default 10.0 }}
+      read_timeout_seconds: {{ $sessionFileStream.readTimeoutSeconds | default 60.0 }}
     preview_cache_dir: {{ .Values.previewCache.mountPath | default "/volundr/preview-cache" | quote }}
     {{- with .Values.previewCache.edges }}
     tool_result_preview: {{ toJson . }}
@@ -124,6 +140,23 @@ data:
     {{- if not $hasSink }}
     {{- $pushSink := dict "name" $attentionSink "label" (.Values.push.sink.label | default "Forge app push") "adapter" "volundr.adapters.outbound.push_notification_sink.PushNotificationSink" "max_body_chars" (.Values.push.sink.maxBodyChars | default 280) }}
     {{- $_ := set $notifications "sinks" (append $sinks $pushSink) }}
+    {{- end }}
+    {{- end }}
+    {{- /*
+    Attachment thumbnails (LEX-3062): the default renderer's workspace must be writable
+    and the root filesystem is read-only, so it goes on the /tmp scratch volume unless
+    the operator set work_dir or configured another renderer adapter.
+    */}}
+    {{- $attachments := get $notifications "attachments" | default dict }}
+    {{- $thumbnails := get $attachments "thumbnails" | default dict }}
+    {{- $defaultRenderer := "volundr.adapters.outbound.subprocess_thumbnails.SubprocessThumbnailRenderer" }}
+    {{- if eq (get $thumbnails "adapter" | default $defaultRenderer) $defaultRenderer }}
+    {{- $rendererKwargs := get $thumbnails "kwargs" | default dict }}
+    {{- if not (hasKey $rendererKwargs "work_dir") }}
+    {{- $_ := set $rendererKwargs "work_dir" .Values.notificationThumbnails.workDir }}
+    {{- $_ := set $thumbnails "kwargs" $rendererKwargs }}
+    {{- $_ := set $attachments "thumbnails" $thumbnails }}
+    {{- $_ := set $notifications "attachments" $attachments }}
     {{- end }}
     {{- end }}
     {{- with $notifications }}

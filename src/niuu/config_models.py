@@ -161,6 +161,25 @@ def default_session_definitions() -> dict[str, SessionDefinitionConfig]:
                 },
             },
         ),
+        "skuldGrokBuild": SessionDefinitionConfig(
+            enabled=True,
+            display_name="Grok Build (SDK)",
+            description=(
+                "Grok Build's agent through its SDK, on the account of the API key you "
+                "choose: Grok, Composer, Gemini (Neon), Claude and the rest of that "
+                "account's models."
+            ),
+            labels=["session", "grok-build"],
+            default_model="grok-build/grok-4.7",
+            compatible_providers=["grok-build"],
+            defaults={
+                "broker": {
+                    "cliType": "grok-build",
+                    "transportAdapter": "skuld.transports.grok_build.GrokBuildSDKTransport",
+                    "agentTeams": False,
+                },
+            },
+        ),
         "skuldGemini": SessionDefinitionConfig(
             enabled=True,
             display_name="Google Gemini",
@@ -175,6 +194,27 @@ def default_session_definitions() -> dict[str, SessionDefinitionConfig]:
                 "broker": {
                     "cliType": "antigravity",
                     "transportAdapter": ("skuld.transports.antigravity.AntigravityACPTransport"),
+                    "agentTeams": False,
+                },
+            },
+        ),
+        "skuldGeminiTmux": SessionDefinitionConfig(
+            enabled=True,
+            display_name="Google Antigravity (terminal)",
+            description=(
+                "Google's Antigravity CLI in a terminal Forge drives, on the sign-in of a "
+                "host that runs it (agy.home). On a personal login only people may message it."
+            ),
+            labels=["session", "gemini", "interactive"],
+            default_model="gemini-4-neon",
+            compatible_providers=["google"],
+            defaults={
+                "broker": {
+                    "cliType": "agy",
+                    "transportAdapter": "skuld.transports.tmux_agy.TmuxAgyTransport",
+                    # YOLO by default: agy's --dangerously-skip-permissions.
+                    # Anything agy still asks goes to Forge's permission card.
+                    "skipPermissions": True,
                     "agentTeams": False,
                 },
             },

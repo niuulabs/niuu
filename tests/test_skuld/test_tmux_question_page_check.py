@@ -160,9 +160,7 @@ async def test_a_typed_answer_without_its_row_on_screen_sends_no_key(native_brid
     transport.capture_stdout = preview("03-second-page").replace("  3. Type something.\n", "")
     rid = await transport.surface([stokk])
     typed = {"question": stokk["question"], "answer": "A shed", "free_text": "A shed"}
-    with pytest.raises(
-        Exception, match="no row for a typed answer|answer consumption is uncertain"
-    ):
+    with pytest.raises(Exception, match="no row for a typed answer|nothing was submitted"):
         await answer(transport, rid, [typed])
     assert _send_keys(transport) == []
 
@@ -193,6 +191,6 @@ async def test_a_typed_checkbox_answer_without_its_row_sends_no_key(native_bridg
     )
     rid = await transport.surface([pieces])
     typed = {"question": pieces["question"], "answer": ["A shed"], "free_text": "A shed"}
-    with pytest.raises(Exception, match="no custom answer row|answer consumption is uncertain"):
+    with pytest.raises(Exception, match="no custom answer row|nothing was submitted"):
         await answer(transport, rid, [typed])
     assert _send_keys(transport) == []

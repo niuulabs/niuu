@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from starlette.types import ASGIApp
 
+from niuu.adapters.inbound.message_log_page import create_message_log_page_router
 from niuu.adapters.inbound.rest_guild_join import create_guild_join_router
 from niuu.adapters.inbound.rest_guild_peering import create_guild_peering_router
 from niuu.adapters.inbound.rest_instances import create_instances_router
@@ -273,6 +274,7 @@ def create_app(
                         ),
                     )
                 )
+                app.include_router(create_message_log_page_router(embedded_forge_app))
                 app.include_router(
                     create_volundr_router(
                         instance_service,
@@ -293,6 +295,15 @@ def create_app(
                         guild_membership=loaded_settings.guild.membership(),
                         project_teams=PostgresProjectTeamRecords(pool),
                         presented_file_max_bytes=loaded_settings.presented_files.max_bytes,
+                        notification_attachment_timeout_seconds=(
+                            loaded_settings.guild_notification_attachment_timeout_seconds
+                        ),
+                        session_file_connect_timeout_seconds=(
+                            loaded_settings.session_file_stream.connect_timeout_seconds
+                        ),
+                        session_file_read_timeout_seconds=(
+                            loaded_settings.session_file_stream.read_timeout_seconds
+                        ),
                     )
                 )
                 app.include_router(create_workload_identity_jwks_router())

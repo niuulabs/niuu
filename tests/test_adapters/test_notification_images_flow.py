@@ -79,7 +79,12 @@ async def test_present_file_image_reaches_readers_through_every_layer():
             allow_private_networks=False,
             transport=httpx.MockTransport(broker),
         ),
-        PillowNotificationImageProcessor(thumbnail_max_side=320, thumbnail_jpeg_quality=85),
+        PillowNotificationImageProcessor(
+            thumbnail_max_side=320,
+            thumbnail_jpeg_quality=85,
+            standby_max_side=600,
+            standby_max_bytes=100_000,
+        ),
         ImageWorkerSettings(
             poll_interval_seconds=1,
             batch_size=5,
@@ -106,7 +111,9 @@ async def test_present_file_image_reaches_readers_through_every_layer():
         "height": 900,
         "alt": "The new dashboard",
     }
-    assert item["image"] == expected_image and event.data["image"] == expected_image
+    # The feed also names a signed StandBy link (LEX-3052 r1); this node serves none.
+    assert item["image"] == expected_image  # no standby_url: this node signs no links
+    assert event.data["image"] == expected_image
 
     full = env.client.get(item["image"]["url"], headers=headers())
     assert (full.status_code, full.content) == (200, original)

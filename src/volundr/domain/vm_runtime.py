@@ -271,6 +271,48 @@ class VmRuntime(ABC):
         return self.host_platforms if self.supports_slots else frozenset()
 
     @property
+    def delivers_forge_session_token(self) -> bool:
+        """Whether this runtime's guest broker receives its Forge session credential.
+
+        Two ways: Forge writes it into the guest (:class:`ForgeSessionVmRuntime`), or
+        the guest fetches it (:attr:`fetches_forge_session_token`).
+        ``SessionSpec.forge_session`` itself must never enter a bootstrap: bootstraps
+        are persisted and replayed, and guest commands may be audited.
+        """
+        return False
+
+    @property
+    def fetches_forge_session_token(self) -> bool:
+        """Whether the guest fetches the credential itself, at each broker launch.
+
+        It asks ``POST /sessions/{id}/forge-session-credential`` (see
+        :mod:`volundr.adapters.outbound.forge_session_pull`) for the launch
+        :meth:`for_forge_launch` named, and keeps the token in the broker's process
+        environment only. So it is every runtime that delivers and into whose guest
+        Forge writes nothing.
+        """
+        return self.delivers_forge_session_token and not isinstance(self, ForgeSessionVmRuntime)
+
+    def for_forge_launch(
+        self, lease: SlotLease, bootstrap: MachineBootstrap, launch_id: str | None
+    ) -> MachineBootstrap:
+        """This start's bootstrap: the persisted one plus the launch it is for.
+
+        ``launch_id`` is the session's current launch (non-secret) when Forge
+        issues it a credential, else ``None``. The result is passed to
+        :meth:`start` only and never persisted, so a replayed bootstrap cannot
+        fetch for a launch it was not started for, and a restart into a new
+        launch reaches a broker that is still running. Asked only of a runtime whose
+        guest fetches the credential, which must override this; the default only
+        accepts ``None``.
+        """
+        if launch_id is None:
+            return bootstrap
+        raise NotImplementedError(
+            f"{type(self).__name__} declares no fetch of the Forge session credential"
+        )
+
+    @property
     def supports_reuse(self) -> bool:
         return False
 

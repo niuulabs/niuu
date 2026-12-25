@@ -211,6 +211,24 @@ Volundr chart turns `session_tokens` and this projection on wherever Forge has a
 enabling them without one fails the render. When adding a NEW Forge route a session broker may call, add it
 to the allow-list and give it a `require_scope(...)` naming a `forge:*` scope.
 
+`VmPodManager` delivers when every
+guest runtime it composes declares it (`VmRuntime.delivers_forge_session_token`):
+such a runtime never carries the token in a bootstrap (persisted, replayed) or a
+guest command (possibly audited, as HGX exec is). Each start passes the runtime
+only the non-secret launch id (`VmRuntime.for_forge_launch`, never persisted;
+the allocation keeps only a fingerprint of it, `compute_leases.runtime_launch_mark`,
+so a recovery restarts a runtime only for its session's current launch);
+the guest's launch wrapper (`volundr.adapters.outbound.forge_session_pull`)
+fetches that launch's credential from `POST /sessions/{id}/forge-session-credential`
+over the guest's Forge link and hands it to Skuld in its process env only. That
+route refuses any launch but the current one, issues the grants recorded for the
+launch at start (`forge_mcp.launch_grants`), refuses a stopped or archived
+session, and admits operator credentials only: any scoped bearer, in any carrier
+(header, `?token=`, `?access_token=`), gets 403, checked on the bearer itself so
+allow-all identity mode cannot admit one. A token goes only to a guest Skuld that
+declares `FORGE_SESSION_CREDENTIAL_ISOLATION` (no agent process it spawns sees
+the broker's credentials); any other runs on its own credential, with a warning.
+
 The memory gateway (the Mímir service, `docs/design/memory/README.md`) is the one
 non-Forge service that accepts this credential, on exactly three routes:
 `GET …/memory/tools`, `POST …/memory/tools/{name}` and `GET …/memory/context-pack`

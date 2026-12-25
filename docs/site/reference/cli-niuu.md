@@ -126,9 +126,11 @@ niuu [OPTIONS] COMMAND [ARGS]...
 | [`context`](#niuu-context) | Manage server contexts (named Niuu hosts). |
 | [`doctor`](#niuu-doctor) | Check this host can run the platform in the configured mode. |
 | [`down`](#niuu-down) | Stop the platform. Same as `niuu platform down`. |
+| [`grok-build`](#niuu-grok-build) | Grok Build (SDK) helpers: the account's model catalogue. |
 | [`guild`](#niuu-guild) | Administer a Platform instance registry. |
 | [`join`](#niuu-join) | Join this machine to a Platform using a pairing code from an operator. |
 | [`leave`](#niuu-leave) | Remove this machine from the Platform it previously joined. |
+| [`ledger`](#niuu-ledger) | The Ledger API: conformance of a Ledger implementation. |
 | [`login`](#niuu-login) | Authenticate with the Niuu platform. |
 | [`logout`](#niuu-logout) | Revoke the login at its issuer and remove it from this machine. |
 | [`platform`](#niuu-platform) | Manage the platform (up, down, status, init). `niuu up\|down\|status` are shortcuts for these with default flags. |
@@ -265,6 +267,32 @@ Stop the platform. Same as `niuu platform down`.
 niuu down [OPTIONS]
 ```
 
+#### `niuu grok-build`
+
+Grok Build (SDK) helpers: the account's model catalogue.
+
+```bash
+niuu grok-build [OPTIONS] COMMAND [ARGS]...
+```
+
+| Subcommand | Description |
+| --- | --- |
+| [`models`](#niuu-grok-build-models) | List the models a Grok Build account offers. |
+
+##### `niuu grok-build models`
+
+List the models a Grok Build account offers.
+
+```bash
+niuu grok-build models [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--key-file` | STR |  | File holding the account's Grok Build API key (never printed). **Required.** |
+| `--account` | STR | `personal` | Label for the account, shown in descriptions. |
+| `--output` | STR | `table` | table: id and name per line; bifrost: YAML for bifrost.additional_models. |
+
 #### `niuu guild`
 
 Administer a Platform instance registry.
@@ -333,6 +361,37 @@ Remove this machine from the Platform it previously joined.
 ```bash
 niuu leave [OPTIONS]
 ```
+
+#### `niuu ledger`
+
+The Ledger API: conformance of a Ledger implementation.
+
+```bash
+niuu ledger [OPTIONS] COMMAND [ARGS]...
+```
+
+| Subcommand | Description |
+| --- | --- |
+| [`conformance`](#niuu-ledger-conformance) | Run the ledger-api/1 conformance suite against a Ledger's test instance. |
+
+##### `niuu ledger conformance`
+
+Run the ledger-api/1 conformance suite against a Ledger's test instance.
+
+```bash
+niuu ledger conformance [OPTIONS]
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--url` | STR |  | The Ledger's origin or its /.well-known/ledger-api URL. **Required.** |
+| `--token-file` | PATH |  | The suite's credentials file (TOML, one section per party; see docs/ledger-api/conformance.md). **Required.** |
+| `--read-only` | flag |  | Only the checks that write nothing. |
+| `--report` | PATH |  | Write a JSON report here. |
+| `--timeout` | FLOAT | `30.0` | Seconds per HTTP call. |
+| `--concurrency` | INT | `8` | Parallel calls in the race checks. |
+| `-k` | STR |  | Run only checks matching this pytest expression. |
+| `--max-send-bytes` | INT | `16777216` | The largest request body a check sends; a check needing more is skipped and the run exits 6 (incomplete). |
 
 #### `niuu login`
 

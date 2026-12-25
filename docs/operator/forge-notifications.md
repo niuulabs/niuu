@@ -54,6 +54,7 @@ All routes are under `/api/v1/forge`. The Guild facade serves the same paths.
 | `GET /notifications/sinks` | Sinks a rule may name: `[{name, label, requires_integration}]` |
 | `GET /notifications/{id}/deliveries` | Outbox rows for a notification you can see. |
 | `GET /notifications/{id}/image[?variant=thumb]` | The notification's stored image or its thumbnail, for whoever can read the notification. `404` when none is stored. See [Images](#images). |
+| `GET /notifications/{id}/attachments/{i}/thumb` | An attachment's thumbnail once rendered, for whoever can read the notification; `404` until then. See [Thumbnails](#thumbnails-posters-lex-3062). |
 
 `GET /notifications` accepts these query parameters:
 
@@ -262,6 +263,339 @@ or tailnet hosts. Types: PNG, JPEG, GIF, WebP; at most 10 MiB and 40 megapixels.
 Pending copies left by a restart are claimed again after their lease. The worker logs
 under `volundr.domain.services.notification_images`.
 
+## Documents (attachments, LEX-3057)
+
+An agent attaches the document it made (a digest in Markdown, a PDF, an HTML page, an
+image) with `notify`'s `attachments`, up to 6 per notification, each a `file_id` from
+`present-file` or an https `url`. Forge checks them when the notification is sent: an
+unknown file, a file over 50 MiB, more than 100 MiB in all, or a URL it cannot copy
+fails the send with a clear error, and nothing is kept. A full presented-file store is
+the exception (design §10, LEX-3065): nothing is kept either, but the notification is
+still sent, text-only, its body ending "Attachment not stored (storage full)". Text
+only means no file at all: `attachments`, `image` and every `links[kind=file]` are
+dropped, so nothing maps to an attachment later either. The submit API answers 507
+`storage_full` with `detail.sent_text_only: true` and `detail.notification_id` (a
+retry with the same key answers 200 with that text-only notification); the MCP
+`notify` (and `forge-notify`, `present-file --notify`, also when the store is full
+while they stage their files) succeeds with `attachments_error_code: "storage_full"`
+and a warning. Do not send it again. The storage watch tells the owner (below).
+
+Forge keeps attached files in the durable presented-file store, pinned so they outlive
+the session (deleting the session does not delete them), forever. The app opens one
+at `GET /api/v1/forge/notifications/{id}/attachments/{i}` (through the Guild facade
+too, streamed, with range requests). The pinned bytes are under
+`{presented_files.store.root}/_pinned/<sha256>` and count against
+`presented_files.max_total_bytes`; on a filesystem without hard links a pin is a full
+copy and is refused (`storage_full`) when it does not fit. Files staged for a send
+that never got recorded are freed by a sweep after `unreferenced_grace_seconds`
+(at least an hour); files a notification uses never are, even when that notification
+is being recorded while the sweep runs. The per-session hourly budget counts only new
+bytes (url copies and copied pins), not re-sends of presented files. The sweep reads
+every presented file's metadata once per pass; on a store with very many files, raise
+`sweep_interval_seconds`. `GET /health` shows the counters under `notification_attachments` (refusals,
+rate limits, missing files, what was released and swept, failed sweeps).
+
+`notify` also takes `details` (longer Markdown for the app), `sensitivity`, `delivery`,
+`stream` (grouping, e.g. `digest`) and `supersedes` (a newer digest replaces the older
+one in the same stream). `sensitivity` and `delivery` are stored and shown in the app's
+feed only for now: push alerts ignore them until the push update (S3, LEX-3059), so a
+`private` notification's title still shows on the lock screen. Configuration:
+
+```yaml
+notifications:
+  attachments:
+    enabled: true                 # off: the new fields are accepted and ignored
+    fetch_timeout_seconds: 60     # deadline for all url copies of one send
+    max_redirects: 3
+    allow_private_networks: false # url attachments only from public https hosts
+    session_staging_bytes_per_hour: 524288000  # new bytes per session; over it: 429
+    unreferenced_grace_seconds: 86400          # >= 3600; then the sweep frees unused staging
+    sweep_interval_seconds: 3600
+guild_notification_attachment_timeout_seconds: 90  # Guild facade; > fetch_timeout_seconds when enabled
+presented_files:
+  enabled: true                   # required for attachments
+  max_total_bytes: 5368709120
+```
+
+| Error code | Meaning |
+|---|---|
+| `attachment_not_found` (404) | The session never presented that file, or Forge has no durable copy of it. |
+| `attachment_too_large` / `attachments_too_large` (413) | Over 50 MiB for one file / 100 MiB in all. |
+| `attachment_url_refused` (422) | The URL could not be copied (reason in the message). |
+| `attachment_rate_limited` (429) | The session added more than `session_staging_bytes_per_hour` of new bytes in the last hour. |
+| `attachments_unavailable` (503) | `presented_files.enabled` is false on this Forge. |
+| `storage_full` (507) | `presented_files.max_total_bytes` reached: raise it or free space. Nothing is evicted. A submit is still recorded text-only (`detail.sent_text_only`, `detail.notification_id`). |
+
+Field rules and the wire shape: `docs/forge/session-notifications-contract.md` §14.
+
+### Storage watch (LEX-3065)
+
+Attached documents are kept forever, so the presented-file store only grows. Once a
+day, at `run_hour_utc`, Forge measures it against `presented_files.max_total_bytes`
+and tells the owner (`owner_id`) in the feed, from "Forge" (a `system` notice with no
+session):
+
+- At `threshold_percent` (80 %), one `info` notice, "Notification storage is 80 % full",
+  with used and quota in the body. Once per crossing: it is sent again only after usage
+  has dropped below the threshold and crossed it again.
+- Full, measured at the daily run or met when Forge refuses a file with 507 (a present,
+  an attachment, a pin) while the store is at its quota, one `error` notice,
+  "Notification storage is full", at most once a UTC day until space is added.
+- A file refused while the store still has room (it did not fit in what is left)
+  shares that one `error` notice a day, worded for what happened: "Notification
+  storage refused a file", with the file's size and the room left. It does not count
+  as a crossing, so the 80 % notice still comes at the next daily run. The legacy
+  image backfill's own copies never send it (only sends and presents do).
+- Nothing is ever evicted or deleted. Freeing space (deleting sessions with presented
+  files) or raising the quota is the owner's call.
+
+The watch's state (armed or not, the crossings, the day of the last full notice, the
+last measurement) is in `forge_storage_watch` (migration `000133_forge_storage_watch`),
+and each notice's dedupe key comes from it, so a restart never sends one twice: the
+full notice's key is its UTC day, the info notice's is the last run that found usage
+below the threshold (`last_below_at`), so a crossing whose save failed is not sent
+twice and a later crossing is never mistaken for it. A watch whose first run is
+already above the threshold stores that run in `last_below_at` before it sends, so a
+retry on a later day still makes the same key. A Forge
+that was down at the hour measures at start instead. A run that fails is logged at
+error, counted (`run_failures`) and tried again after `retry_seconds`. `GET /health`
+shows `storage_watch`: `last_run_at`, `used_bytes`, `quota_bytes`, `percent`, `armed`,
+`info_notices`, `error_notices`, `last_full_day`, `runs`, `run_failures`,
+`refusals_seen`, `full_notice_failures`.
+
+```yaml
+notifications:
+  storage_watch:
+    enabled: true
+    owner_id: dev-user      # whose feed the notices land in (the mini-mode owner)
+    tenant_id: null
+    run_hour_utc: 7
+    threshold_percent: 80
+    retry_seconds: 300
+    adapter: volundr.adapters.outbound.postgres_storage_watch.PostgresStorageWatchStateRepository
+    kwargs: {}              # extra constructor arguments; the pool is always passed
+```
+
+### Legacy images as attachments (LEX-3065)
+
+A notification sent with `image` before attachments existed, or with `image: {url}`
+(which S1 does not map; its bytes are copied after the send), has no attachment. A
+background job gives each one `attachments[0]` (role `primary`, kind from the bytes),
+so it reads and opens like a new image notification: the stored original from
+`forge_notification_images` is kept in the presented-file store and pinned (the
+session's own presented copy is used when it holds the same bytes), and its thumbnail
+is queued for the attachment renderer. A failed image becomes a `missing` attachment
+carrying the image's error. `forge_notification_images` is only read: old clients keep
+their `image` object.
+
+It is a job, not a migration, because the bytes must land in the store on disk. It is
+idempotent (a notification with an attachment is never touched again) and runs at start
+and every `interval_seconds`, which also picks up url images settled since. A full store
+(used bytes at the quota) ends the pass at that image (logged at error, counted in
+`storage_full`, tried again next pass; not counted as a refused send); it is never
+recorded missing for lack of space. An image that alone does not fit in the room left,
+while the store is not full, is skipped (logged at error, counted in `storage_full` and
+`did_not_fit`) and the pass maps the rest; it is not parked, so every pass tries it
+again and it is mapped once room is freed. The copy and the pin the job stored for an
+image it then could not record (its pin refused, the insert failed) are removed again
+(the pin only when no notification references it), so a failed image never holds room
+and its retry stores it once; `copies_released` counts the images where something was
+removed. Any other
+error of one image is logged with its notification id and counted in `failures`, and
+the pass goes on; an image that fails `max_row_failures` passes in a row is parked
+(listed in `parked`, skipped until Forge restarts). `GET /health` shows
+`notification_image_backfill`: `passes`, `mapped`, `missing`, `storage_full`, `failures`,
+`did_not_fit`, `pass_failures`, `copies_released`, `parked`, `max_row_failures`,
+`last_pass_at`.
+
+On a filesystem without hard links each mapped image takes its size twice (the copy and
+its pin); on one with hard links (ext4, APFS) once. Before the first run on a large
+Forge, count the legacy images: `SELECT count(*), sum(octet_length(content)) FROM
+forge_notification_images WHERE state = 'ready'`.
+
+```yaml
+notifications:
+  attachments:
+    image_backfill:
+      enabled: true
+      interval_seconds: 600
+      batch_size: 20        # rows read per query (each carries its image bytes)
+      max_row_failures: 3   # passes in a row one image may fail before it is parked
+      adapter: volundr.adapters.outbound.postgres_notifications.PostgresLegacyImageBackfillRepository
+      kwargs: {}
+```
+
+### From the shell: `present-file --notify` and `forge-notify` (LEX-3058)
+
+Every session whose broker serves the Forge MCP has two commands in
+`.skuld-tools/bin` (any engine: Claude Code, Codex, others). Both call the broker's
+loopback `notify` tool route (`FORGE_NOTIFY_URL`), so they send exactly what the MCP
+tool sends, with the same checks and errors; no other endpoint is involved.
+
+- `present-file <path> --notify "title" [--summary …] [--private] [--passive]
+  [--stream s] [--correlation-id id] [--supersedes id]` presents the file as before
+  (its card in the conversation), then sends one `milestone` with that file as the
+  primary attachment. Without `--notify` the command is unchanged. If the notify is
+  refused, the card stays, the command exits 1 and says so. If Forge's store is full
+  (507), no card is shown and the notification is sent text-only (exit 0, `presented:
+  false`, `attachments_error_code: "storage_full"`).
+- `forge-notify --kind K --title T [--body …] [--details-file x.md] [--attach a.pdf
+  --attach b.png] [--attach-file-id pf_…] [--primary b.png|pf_…] [--private]
+  [--passive | --delivery …] [--stream s] [--correlation-id id] [--supersedes id]
+  [--idempotency-key k]`. Each `--attach` is staged like present-file (workspace or
+  home, never `/tmp`, same message) but without a card (`POST /api/present-file` with
+  `card: false`, whose refusals are coded: `path_outside_roots`, `file_not_found`,
+  `not_a_file`, `file_too_large`, `storage_full`, `stage_failed`; a `storage_full`
+  sends the notification text-only through the broker instead of failing);
+  `--attach-file-id`
+  carries a file already presented without a new copy. It prints
+  `{notification_id, state, attachments}`; a refusal prints `{"status": "error",
+  "stage": "attach"|"notify", "error": {status, code, …}, "staged": [{attach,
+  file_id}]}` and exits 1 (2 usage, 3 not available). Questions (`question=true` with
+  an `ask`) stay MCP-only.
+
+Both check what the notify tool would refuse (kind, severity, delivery, lengths,
+stream, key, attachment count and sizes; limits from `niuu.domain.notifications`)
+before anything is presented or staged, so a bad call leaves no copy behind. With
+`present-file --notify` a flag never takes the next flag as its value
+(`--summary=--x` for a value that starts with `--`), and one path only.
+
+`--idempotency-key` makes a send safe to repeat:
+
+- Each `--attach` is staged with the key and its position (`idempotency_key`, `index`
+  on `/api/present-file`), which gives it a fixed file id: a retry with the same bytes
+  reuses the copy (`reused: true`). A copy Forge refused once (quota, a rotated
+  token) is staged and uploaded again under the same id. Other bytes (a re-run that
+  rebuilt the file) answer the stored notification (`{"duplicate": …}`, printed with
+  exit 0) when Forge already has the key's notification, and are refused with 409
+  `idempotency_key_conflict` only when it does not (one key is one notification).
+- The notification gets a fixed turn id. A retry returns `state: duplicate` (with the
+  first answer's `session_seq` and attachment receipts) only when Forge stored the
+  first send. A send whose log entry Forge refused is sent again; one still
+  unconfirmed answers `pending` again. After a broker restart the broker asks Forge
+  (`GET /notifications?ids=…`); if it cannot, the call fails and nothing is sent.
+  The attachment checksums of a duplicate rebuilt after a restart come from the
+  session's staged copies (the feed does not carry them); `null` when none is left.
+- If `present-file --notify` presents the file but the notification is refused, it
+  prints the `forge-notify` command that sends the same notification (every option,
+  quoted) with the presented copy (`--attach-file-id`).
+- Different keys never wait for each other: each key has its own lock.
+
+Both read `FORGE_NOTIFY_TIMEOUT_S` (the broker exports
+`forge_mcp.broker_request_timeout_s`) as their HTTP timeout for notify and staging.
+
+### Thumbnails (posters, LEX-3062)
+
+After a notification is recorded, Forge renders a thumbnail of each image, PDF, HTML and
+Markdown attachment in the background, so the phone can show a poster of the document.
+The send never waits for it and never fails because of it. Other kinds (text, media,
+office, other) get none: the app draws a type glyph.
+
+| Kind | Thumbnail |
+|---|---|
+| image | Scaled down to 1024 px on its long side (EXIF orientation applied, first frame). |
+| PDF | Page 1, by `pdftoppm` (poppler-utils), 1024 px on its long side. |
+| HTML | The top 1024x1366 of the page in headless Chromium: JavaScript off, every request but the document itself refused (no images, styles, fonts, frames or redirects from the network or the disk). |
+| Markdown | Rendered (CommonMark, tables, strikethrough; raw HTML escaped) in the Lexi preview style, then as HTML. |
+
+Each render runs as its own process group (`python -P -s -m volundr.thumbnail_render`
+with `PYTHONPATH` set to the tree the Forge itself imported, so the program is always the
+server's own code; or `niuu platform thumbnail-render` in a compiled binary) with only
+`HOME`, `PATH`, `LANG`, `TMPDIR` and `PYTHONPATH` in its environment. It has two hard
+deadlines: `startup_timeout_seconds` (5 s) to load and say it is ready, then
+`render_timeout_seconds` (1 s) for the render itself, counted from the request, so a
+slow start (a compiled binary unpacking) never eats the render's second. Past either,
+every process of the render (Chromium and pdftoppm included) is killed. Image and PDF
+renders also run under `RLIMIT_AS` (`memory_limit_bytes`) and `RLIMIT_FSIZE`, Pillow
+decodes only PNG, JPEG, GIF, WebP and HEIF, and an image over `max_image_pixels` is
+refused (`too_many_pixels`). Chromium runs with its own sandbox and a throwaway profile
+under `work_dir`. The result is re-encoded until it fits `max_bytes` (512 KiB): PNG when
+it has transparency and fits, else JPEG from `jpeg_quality` down by `jpeg_quality_step`,
+always ending at `min_jpeg_quality` (85, 75, 65, 55, 45, 40).
+
+The worker claims a render only when one of its `max_concurrent_renders` slots is free,
+so a lease covers one running render and never a wait in the queue. A timed-out render is
+tried again at once while it has attempts left (`max_attempts`, 2); an unexpected error
+leaves the claim to be retried after its lease; a render claimed more than `max_attempts`
+times settles `failed` (`attempts_exhausted`, counted). Stopping Forge lets the renders
+in flight finish and settle.
+
+Each attachment's `thumb_state` is `pending`, `ready`, `failed` (refused, crashed or
+timed out; `thumb_error` says why, and it is logged at error) or `none` (no thumbnail for
+the kind, or it could not fit `max_bytes`: logged at error and counted as `too_large`).
+The feed's `thumb_url` and `poster: {w, h}` are set only when it is `ready`. When the
+last pending thumbnail of a notification settles and one is ready, the notification is
+announced again on the live stream, once (settles of one notification take turns on
+its row, so only the one that leaves none pending announces); while the notification's own image is still pending
+it is not (the image worker announces it once the image settles, with the thumbnails
+stored by then). A client that missed that announcement sees the thumbnail on its next
+read of the feed (a settle does not move `seq`, as for images). `GET
+/notifications/{id}/attachments/{i}/thumb` serves it (same read access as the
+attachment, `nosniff`, `Cache-Control: private, max-age=86400, immutable`, `ETag` = its
+sha256, 304) and answers 404 otherwise. Thumbnails are kept as long as the attachment.
+
+Chromium is Playwright's `chromium-headless-shell` under `~/.cache/ms-playwright` (the
+newest), else a system Chromium; `pdftoppm` is the one on `PATH`. When one is missing,
+those kinds settle `failed` with the remedy (counted as `unavailable`), and `/health`
+shows `renderer.chromium: null` or `renderer.pdftoppm: null`. A path set in configuration
+that does not exist stops Forge at start. At start the renderer renders one Markdown page
+(`warm_up_timeout_seconds`) so its font caches exist before the first real render;
+`renderer.warmed_up` shows whether that worked.
+
+The renderer's `work_dir` must be writable. When it cannot be created (a read-only root
+filesystem), Forge still starts: thumbnails are off, one error line names
+`notifications.attachments.thumbnails.kwargs.work_dir`, and `/health` shows
+`notification_thumbnails: {"enabled": false, "reason": …}`. The Helm chart puts it on
+the `/tmp` scratch volume (`notificationThumbnails.workDir`,
+`/tmp/notification-thumbnails`). That case settles nothing: the renders stay pending
+for a replica that can render them, or for this one once it is fixed. With
+`enabled: false` (the operator's decision), renders left pending by an earlier run and
+held by no worker (no lease, or an expired one) are settled `none` at start; a render
+another replica is working on keeps its claim.
+
+`GET /health` shows `notification_thumbnails`: `enabled`, `claimed`, `rendered`,
+`failed`, `timed_out`, `retried`, `attempts_exhausted`, `none`, `too_large`,
+`unavailable`, `missing_bytes`, `announced`, `loop_errors` and the `renderer` (tools
+found, sandbox, deadlines, warm-up).
+
+The renderer is a dynamic adapter: `adapter` is its class path and `kwargs` its own
+settings (empty by default). It is also given `timeout_seconds` (=
+`render_timeout_seconds`), `startup_timeout_seconds`, `max_edge`, `max_bytes`, the JPEG
+qualities and the viewport. Only the default renderer gets the defaults shown below;
+keys set in `kwargs` replace them one by one. Another adapter gets exactly its `kwargs`.
+
+```yaml
+notifications:
+  attachments:
+    thumbnails:
+      enabled: true                 # off: new attachments get none; rendered ones stay served
+      adapter: volundr.adapters.outbound.subprocess_thumbnails.SubprocessThumbnailRenderer
+      kwargs:                       # the default renderer's own settings (defaults shown)
+        work_dir: ~/.niuu/notification-thumbnails   # must be writable (Helm: /tmp/...)
+        warm_up_timeout_seconds: 30.0
+        chromium_path: ""           # empty: look for one
+        chromium_sandbox: true      # off only where Chromium's sandbox cannot start
+        pdftoppm_path: ""           # empty: the one on PATH
+        memory_limit_bytes: 2147483648   # RLIMIT_AS of image and PDF renders
+        max_image_pixels: 64000000  # more: failed (too_many_pixels)
+        max_reported_blocked_urls: 10    # refused requests listed per render (all counted)
+        max_reported_url_chars: 200
+      render_timeout_seconds: 1.0   # hard deadline per render, from the request
+      startup_timeout_seconds: 5.0  # hard deadline for the renderer to load
+      max_attempts: 2               # a timeout is tried once more
+      max_concurrent_renders: 2     # each HTML/Markdown render is one Chromium
+      poll_interval_seconds: 30.0   # a send wakes the worker at once
+      lease_seconds: 60.0           # > startup_timeout_seconds + render_timeout_seconds
+      max_edge: 1024
+      max_bytes: 524288             # over it even at min_jpeg_quality: none (too_large)
+      jpeg_quality: 85
+      min_jpeg_quality: 40          # always tried last
+      jpeg_quality_step: 10
+      viewport_width: 1024
+      viewport_height: 1366
+      max_error_chars: 1000
+```
+
 ## Speak intent
 
 An agent may ask for a notification to be spoken aloud on the owner's phone with
@@ -275,6 +609,96 @@ per-session list and the live `session_notification` event; `null` when absent).
 does not deliver or speak anything: the Lexi agent service reads the feed and decides
 whether and when the phone speaks. The web shows a "Spoken" badge on such items.
 Field rules: `docs/forge/session-notifications-contract.md` §13.
+
+### Spoken reports (LEX-3067)
+
+When the voice client has spoken a notification's `speak`, it tells the node that
+recorded the notification. Forge stores the time once, serves it as `spoken_at` on
+every item (the app draws "Spoken 14:02"), and the push gateway then sends that
+notification's phone alert **passive** (no sound, no double ding).
+
+**Request**
+
+```
+PUT /api/v1/forge/notifications/{notification_id}/spoken
+Authorization: Bearer <the owner's token>      # user JWT or PAT; never a session credential
+Content-Type: application/json                 # the body is optional
+
+{"spoken_at": "2026-12-09T14:02:11Z"}          # optional; omitted = when the report arrives
+```
+
+- Send it to the node that recorded the notification. Through the Guild facade, add
+  `?instance_id=<the item's instance_id>` (without it the facade's default node is used),
+  as for `/resolve` and `/read`; the answer carries `instance_id`. A client talking to
+  the node's own `/api/v1/forge` needs no parameter.
+- `spoken_at`: ISO 8601 **with a timezone**. It must lie between the notification's
+  `created_at` and now, give or take `notifications.speak.spoken_max_skew_seconds`
+  (60 s by default). A time ahead of now (the allowance is for client clock drift) is
+  stored as now. Prefer omitting it: Forge then stamps the time it received the
+  report. No other keys are accepted.
+- Only the owner may report (`owner_id` = the caller), and only for a notification that
+  carries `speak`.
+- Session credentials (`forge_session` tokens) are refused (403): an agent cannot claim
+  its own notification was heard.
+
+**Responses**
+
+| Status | When | Body |
+|---|---|---|
+| 200 | Stored, or already stored | The notification item (the feed shape) with `spoken_at` set |
+| 404 | No such notification, or it is another owner's (not told apart) | `{"detail": "Notification not found: …"}` |
+| 409 | The notification carries no `speak` | `{"detail": "… carries no speak …"}` |
+| 422 | `spoken_at` has no timezone, lies outside the window above, or the body has unknown keys | `{"detail": …}` naming `notifications.speak.spoken_max_skew_seconds` |
+| 401 / 403 | No credential / a session credential | |
+
+**Idempotency.** The first report wins. A repeat (with or without a different
+`spoken_at`) answers 200 with the stored item unchanged and sends nothing. Retrying a
+request that failed with a network error is therefore always safe. The first report
+re-sends the item on the live stream (`session_notification`), so open clients replace
+it; a repeat does not.
+
+**Ordering with the push.** The gateway may decide the alert before the report arrives.
+The rule is a short, bounded hold:
+
+1. A notification whose `speak.priority` is `now` and that is not spoken yet is held
+   until `push.gateway.alerts.speak_hold_seconds` (20 s by default) after its
+   `created_at`. One read later than that is not held at all. A `created_at` ahead of
+   the gateway's clock (a node whose clock runs fast) counts from the gateway's now, so
+   no hold lasts longer than `speak_hold_seconds`. The hold must be below
+   `alerts.max_age_seconds` (900 s; start is refused when both are set and it is not).
+   Left unset, it is 20 s or half of `max_age_seconds`, whichever is smaller, so an
+   older config with a small `max_age_seconds` still starts.
+2. When the hold ends (and for any notification with `speak`, held or not), the gateway
+   reads the item again from its node right before its own decision (one item at a
+   time per node: read, decide, send, then the next). One already past
+   `max_age_seconds` is settled stale without a read. Read by then: no alert.
+   Spoken: the alert goes **passive**. Not spoken: it alerts as usual, and
+   `speak_holds_timed_out` counts it (once per held alert, only one that was really
+   held). If the node does not answer that read, the alert is retried with the usual
+   backoff, and no sooner than the node's `node_retry_seconds`, never decided blind.
+   One failed read sets the node aside (`speak_reread_failures` counts failed reads),
+   so its other alerts are not read one by one. A node that no longer has a
+   notifications feed cannot report: its held alerts are decided at once. Nodes run
+   side by side, next to the alerts that need no read, so a slow node delays only its
+   own held alerts, by at most one re-read each before each decision. The decisions
+   themselves (rate limit, stream cap, send) run one at a time.
+3. A report that arrives after the alert went out is stored and shown (`spoken_at`);
+   nothing is pushed again.
+4. A notification without `speak`, or with `priority: next_window`, is never held.
+
+For the voice client this means: report as soon as the words have been said (socket or
+CallKit). Within the hold the phone gets one quiet alert; later, the phone may already
+have rung once.
+
+`spoken_at` is one of the rich keys: while `notifications.attachments.enabled` is off
+the item keeps its old shape without it, and the report is still stored but not shown.
+The gateway holds an alert only when the node's feed item carries the `spoken_at` key:
+a node with rich notifications off, or one running a Forge older than LEX-3067, can
+never report, so its alerts go out at once, as before.
+
+**Speak text** is only ever the `speak.text` the agent sent. Forge never adds `details`,
+the body, or attachment content to it, and the push gateway never sees or stores the
+words (it keeps the priority and `spoken_at` only).
 
 ## Resolving notifications (LEX-1442)
 
@@ -915,14 +1339,38 @@ owner. Nobody creates a delivery rule by hand: a registered alert token is the o
 - `kinds`: milestone, decision, attention and error by default. `info` and `reply_ready`
   do not alert unless listed; they still update the Live Activity and the widgets.
 - `min_severity` and `sources` narrow it further.
-- `rate_limit`: at most `max_count` alerts per owner in any `window_seconds` (30 per hour
-  by default; `null` disables).
 - `quiet_hours`: `start`, `end`, `timezone` and `allow_min_severity`, with the meaning
   they have on a delivery rule: inside the window only notifications at or above
-  `allow_min_severity` alert.
+  `allow_min_severity` (critical by default) alert. A notification sent with an explicit
+  `delivery` or with documents goes **passive** inside the window instead of being held
+  back (counted as `alerts_quiet_passive`); an old-shape one (`delivery: auto`, no
+  documents) is held back as before.
 - `max_age_seconds`: a notification older than this when the gateway reads it is not
-  alerted. One its owner already read is not alerted either.
+  alerted (900 s). One its owner already read is not alerted either.
 - A notification of a node that pushes alerts itself is not alerted (see above).
+
+Then, for an alert that passes (LEX-3067, design §8), in this order:
+
+1. **Spoken → passive.** A notification a voice client already spoke goes out passive
+   (`alerts_spoken_passive`). See [Spoken reports](#spoken-reports-lex-3067) for the
+   bounded `speak_hold_seconds` hold.
+2. **Per-stream cap** (`stream_cap`, default `{max_count: 1, window_seconds: 1800}`): at
+   most one *sounding* (not passive) alert per owner and sender-named `stream` in any
+   30 minutes; the extras go passive (`alerts_stream_passive`). A notification without a
+   named stream (the session default) and a `critical` one are not capped. `null`
+   disables.
+3. **Rate limit** (`rate_limit`, default 30 per hour per owner). A passive alert weighs
+   `rate_passive_weight` (½), any other 1, so 30 alerts or 60 passive ones fit in an
+   hour. An alert that would take the owner over the limit is **downgraded to silent**:
+   no APNs alert, but it stays in the feed and the list, and the Live Activity, widget
+   and background refresh still run for it. Its delivery row says
+   "Downgraded to silent by the rate limit: …" and `alerts_rate_silent` counts it.
+   (Before LEX-3067 the same alert was settled "Rate limit: …" with every alert counting
+   1; it was also only kept out of APNs, never out of the feed.) `null` disables.
+
+The counters are on `GET /push/status` and, with S3's passive/silent/private ones, under
+`push_delivery` on `/health`. The spoken reports are counted under `notification_speak`
+(`reports`, `duplicates`, `refused`).
 
 These alerts do not go through the delivery outbox, so owner rules
 (`/notifications/rules`) and `GET /notifications/{id}/deliveries` do not apply to them.
@@ -1030,6 +1478,8 @@ notifications:
     body_chars: 280          # <= 4000 (protocol limit)
   default_page_size: 50
   max_page_size: 200
+  speak:
+    spoken_max_skew_seconds: 60   # LEX-3067: a reported spoken_at may lie this far outside [created, now]
   public_web_url: ""         # deep-link origin; empty = the host's public origin
   host_label: ""             # host name shown in messages; empty = the URL's hostname
   session_link_path: /volundr/sessions/{session_id}#notification-{notification_id}
@@ -1116,13 +1566,20 @@ push:
       body_chars: 280
       expiration_seconds: 3600
       max_age_seconds: 900
-      rate_limit: {max_count: 30, window_seconds: 3600}   # null = none
+      rate_limit: {max_count: 30, window_seconds: 3600}   # null = none; over it: silent
+      rate_passive_weight: 0.5     # a passive alert counts ½ against rate_limit
+      stream_cap: {max_count: 1, window_seconds: 1800}    # sounding alerts per named stream; null = none
+      speak_hold_seconds: 20       # speak.priority=now waits this long for the spoken report; < max_age_seconds (unset: min(20, max_age_seconds/2))
       quiet_hours: null            # {start: "23:00", end: "07:00", timezone: Europe/Paris,
                                    #  allow_min_severity: critical}
       category: FORGE_ACTIVITY
       sound: default               # empty = silent
       deep_link_base: lexichat://activity
-      session_subtitle: true
+      session_subtitle: true       # the sender: agent first alias, else ticket, else session
+      artifact_category: FORGE_ARTIFACT          # LEX-3059: alerts that carry documents
+      artifact_deep_link_base: lexichat://artifact
+      passive_document_kinds: [info]             # alerted only with documents, passively
+      ticket_prefixes: [LEX]       # lex-3048-x names its alerts "LEX-3048" without an agent
       batch_size: 20
       lease_seconds: 60
       max_attempts: 5
@@ -1188,6 +1645,26 @@ original bytes, the thumbnail, their types and sizes. A partial index covers pen
 Thor applied the same SQL as `000072_forge_notification_images`, and later fork releases
 as `000090_forge_notification_images`; `migrations/lineage-aliases.json` adopts both
 ledger rows.
+
+Migration `000132_forge_notification_attachment_thumbs` adds the thumbnail state to
+`forge_notification_attachments` (`thumb_state`, default `none`, with `thumb_size`,
+`thumb_sha256`, `thumb_error`, a lease and attempt fence, and a partial index on pending
+rows); the bytes, type and poster size go in the `thumb`, `thumb_mime`, `poster_w` and
+`poster_h` columns `000131` reserved. A `ready` row must carry all of them. It is
+additive: rows recorded before it read as `none`.
+
+Migration `000134_forge_push_delivery_rules` (LEX-3067) adds `spoken_at` to
+`forge_notifications` (null until a voice client reports) and `level` to
+`forge_push_deliveries` (`passive`, `active` or `time-sensitive` on a sent alert, with a
+check; null on rows sent before it, which the rate limit reads as passive when their
+detail ends in "(passive)"). Both are additive and nullable; down drops them.
+
+Migration `000133_forge_storage_watch` adds `forge_storage_watch`, one row per watched
+store (`presented_files`): whether the info notice is armed, the crossings and notices
+sent, the UTC day of the last full notice, the last run below the threshold
+(`last_below_at`) and the last measurement. Down drops it. The
+legacy image backfill needs no migration; it writes `forge_notification_attachments`
+rows and never changes `forge_notification_images`.
 
 Migration `000097_forge_notification_speak` adds `speak_text` and `speak_priority` to
 `forge_notifications` (both null, or both set with a check on length, priority and

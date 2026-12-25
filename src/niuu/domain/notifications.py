@@ -11,6 +11,12 @@ A draft may carry one image reference (:class:`NotificationImageRef`). Forge cop
 the referenced bytes once when it records the notification and serves its own
 durable copy at :data:`NOTIFICATION_IMAGE_PATH`.
 
+A draft may carry documents (:class:`NotificationAttachmentRef`, LEX-3057): present-file
+ids or https URLs. Forge resolves each against its durable presented-file store, keeps
+the bytes for as long as the notification exists (never with the session) and serves
+them at :data:`NOTIFICATION_ATTACHMENT_PATH`. ``details`` (long Markdown), ``sensitivity``,
+``delivery``, ``stream`` and ``supersedes`` travel with them.
+
 A draft may also carry a speak intent (:class:`NotificationSpeak`): the words a
 voice client may say aloud for it and how soon. Forge only stores and serves the
 intent; whether and when anything is spoken is the reader's decision.
@@ -41,6 +47,11 @@ from pydantic import (
 # part of the wire contract shared by Skuld, Forge and clients, not tunables.
 MAX_TITLE_CHARS = 200
 MAX_BODY_CHARS = 4000
+#: What a notification says when its attachments were not stored because the
+#: presented-file store is full (design §10); it is sent text-only (LEX-3065).
+STORAGE_FULL_NOTE = "Attachment not stored (storage full)"
+#: The refusal code of a full presented-file store (HTTP 507, ``detail.code``).
+STORAGE_FULL_CODE = "storage_full"
 MAX_LINKS = 10
 MAX_LINK_LABEL_CHARS = 200
 MAX_LINK_URL_CHARS = 2048
@@ -83,10 +94,33 @@ NOTIFICATION_IMAGE_MIME_TYPES: frozenset[str] = frozenset(
 #: Where Forge serves a notification's stored image; ``?variant=thumb`` is the thumbnail.
 NOTIFICATION_IMAGE_PATH = "/api/v1/forge/notifications/{notification_id}/image"
 NOTIFICATION_IMAGE_THUMB_VARIANT = "thumb"
+#: ``?variant=standby``: the StandBy slide's rendition (LEX-3052), rendered on request
+#: from the stored original (PNG, long side bounded by ``notifications.images``).
+NOTIFICATION_IMAGE_STANDBY_VARIANT = "standby"
 
 #: The longest speak text, counted after trimming: what a voice client says aloud for
 #: one notification. Wire contract like the limits above, not a tunable.
 MAX_SPEAK_TEXT_CHARS = 600
+
+# Attachment protocol limits (LEX-3057, rich notifications S1). Wire contract like the
+# limits above: they bound what one notification may carry, they are not tunables.
+#: The most documents one notification carries.
+MAX_ATTACHMENTS = 6
+#: The largest attached file (the present-file cap).
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
+#: The most attached bytes one notification carries, all files together.
+MAX_NOTIFICATION_ATTACHMENT_BYTES = 100 * 1024 * 1024
+MAX_ATTACHMENT_LABEL_CHARS = 200
+MAX_ATTACHMENT_ALT_CHARS = MAX_IMAGE_ALT_CHARS
+#: ``details``: long Markdown shown in the app only, never sent to APNs (UTF-8 bytes).
+MAX_DETAILS_BYTES = 32 * 1024
+#: A grouping key: lowercase letters, digits and dashes (a session id fits too).
+STREAM_PATTERN = r"^[a-z0-9-]{1,40}$"
+#: A sender's own id for one notification: a retry with it returns the one already
+#: recorded (LEX-3058). The same form as a message request_id.
+IDEMPOTENCY_KEY_PATTERN = r"^[A-Za-z0-9._:-]{1,200}$"
+#: Where Forge serves one attachment of a notification; ``/thumb`` is its thumbnail.
+NOTIFICATION_ATTACHMENT_PATH = "/api/v1/forge/notifications/{notification_id}/attachments/{index}"
 
 NOTIFICATION_TOOL_NAME = "forge_notification"
 NOTIFICATION_TURN_KIND = "notification"
@@ -478,21 +512,177 @@ class NotificationSpeak(BaseModel):
         return self.model_dump(mode="json")
 
 
+class AttachmentRole(StrEnum):
+    """The primary attachment is the tap target; the others support it."""
+
+    PRIMARY = "primary"
+    SUPPORTING = "supporting"
+
+
+class AttachmentKind(StrEnum):
+    """What an attachment is, detected from its bytes (never from its name)."""
+
+    IMAGE = "image"
+    PDF = "pdf"
+    MARKDOWN = "markdown"
+    HTML = "html"
+    TEXT = "text"
+    MEDIA = "media"
+    OFFICE = "office"
+    OTHER = "other"
+
+
+class NotificationSensitivity(StrEnum):
+    """``private``: the lock screen shows a generic line, never the title (design §5.3)."""
+
+    NORMAL = "normal"
+    PRIVATE = "private"
+
+
+class NotificationDeliveryLevel(StrEnum):
+    """How loudly a notification reaches a device (design §8); ``auto`` picks by kind."""
+
+    AUTO = "auto"
+    ALERT = "alert"
+    PASSIVE = "passive"
+    SILENT = "silent"
+
+
+class NotificationAttachmentRef(BaseModel):
+    """A document a producer attaches: a present-file id OR an https URL.
+
+    Forge copies a ``url`` once at send time (so the link cannot rot) and keeps every
+    attached file for as long as the notification exists, whatever happens to the
+    session. ``role`` is filled in by the draft: exactly one attachment is primary.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    file_id: str | None = Field(default=None, pattern=PRESENTED_FILE_ID_PATTERN)
+    url: str | None = Field(default=None, min_length=1, max_length=MAX_LINK_URL_CHARS)
+    role: AttachmentRole | None = None
+    label: str | None = Field(default=None, max_length=MAX_ATTACHMENT_LABEL_CHARS)
+    alt: str | None = Field(default=None, max_length=MAX_ATTACHMENT_ALT_CHARS)
+
+    @field_validator("url")
+    @classmethod
+    def _https_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlsplit(value)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError("attachment url must be an absolute https:// URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("attachment url must not carry credentials")
+        return value
+
+    @field_validator("label", "alt")
+    @classmethod
+    def _one_line(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("must not contain NUL")
+        return " ".join(value.split()) or None
+
+    @model_validator(mode="after")
+    def _exactly_one_source(self) -> NotificationAttachmentRef:
+        if (self.file_id is None) == (self.url is None):
+            raise ValueError(
+                "each attachment needs exactly one of file_id (from present-file) or url"
+            )
+        return self
+
+    def wire(self) -> dict[str, str]:
+        """The JSON form without absent fields."""
+        return self.model_dump(mode="json", exclude_none=True)
+
+
+def with_primary(refs: list[NotificationAttachmentRef]) -> list[NotificationAttachmentRef]:
+    """``refs`` with exactly one primary: the one marked, else the first.
+
+    More than one ``primary`` is an error (raised as ``ValueError``); every other
+    attachment becomes ``supporting``.
+    """
+    marked = [i for i, ref in enumerate(refs) if ref.role is AttachmentRole.PRIMARY]
+    if len(marked) > 1:
+        raise ValueError(
+            "at most one attachment may have role=primary (attachments "
+            + ", ".join(str(i) for i in marked)
+            + " do)"
+        )
+    primary = marked[0] if marked else 0
+    return [
+        ref.model_copy(
+            update={"role": AttachmentRole.PRIMARY if i == primary else AttachmentRole.SUPPORTING}
+        )
+        for i, ref in enumerate(refs)
+    ]
+
+
+def notification_attachment_url(
+    notification_id: uuid.UUID | str,
+    index: int,
+    *,
+    thumbnail: bool = False,
+    instance_id: str | None = None,
+) -> str:
+    """The Forge-relative URL of one attachment (or its thumbnail) of a notification."""
+    path = NOTIFICATION_ATTACHMENT_PATH.format(notification_id=notification_id, index=index)
+    if thumbnail:
+        path += "/thumb"
+    if instance_id:
+        return f"{path}?{urlencode([('instance_id', instance_id)])}"
+    return path
+
+
+#: LEX-3052 r1: a node's signed, expiring link to a notification's StandBy rendition.
+#: The phone's notification service fetches it with no credential: the signature,
+#: checked by the node that made it, is the authority. ``expires`` and ``signature``
+#: are its query parameters (``instance_id`` too through a Guild facade).
+NOTIFICATION_STANDBY_LINK_PATH = "/api/v1/forge/notifications/{notification_id}/standby-image"
+NOTIFICATION_STANDBY_LINK_PATTERN = (
+    r"/api/v1/forge/notifications/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/standby-image"
+)
+
+
+def notification_standby_link(
+    notification_id: uuid.UUID | str,
+    *,
+    expires: int,
+    signature: str,
+    instance_id: str | None = None,
+) -> str:
+    """The Forge-relative signed StandBy image link (see the path's comment)."""
+    params = [("expires", str(expires)), ("signature", signature)]
+    if instance_id:
+        params.append(("instance_id", instance_id))
+    path = NOTIFICATION_STANDBY_LINK_PATH.format(notification_id=notification_id)
+    return f"{path}?{urlencode(params)}"
+
+
 def notification_image_url(
     notification_id: uuid.UUID | str,
     *,
     thumbnail: bool = False,
     instance_id: str | None = None,
+    variant: str | None = None,
 ) -> str:
     """The Forge-relative URL of a notification's stored image (or its thumbnail).
 
     ``instance_id`` is added only by a Guild facade, so a fleet-wide client reaches
-    the node that holds the image; a single Forge returns the plain URL.
+    the node that holds the image; a single Forge returns the plain URL. ``variant``
+    names another rendition (``standby``); ``thumbnail`` is ``variant="thumb"``.
     """
+    if thumbnail and variant is not None:
+        raise ValueError("Give thumbnail or variant, not both")
     path = NOTIFICATION_IMAGE_PATH.format(notification_id=notification_id)
     params: list[tuple[str, str]] = []
     if thumbnail:
-        params.append(("variant", NOTIFICATION_IMAGE_THUMB_VARIANT))
+        variant = NOTIFICATION_IMAGE_THUMB_VARIANT
+    if variant:
+        params.append(("variant", variant))
     if instance_id:
         params.append(("instance_id", instance_id))
     if not params:
@@ -566,6 +756,122 @@ class NotificationDraft(BaseModel):
 
     image: NotificationImageRef | None = None
     speak: NotificationSpeak | None = None
+    details: str | None = Field(
+        default=None,
+        description=(
+            f"Long Markdown (at most {MAX_DETAILS_BYTES} UTF-8 bytes) shown in the app and "
+            "the expanded notification; never sent to APNs."
+        ),
+    )
+    attachments: list[NotificationAttachmentRef] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_ATTACHMENTS,
+        description="Documents carried by the notification; exactly one is primary.",
+    )
+    sensitivity: NotificationSensitivity | None = Field(
+        default=None, description="normal (default) or private (the agent marks it sensitive)."
+    )
+    delivery: NotificationDeliveryLevel | None = Field(
+        default=None, description="auto (default), alert, passive or silent."
+    )
+    stream: str | None = Field(
+        default=None,
+        pattern=STREAM_PATTERN,
+        description="Grouping key ([a-z0-9-]{1,40}); the session when omitted.",
+    )
+    supersedes: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_CORRELATION_ID_CHARS,
+        description="A correlation_id: this notification replaces that one's.",
+    )
+
+    @field_validator("details")
+    @classmethod
+    def _bounded_details(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("details must not contain NUL")
+        value = value.strip()
+        size = len(value.encode("utf-8"))
+        if size > MAX_DETAILS_BYTES:
+            raise ValueError(
+                f"details is {size} UTF-8 bytes; at most {MAX_DETAILS_BYTES} are allowed. "
+                "Attach a longer text as a Markdown file instead"
+            )
+        return value or None
+
+    @field_validator("attachments")
+    @classmethod
+    def _one_primary(
+        cls, value: list[NotificationAttachmentRef] | None
+    ) -> list[NotificationAttachmentRef] | None:
+        return None if value is None else with_primary(value)
+
+    @field_validator("supersedes")
+    @classmethod
+    def _supersedes_one_line(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = " ".join(value.split())
+        if not value:
+            raise ValueError("supersedes must not be blank")
+        return value
+
+    def rich_metadata(self) -> dict[str, Any]:
+        """``details``/``sensitivity``/``delivery``/``stream``/``supersedes`` as set."""
+        out: dict[str, Any] = {}
+        if self.details is not None:
+            out["details"] = self.details
+        if self.sensitivity is not None:
+            out["sensitivity"] = self.sensitivity.value
+        if self.delivery is not None:
+            out["delivery"] = self.delivery.value
+        if self.stream is not None:
+            out["stream"] = self.stream
+        if self.supersedes is not None:
+            out["supersedes"] = self.supersedes
+        return out
+
+    def without_rich_fields(self) -> NotificationDraft:
+        """This draft as a Forge with attachments turned off records it."""
+        return self.model_copy(
+            update={
+                "details": None,
+                "attachments": None,
+                "sensitivity": None,
+                "delivery": None,
+                "stream": None,
+                "supersedes": None,
+            }
+        )
+
+    def text_only_storage_full(self) -> NotificationDraft:
+        """This draft sent without its attachments because the store is full (design
+        §10): the body says so, so the reader knows a document was meant to come.
+
+        Text only means no file at all: ``image`` and the ``links[kind=file]`` go too,
+        because Forge would otherwise map them to attachments again (the LEX-3057
+        legacy mapping, or the image backfill), under a body that says nothing was
+        stored.
+        """
+        body = self.body.rstrip()
+        room = MAX_BODY_CHARS - len(STORAGE_FULL_NOTE) - (2 if body else 0)
+        if len(body) > room:
+            # Marked, never silent: the note is what the reader must see.
+            body = body[: max(room - 1, 0)].rstrip() + "…"
+        return self.model_copy(
+            update={
+                "attachments": None,
+                "image": None,
+                "links": [
+                    link for link in self.links if link.kind is not NotificationLinkKind.FILE
+                ],
+                "body": f"{body}\n\n{STORAGE_FULL_NOTE}" if body else STORAGE_FULL_NOTE,
+            }
+        )
 
     @model_validator(mode="after")
     def _speak_only_on_agent_kinds(self) -> NotificationDraft:
@@ -587,22 +893,54 @@ class NotificationDraft(BaseModel):
         return value.strip()
 
 
+_PRESENTED_FILE_ID = re.compile(PRESENTED_FILE_ID_PATTERN)
+
+
+def legacy_file_ids(draft: NotificationDraft) -> list[str]:
+    """The present-file ids an old-shape draft names, in attachment order.
+
+    ``image.file_id`` first, then every ``links[kind=file]`` that is a present-file
+    id. These stand for the draft's attachments (LEX-3057 legacy mapping); a draft
+    that sends ``attachments`` itself names none.
+    """
+    if draft.attachments is not None:
+        return []
+    ids: list[str] = []
+    if draft.image is not None and draft.image.file_id is not None:
+        ids.append(draft.image.file_id)
+    for link in draft.links:
+        if link.kind is NotificationLinkKind.FILE and _PRESENTED_FILE_ID.fullmatch(
+            link.file_id or ""
+        ):
+            ids.append(link.file_id)
+    return ids
+
+
 def draft_payload(draft: NotificationDraft) -> dict[str, Any]:
     """The JSON a producer sends for a draft (a turn's notification, a submit body).
 
-    ``image``, ``speak`` and the question signals appear only when set, so drafts
+    ``image``, ``speak``, the question signals and the rich fields (LEX-3057) appear
+    only when set, so drafts
     without them keep the exact shape older producers wrote and older Forge releases read.
     """
     payload = draft.model_dump(
-        mode="json", exclude={"image", "speak", "resolves", *QUESTION_FIELDS}
+        mode="json",
+        exclude={"image", "speak", "resolves", "attachments", *RICH_FIELDS, *QUESTION_FIELDS},
     )
     payload.update(draft.question_metadata())
     payload.update(draft.resolution_metadata())
+    payload.update(draft.rich_metadata())
+    if draft.attachments is not None:
+        payload["attachments"] = [ref.wire() for ref in draft.attachments]
     if draft.image is not None:
         payload["image"] = draft.image.wire()
     if draft.speak is not None:
         payload["speak"] = draft.speak.wire()
     return payload
+
+
+#: Draft fields stored in a notification's ``metadata`` (LEX-3057), each only when set.
+RICH_FIELDS = ("details", "sensitivity", "delivery", "stream", "supersedes")
 
 
 #: The role that may read every notification in its own tenant (Forge's admin role).

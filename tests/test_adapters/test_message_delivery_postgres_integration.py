@@ -85,6 +85,47 @@ async def test_failed_and_delivered_settlement_are_monotonic(isolated_pool):
     assert (await repo.get(sid, "r")).status == "failed"
 
 
+async def test_a_lifted_refusal_has_one_next_owner(isolated_pool):
+    sid = await seed_claims(isolated_pool)
+    repo = PostgresMessageDelivery(isolated_pool)
+    for n in range(20):
+        request = f"lifted-{n}"
+        await repo.refuse(sid, request, "a" * 64, "starting")
+        await repo.reopen(sid, request, "a" * 64)
+        first, second, refused = await asyncio.gather(
+            repo.claim(sid, request, "a" * 64, uuid4()),
+            repo.claim(sid, request, "a" * 64, uuid4()),
+            repo.refuse(sid, request, "a" * 64, "stopping"),
+        )
+        assert first.claimed + second.claimed + (refused is None) == 1
+
+
+async def test_a_refusal_and_a_late_claim_have_one_winner(isolated_pool):
+    """Forge says "not delivered" and a broker dispatches: never both, whoever is first."""
+    sid = await seed_claims(isolated_pool)
+    repo = PostgresMessageDelivery(isolated_pool)
+    for n in range(20):
+        request = f"race-{n}"
+        refused, claimed = await asyncio.gather(
+            repo.refuse(sid, request, "a" * 64, "starting"),
+            repo.claim(sid, request, "a" * 64, uuid4()),
+        )
+        assert (refused is None) is not claimed.claimed
+    await repo.refuse(sid, "again", "a" * 64, "starting")
+    assert (await repo.get(sid, "again")).status == "failed"
+    with pytest.raises(MessageDeliveryConflictError):
+        await repo.reopen(sid, "again", "b" * 64)
+    await repo.reopen(sid, "again", "a" * 64)
+    # Lifted: nobody has it, it still belongs to its content, and one broker takes it.
+    assert await repo.get(sid, "again") is None
+    with pytest.raises(MessageDeliveryConflictError):
+        await repo.claim(sid, "again", "b" * 64, uuid4())
+    token = uuid4()
+    assert (await repo.claim(sid, "again", "a" * 64, token)).claimed
+    await repo.reopen(sid, "again", "a" * 64)
+    assert (await repo.claim(sid, "again", "a" * 64, token)).claimed
+
+
 async def test_migration_failure_rolls_back_ddl_and_ledger(isolated_pool, tmp_path):
     first = tmp_path / "000001_ok.up.sql"
     bad = tmp_path / "000002_bad.up.sql"
@@ -191,6 +232,31 @@ async def test_existing_schema_without_ledger_adopts_and_preserves_user_rows(iso
         assert await conn.fetchval("SELECT count(*) FROM volundr_schema_history") == len(files)
 
 
+#: The Work release's own number for 000135. That history has the compute tables the file
+#: changes (000066 to 000068); the released history below never had either.
+WORK_RELEASE_FILE = "000087_compute_lease_launch_mark.up.sql"
+#: The Lexi dev-API line's numbers above 000088, each a byte-identical canonical file.
+LEXI_LINE_FILES = (
+    "000089_session_descriptions.up.sql",
+    "000090_forge_notification_images.up.sql",
+    "000091_session_work_facts.up.sql",
+    "000092_session_usage_status.up.sql",
+    "000093_forge_artifact_publications.up.sql",
+    "000094_forge_notification_speak.up.sql",
+    "000095_forge_notification_resolved.up.sql",
+    "000096_push_gateway.up.sql",
+    "000097_forge_question_states.up.sql",
+    "000098_session_icons.up.sql",
+    "000099_forge_notification_attachments.up.sql",
+    "000100_forge_notification_attachment_thumbs.up.sql",
+    "000101_forge_storage_watch.up.sql",
+    "000102_forge_push_delivery_rules.up.sql",
+    "000103_compute_lease_launch_mark.up.sql",
+    "000104_session_bookmarks.up.sql",
+    "000105_message_log.up.sql",
+)
+
+
 def released_migration_stream(directory):
     """Reconstruct released filenames from their byte-identical canonical SQL."""
     directory.mkdir()
@@ -200,12 +266,46 @@ def released_migration_stream(directory):
     aliases = json.loads((MIGRATIONS / "lineage-aliases.json").read_text())
     for canonical, entries in aliases.items():
         for entry in entries:
-            shutil.copyfile(MIGRATIONS / canonical, directory / entry["filename"])
+            if canonical != "000135_compute_lease_launch_mark.up.sql":
+                shutil.copyfile(MIGRATIONS / canonical, directory / entry["filename"])
     return sorted(directory.glob("*.up.sql"))
 
 
-async def test_released_checksum_ledger_is_preserved_during_full_upgrade(isolated_pool, tmp_path):
-    old = released_migration_stream(tmp_path / "released")
+def work_migration_stream(directory):
+    """The Work release's history: the canonical files to 000086, then its own 000087."""
+    directory.mkdir()
+    for path in MIGRATIONS.glob("*.up.sql"):
+        if path.name[:6] <= "000086":
+            shutil.copyfile(path, directory / path.name)
+    canonical = MIGRATIONS / "000135_compute_lease_launch_mark.up.sql"
+    shutil.copyfile(canonical, directory / WORK_RELEASE_FILE)
+    return sorted(directory.glob("*.up.sql"))
+
+
+def lexi_line_migration_stream(directory):
+    """The Lexi dev-API line's history: the canonical files to 000088, then its own."""
+    directory.mkdir()
+    for path in MIGRATIONS.glob("*.up.sql"):
+        if path.name[:6] <= "000088":
+            shutil.copyfile(path, directory / path.name)
+    aliases = json.loads((MIGRATIONS / "lineage-aliases.json").read_text())
+    canonical_of = {
+        entry["filename"]: canonical for canonical, entries in aliases.items() for entry in entries
+    }
+    for name in LEXI_LINE_FILES:
+        shutil.copyfile(MIGRATIONS / canonical_of[name], directory / name)
+    return sorted(directory.glob("*.up.sql"))
+
+
+@pytest.mark.parametrize(
+    "history",
+    [released_migration_stream, work_migration_stream, lexi_line_migration_stream],
+    ids=["released", "work", "lexi"],
+)
+async def test_released_checksum_ledger_is_preserved_during_full_upgrade(
+    isolated_pool, tmp_path, history
+):
+    old = history(tmp_path / "released")
     canonical = sorted(MIGRATIONS.glob("*.up.sql"))
     async with isolated_pool.acquire() as conn:
         await apply_startup_migrations(conn, old)
@@ -225,6 +325,7 @@ async def test_released_checksum_ledger_is_preserved_during_full_upgrade(isolate
         assert await conn.fetchval("SELECT count(*) FROM sessions WHERE name='keep'") == 1
         for table in ("session_message_deliveries", "resident_runtimes", "realms"):
             assert await conn.fetchval("SELECT to_regclass($1)", table) is not None
+        assert await conn.fetchval("SELECT count(runtime_launch_mark) FROM compute_leases") == 0
 
 
 @pytest.mark.parametrize("lineage", ["released", "integration"])

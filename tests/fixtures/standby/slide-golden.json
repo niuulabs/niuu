@@ -1,0 +1,98 @@
+{
+  "about": "LEX-3051 / LEX-3037: the StandBy `slide` contract's golden values, shared by lexi-ios (S1) and Forge (S2). Dates are Swift reference-date seconds (JSONEncoder's default). `contentState` is a whole Notifications Live Activity content-state with the text slide; `slides` are the four slide types. Synthetic content only.",
+  "budget": "ActivityKit refuses a push over 4 KB. S2 measures the whole encoded aps payload (alert included), encodes with ensure_ascii=False, keeps it at or under 3800 bytes (ForgeNotificationsActivityContent.stateByteBudget), and cuts the slide's markdown at a boundary (Slide.trimmed: the last blank line, line break or space that keeps half the limit) until it fits. markdown is at most 1500 bytes of UTF-8 before that. Thumbnails: PNG or JPEG, at most 256 KB, at most 1200 px on the long side (larger ones are scaled down on the phone).",
+  "contentState": {
+    "items": [
+      {
+        "createdAt": 817999980.0,
+        "id": "n-3051",
+        "instanceID": "thor",
+        "kind": "milestone",
+        "sessionID": "00000000-0000-4000-8000-000000003051",
+        "sessionName": "lexi-coordinator",
+        "title": "Build 2634 is on TestFlight",
+        "unread": true
+      }
+    ],
+    "origin": "Thor",
+    "slide": {
+      "agentID": "steve",
+      "agentName": "Steve",
+      "at": 817999980.0,
+      "discreet": false,
+      "dwellEnds": 818000030.0,
+      "instanceID": "thor",
+      "kind": "milestone",
+      "markdown": "## Build 2634 is on TestFlight\n\n- **What’s in it:** the Mac sidebar search, the quieter Voice tab top, and the transcript scroll fix.\n- **Waiting on you:** nothing; the StandBy design round runs in `lex-3037-clock-design`.\n- **Next:** release notes go out with the 8:00 train.\n\nMerged as `4f5d903` on `integration`.",
+      "provider": "claude",
+      "sessionID": "00000000-0000-4000-8000-000000003051",
+      "sessionName": "lexi-coordinator"
+    },
+    "unreadCount": 1,
+    "updatedAt": 818000000.0
+  },
+  "slides": {
+    "discreet": {
+      "agentID": "dream",
+      "agentName": "Dream",
+      "at": 817999640.0,
+      "discreet": true,
+      "dwellEnds": 818000030.0,
+      "instanceID": "thor",
+      "kind": "decision",
+      "markdown": "",
+      "provider": "claude",
+      "sessionID": "00000000-0000-4000-8000-000000003054",
+      "sessionName": "dream"
+    },
+    "tall": {
+      "at": 817999460.0,
+      "discreet": false,
+      "dwellEnds": 818000030.0,
+      "instanceID": "thor",
+      "kind": "reply_ready",
+      "markdown": "## New Voice tab top\n\n- **Smaller:** the header is one line now.\n- **Screenshot:** `voice-tab-top.png`, beside this.",
+      "media": {
+        "aspect": 0.46,
+        "caption": "voice-tab-top.png",
+        "key": "thumb-3053-screen.png",
+        "shape": "tall"
+      },
+      "provider": "codex",
+      "sessionID": "00000000-0000-4000-8000-000000003053",
+      "sessionName": "lexisim-voice-tab"
+    },
+    "text": {
+      "agentID": "steve",
+      "agentName": "Steve",
+      "at": 817999980.0,
+      "discreet": false,
+      "dwellEnds": 818000030.0,
+      "instanceID": "thor",
+      "kind": "milestone",
+      "markdown": "## Build 2634 is on TestFlight\n\n- **What’s in it:** the Mac sidebar search, the quieter Voice tab top, and the transcript scroll fix.\n- **Waiting on you:** nothing; the StandBy design round runs in `lex-3037-clock-design`.\n- **Next:** release notes go out with the 8:00 train.\n\nMerged as `4f5d903` on `integration`.",
+      "provider": "claude",
+      "sessionID": "00000000-0000-4000-8000-000000003051",
+      "sessionName": "lexi-coordinator"
+    },
+    "wide": {
+      "agentID": "grace",
+      "agentName": "Grace",
+      "at": 817999820.0,
+      "discreet": false,
+      "dwellEnds": 818000030.0,
+      "instanceID": "thor",
+      "kind": "info",
+      "markdown": "## Fleet is busy tonight\n\n42 sessions on three nodes; quota at **61%**.",
+      "media": {
+        "aspect": 1.78,
+        "caption": "GPU quota, last 8 hours",
+        "key": "thumb-3052-chart.png",
+        "shape": "wide"
+      },
+      "provider": "claude",
+      "sessionID": "00000000-0000-4000-8000-000000003052",
+      "sessionName": "horde-coordinator"
+    }
+  }
+}

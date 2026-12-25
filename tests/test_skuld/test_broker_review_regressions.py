@@ -342,19 +342,34 @@ async def test_tmux_unknown_or_unrendered_choice_never_selects_default(tmp_path,
 
 
 async def test_tmux_failed_key_send_preserves_evidence_without_blind_answer_retry(tmp_path):
+    """LEX-3081: after a failed send, Claude's record and screen are read again. The
+    menu is still up and nothing was recorded, so the card is answerable again."""
     transport = await _native_tmux_question(tmp_path)
     events = await _collect_events(transport)
     transport._send_key = AsyncMock(side_effect=RuntimeError("pane gone"))
-    with pytest.raises(ControlRecoveryError, match="uncertain") as failure:
+    with pytest.raises(ValueError, match="open again") as failure:
         await transport._answer_tty_prompt("question", "A")
     assert isinstance(failure.value.__cause__, RuntimeError)
     assert str(failure.value.__cause__) == "pane gone"
     assert "question" in transport._pending_tty_prompts
     assert events[-1]["type"] == "ask_user_question"
-    assert events[-1]["metadata"]["answerable"] is False
-    with pytest.raises(ControlRecoveryError):
-        await transport._answer_tty_prompt("question", "A")
+    assert "answerable" not in events[-1]["metadata"]
     transport._send_key.assert_awaited_once()
+
+
+async def test_tmux_failed_key_send_that_landed_settles_instead_of_reopening(tmp_path):
+    transport = await _native_tmux_question(tmp_path)
+    events = await _collect_events(transport)
+
+    async def lands_then_fails(key, **kwargs):
+        transport.append_result({"Choose": "A"})
+        raise RuntimeError("pane gone")
+
+    transport._send_key = AsyncMock(side_effect=lands_then_fails)
+    await transport._answer_tty_prompt("question", "A")
+    assert "question" not in transport._pending_tty_prompts
+    [receipt] = [e for e in events if e.get("type") == "ask_user_resolved"]
+    assert receipt["accepted"] is True and receipt["decision"] == "A"
 
 
 async def test_tmux_duplicate_answer_serializes(tmp_path):

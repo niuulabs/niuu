@@ -8,30 +8,52 @@
 * ``GET  /notifications/{id}/deliveries``    outbox rows for one notification
 * ``GET  /notifications/{id}/image``         the stored image (``?variant=thumb`` for the
   thumbnail); readable by exactly those who may read the notification
+* ``GET  /notifications/{id}/attachments/{i}``  one attached document (LEX-3057); works
+  after the session is deleted and without its broker. ``…/thumb`` is its thumbnail
+  once rendered (LEX-3062), 404 until then
 * ``GET  /sessions/{id}/notifications``      one session's notifications, ascending
 * ``POST /sessions/{id}/notifications``      direct submit with an idempotency key
+* ``POST /sessions/{id}/notifications/attachments``  check, copy and pin attachments at
+  send time, before the session's broker writes its notification turn (LEX-3057)
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.responses import FileResponse
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 from niuu.domain.notifications import (
+    MAX_ATTACHMENTS,
     NOTIFICATION_IMAGE_MIME_TYPES,
     NotificationAsk,
+    NotificationAttachmentRef,
     NotificationDraft,
     NotificationKind,
     NotificationLink,
     NotificationSeverity,
     NotificationSource,
     NotificationSpeak,
+    with_primary,
+)
+from niuu.domain.presented_files import (
+    PRESENTED_FILE_DURABLE_CACHE,
+    presented_file_safety_headers,
 )
 from niuu.domain.services.token_scope import (
     FORGE_NOTIFY_SCOPE,
@@ -44,12 +66,16 @@ from niuu.domain.services.token_scope import (
 from volundr.adapters.inbound.auth import extract_principal
 from volundr.domain.models import Principal, Session
 from volundr.domain.notifications import (
+    RICH_WIRE_KEYS,
     DeliveryStatus,
     Notification,
+    NotificationAttachmentError,
     NotificationDelivery,
+    NotificationImageError,
     NotificationImageState,
     NotificationImageVariant,
     NotificationNotFoundError,
+    NotificationNotSpokenError,
     NotificationQuery,
     NotificationQuietHours,
     NotificationReadState,
@@ -57,6 +83,7 @@ from volundr.domain.notifications import (
     NotificationRule,
     NotificationRuleMatch,
     NotificationRuleSpec,
+    NotificationSentTextOnlyError,
     NotificationValidationError,
 )
 from volundr.domain.services.notifications import (
@@ -64,6 +91,7 @@ from volundr.domain.services.notifications import (
     QuestionStoreUnavailableError,
 )
 from volundr.domain.services.session import SessionAccessDeniedError, SessionService
+from volundr.domain.standby_links import StandbyLinkError
 
 MAX_IDEMPOTENCY_KEY_CHARS = 200
 
@@ -77,6 +105,22 @@ class NotificationImageResponse(BaseModel):
     width: int
     height: int
     alt: str | None = None
+    standby_url: str | None = Field(
+        default=None,
+        description=(
+            "LEX-3052: a signed link to the StandBy rendition, fetchable without a "
+            "credential until it expires; absent when this node serves none."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _drop_absent_standby_url(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Without a signed link the image is what it was before LEX-3052 (the feed
+        stays byte-for-byte S1's contract while ``standby_links`` is off)."""
+        data = handler(self)
+        if data.get("standby_url") is None:
+            data.pop("standby_url", None)
+        return data
 
 
 class NotificationInputRequestResponse(BaseModel):
@@ -100,6 +144,54 @@ class NotificationResolveRequest(BaseModel):
 
     resolution: str | None = Field(
         default=None, max_length=500, description="Why it is resolved, in a few words."
+    )
+
+
+class NotificationSpokenRequest(BaseModel):
+    """A voice client's report that it spoke a notification's ``speak`` (LEX-3067)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spoken_at: AwareDatetime | None = Field(
+        default=None,
+        description=(
+            "When it was spoken (ISO 8601 with a timezone); omitted: the time the report "
+            "arrives. Must lie between the notification's creation and now, give or take "
+            "notifications.speak.spoken_max_skew_seconds."
+        ),
+    )
+
+
+class NotificationAttachmentPoster(BaseModel):
+    w: int
+    h: int
+
+
+class NotificationAttachmentResponse(BaseModel):
+    """One attached document (LEX-3057). Keys are shared with the app (golden fixture)."""
+
+    index: int
+    role: str = Field(description="primary (the tap target) or supporting")
+    kind: str = Field(description="image, pdf, markdown, html, text, media, office or other")
+    name: str
+    mime: str = Field(description="Detected from the bytes, not the file name")
+    size: int
+    label: str | None = None
+    alt: str | None = None
+    content_url: str = Field(
+        description="Forge-relative URL of the bytes; works after the session is deleted"
+    )
+    thumb_url: str | None = Field(
+        default=None,
+        description=(
+            "Forge-relative URL of the thumbnail (poster); null until it is rendered, and "
+            "for kinds without one (the app draws a type glyph)"
+        ),
+    )
+    poster: NotificationAttachmentPoster | None = None
+    state: str = Field(description="ready (kept and served) or missing (Forge never held the file)")
+    expires_at: datetime | None = Field(
+        default=None, description="Always null: attachments are kept forever"
     )
 
 
@@ -204,6 +296,13 @@ class NotificationResponse(BaseModel):
             "row of the item resolves them all."
         ),
     )
+    spoken_at: datetime | None = Field(
+        default=None,
+        description=(
+            "When a voice client reported it spoke `speak` (LEX-3067; the app shows "
+            '"Spoken 14:02"); null until then. Once set, the phone alert goes out passive.'
+        ),
+    )
     resolved: bool = Field(
         default=False,
         description="The incident is over (LEX-1442): an alarm no surface should keep raising.",
@@ -227,6 +326,21 @@ class NotificationResponse(BaseModel):
         default=None,
         description="Notification or correlation ids this notification resolved, as sent.",
     )
+    details: str | None = Field(
+        default=None, description="Long Markdown for the app; never sent to APNs."
+    )
+    sensitivity: str = Field(default="normal", description="normal or private")
+    delivery: str = Field(default="auto", description="auto, alert, passive or silent")
+    stream: str | None = Field(
+        default=None, description="Grouping key: the one sent, else the session id."
+    )
+    supersedes: str | None = Field(
+        default=None, description="The correlation id this notification replaces."
+    )
+    superseded_by: UUID | None = Field(
+        default=None, description="The later notification that replaced this one."
+    )
+    attachments: list[NotificationAttachmentResponse] = Field(default_factory=list)
     read: bool
     instance_id: str | None = Field(
         default=None,
@@ -237,6 +351,18 @@ class NotificationResponse(BaseModel):
     )
     instance_name: str | None = None
     instance_slug: str | None = None
+    #: False while ``notifications.attachments.enabled`` is off: the LEX-3057 keys are
+    #: left out, so the item keeps its old shape.
+    _rich: bool = PrivateAttr(default=True)
+
+    @model_serializer(mode="wrap")
+    def _drop_rich_keys(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self._rich:
+            return data
+        for key in (*RICH_WIRE_KEYS, "attachment_receipts"):
+            data.pop(key, None)
+        return data
 
     @classmethod
     def build(
@@ -246,13 +372,38 @@ class NotificationResponse(BaseModel):
         read_ids: set[UUID] | frozenset[UUID] = frozenset(),
         instance_fields: Mapping[str, str] | None = None,
         question_host: str = "",
+        *,
+        rich: bool = True,
+        standby_link: Callable[[UUID], str | None] | None = None,
     ) -> NotificationResponse:
-        return cls(
-            **notification.wire(),
+        built = cls(
+            **notification.wire(rich=rich),
             **(instance_fields or {}),
             question_ref=notification.question_ref(question_host) if question_host else None,
             read=notification.seq <= read_through_seq or notification.id in read_ids,
         )
+        if built.image is not None and standby_link is not None:
+            built.image.standby_url = standby_link(notification.id)
+        built._rich = rich
+        return built
+
+
+class AttachmentReceiptResponse(BaseModel):
+    """What the sender gets back for one attachment (LEX-3057)."""
+
+    index: int
+    file_id: str
+    kind: str
+    mime: str
+    size: int
+    sha256: str
+    state: str
+
+
+class NotificationSubmitResponse(NotificationResponse):
+    """The recorded notification, plus a receipt per attachment for the sender."""
+
+    attachment_receipts: list[AttachmentReceiptResponse] = Field(default_factory=list)
 
 
 class NotificationDeliveryInfo(BaseModel):
@@ -334,6 +485,72 @@ class NotificationSubmitRequest(NotificationDraft):
     """A ``NotificationDraft`` plus the caller's idempotency key (required)."""
 
     idempotency_key: str = Field(min_length=1, max_length=MAX_IDEMPOTENCY_KEY_CHARS)
+
+
+class NotificationAttachmentsStageRequest(BaseModel):
+    """Body of ``POST /sessions/{id}/notifications/attachments``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attachments: list[NotificationAttachmentRef] = Field(
+        max_length=MAX_ATTACHMENTS,
+        description=(
+            "The attachments to stage. Empty asks only whether this Forge keeps "
+            "attachments (``enabled``) and stages nothing"
+        ),
+    )
+
+    @field_validator("attachments")
+    @classmethod
+    def _one_primary(
+        cls, value: list[NotificationAttachmentRef]
+    ) -> list[NotificationAttachmentRef]:
+        # The same rule as the notify body: two primaries is a 422, not a 500.
+        return with_primary(value) if value else value
+
+
+class StagedAttachmentResponse(BaseModel):
+    index: int
+    file_id: str
+    role: str
+    kind: str
+    name: str
+    mime: str
+    size: int
+    sha256: str
+    label: str | None = None
+    alt: str | None = None
+    state: str
+
+
+class NotificationAttachmentsStageResponse(BaseModel):
+    enabled: bool = Field(
+        description=(
+            "false: this Forge has attachments turned off (notifications.attachments."
+            "enabled=false); the notification is recorded without them"
+        )
+    )
+    attachments: list[StagedAttachmentResponse]
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """``If-None-Match`` names this ETag (or ``*``); weak tags compare equal (RFC 9110)."""
+    if not if_none_match:
+        return False
+    for tag in if_none_match.split(","):
+        tag = tag.strip()
+        if tag == "*" or tag.removeprefix("W/") == etag:
+            return True
+    return False
+
+
+def _attachment_http_error(exc: NotificationAttachmentError) -> HTTPException:
+    detail: dict[str, Any] = {"code": exc.code, "message": str(exc)}
+    if isinstance(exc, NotificationSentTextOnlyError):
+        # Sent anyway, text-only (design §10): the sender must not send it again.
+        detail["notification_id"] = str(exc.notification.id)
+        detail["sent_text_only"] = True
+    return HTTPException(exc.status, detail)
 
 
 class NotificationRuleResponse(BaseModel):
@@ -439,6 +656,7 @@ def create_notifications_router(
     # Every served item names this node's Guild instance, like the Guild feed's.
     instance_fields = notification_service.instance_fields
     question_host = notification_service.question_host
+    standby_link = notification_service.standby_link
 
     async def _session_for(session_id: UUID, principal: Principal, action: str) -> Session:
         session = await session_service.get_session(session_id)
@@ -558,7 +776,13 @@ def create_notifications_router(
         return NotificationFeedResponse(
             items=[
                 NotificationResponse.build(
-                    n, feed.read_through_seq, feed.read_ids, instance_fields, question_host
+                    n,
+                    feed.read_through_seq,
+                    feed.read_ids,
+                    instance_fields,
+                    question_host,
+                    rich=notification_service.attachments_enabled,
+                    standby_link=standby_link,
                 )
                 for n in feed.items
             ],
@@ -654,7 +878,57 @@ def create_notifications_router(
         state = await notification_service.get_read_state(principal)
         read_ids = await notification_service.read_ids(principal, [notification])
         return NotificationResponse.build(
-            notification, state.read_through_seq, read_ids, instance_fields, question_host
+            notification,
+            state.read_through_seq,
+            read_ids,
+            instance_fields,
+            question_host,
+            rich=notification_service.attachments_enabled,
+            standby_link=standby_link,
+        )
+
+    @router.put(
+        "/notifications/{notification_id}/spoken",
+        response_model=NotificationResponse,
+        responses={
+            404: {"description": "No such notification of the caller"},
+            409: {"description": "The notification carries no speak"},
+            422: {"description": "spoken_at is outside the notification's life"},
+        },
+    )
+    async def report_spoken(
+        notification_id: UUID,
+        body: NotificationSpokenRequest | None = None,
+        principal: Principal = Depends(extract_principal),
+    ) -> NotificationResponse:
+        """A voice client spoke this notification's ``speak`` (LEX-3067).
+
+        Idempotent: the first report wins and a repeat answers the same item. Only the
+        owner may report, and only for a notification that carries ``speak``; another
+        owner's notification answers 404. Not open to session credentials. The changed
+        item is sent again on the live stream, and the push gateway sends the phone
+        alert passive once it is set (``docs/operator/forge-notifications.md``).
+        """
+        try:
+            notification = await notification_service.mark_spoken(
+                principal, notification_id, spoken_at=body.spoken_at if body else None
+            )
+        except NotificationNotFoundError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        except NotificationNotSpokenError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+        except NotificationValidationError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        state = await notification_service.get_read_state(principal)
+        read_ids = await notification_service.read_ids(principal, [notification])
+        return NotificationResponse.build(
+            notification,
+            state.read_through_seq,
+            read_ids,
+            instance_fields,
+            question_host,
+            rich=notification_service.attachments_enabled,
+            standby_link=standby_link,
         )
 
     @router.put(
@@ -761,13 +1035,17 @@ def create_notifications_router(
                 "content": {mime: {} for mime in sorted(NOTIFICATION_IMAGE_MIME_TYPES)},
             },
             404: {"description": "No such notification for this reader, or no stored image"},
+            422: {"description": "The requested rendition cannot be made"},
         },
     )
     async def get_notification_image(
         notification_id: UUID = Path(description="Notification id"),
         variant: NotificationImageVariant = Query(
             default=NotificationImageVariant.ORIGINAL,
-            description="``thumb`` for the thumbnail (long side bounded), else the image",
+            description=(
+                "``thumb`` for the thumbnail (long side bounded), ``standby`` for the "
+                "StandBy slide's PNG rendition, else the image"
+            ),
         ),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
@@ -780,10 +1058,51 @@ def create_notifications_router(
             image = await notification_service.image_content(principal, notification_id, variant)
         except NotificationNotFoundError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        except NotificationImageError as exc:
+            # LEX-3052: a rendition that cannot be made is said, never served empty.
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
         return Response(
             content=image.content,
             media_type=image.mime,
             headers={"Cache-Control": image_cache_control, "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.get(
+        "/notifications/{notification_id}/standby-image",
+        response_class=Response,
+        responses={
+            200: {"description": "The StandBy PNG rendition", "content": {"image/png": {}}},
+            403: {"description": "The link is not valid or has expired"},
+            404: {"description": "No such notification, or no stored image"},
+            422: {"description": "The rendition cannot be made"},
+        },
+    )
+    async def get_standby_image_by_link(
+        notification_id: UUID = Path(description="Notification id"),
+        expires: int = Query(description="Unix time the link expires (part of the signature)"),
+        signature: str = Query(min_length=1, max_length=128, description="The link's HMAC"),
+    ) -> Response:
+        """LEX-3052 r1: a notification's StandBy rendition through the signed link the
+        feed served, with no credential (the phone's notification service fetches it).
+
+        The signature, made and checked by this node, is the authority, and it opens
+        this one rendition only, until it expires. Every refusal is the same 403.
+        """
+        try:
+            image = await notification_service.standby_image_by_link(
+                notification_id, expires=expires, signature=signature
+            )
+        except StandbyLinkError as exc:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid or expired link") from exc
+        except NotificationNotFoundError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        except NotificationImageError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        return Response(
+            content=image.content,
+            media_type=image.mime,
+            # Not cached past the link: a fresh link is signed for every feed read.
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
         )
 
     @router.get(
@@ -805,15 +1124,37 @@ def create_notifications_router(
         )
         read_ids = await notification_service.read_ids(principal, items)
         return [
-            NotificationResponse.build(item, read_through, read_ids, instance_fields, question_host)
+            NotificationResponse.build(
+                item,
+                read_through,
+                read_ids,
+                instance_fields,
+                question_host,
+                rich=notification_service.attachments_enabled,
+                standby_link=standby_link,
+            )
             for item in items
         ]
 
     @router.post(
         "/sessions/{session_id}/notifications",
-        response_model=NotificationResponse,
+        response_model=NotificationSubmitResponse,
         status_code=status.HTTP_201_CREATED,
-        responses={200: {"model": NotificationResponse, "description": "Deduplicated submit"}},
+        responses={
+            200: {"model": NotificationSubmitResponse, "description": "Deduplicated submit"},
+            404: {"description": "No such session, or an attached file_id it never presented"},
+            413: {"description": "An attachment over 50 MiB, or more than 100 MiB in all"},
+            422: {"description": "Invalid fields, or a url attachment Forge could not copy"},
+            429: {"description": "attachment_rate_limited: the session's hourly budget"},
+            503: {"description": "Attachments sent to a Forge with no presented-file store"},
+            507: {
+                "description": (
+                    "storage_full: the presented-file store is full. The notification "
+                    "was still sent, text-only and marked 'Attachment not stored (storage "
+                    "full)': detail.sent_text_only and detail.notification_id say so"
+                )
+            },
+        },
         tags=["Sessions"],
         dependencies=[Depends(require_scope(FORGE_NOTIFY_SCOPE))],
     )
@@ -822,9 +1163,15 @@ def create_notifications_router(
         response: Response,
         session_id: UUID = Path(description="Session id"),
         principal: Principal = Depends(extract_principal),
-    ) -> NotificationResponse:
+    ) -> NotificationSubmitResponse:
         """Record a notification for a session (201), or return the one already
         recorded for this idempotency key (200). Feed-only: ``session_seq`` is null.
+
+        ``attachments`` are checked, copied and pinned before anything is recorded: a
+        refused attachment fails the whole submit (404/413/422/503, ``detail.code``
+        names the reason) and nothing is kept. A full store (507 ``storage_full``) is
+        the exception: the notification is sent without its attachments, saying so,
+        and the 507 carries its id (design §10).
 
         ``source`` is ``agent`` when the session submits for itself with its own
         session credential, ``operator`` otherwise."""
@@ -845,15 +1192,174 @@ def create_notifications_router(
             )
         except NotificationValidationError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc))
+        except NotificationAttachmentError as exc:
+            raise _attachment_http_error(exc) from exc
         if not created:
             response.status_code = status.HTTP_200_OK
         read_through = await notification_service.read_through_seq(principal)
-        return NotificationResponse.build(
+        built = NotificationResponse.build(
             notification,
             read_through,
             await notification_service.read_ids(principal, [notification]),
             instance_fields,
             question_host,
+            rich=notification_service.attachments_enabled,
+            standby_link=standby_link,
         )
+        submitted = NotificationSubmitResponse(
+            **built.model_dump(),
+            attachment_receipts=[a.receipt() for a in notification.attachments],
+        )
+        submitted._rich = notification_service.attachments_enabled
+        return submitted
+
+    @router.post(
+        "/sessions/{session_id}/notifications/attachments",
+        response_model=NotificationAttachmentsStageResponse,
+        tags=["Sessions"],
+        dependencies=[Depends(require_scope(FORGE_NOTIFY_SCOPE))],
+        responses={
+            404: {"description": "No such session, or a file_id it never presented"},
+            413: {"description": "A file over 50 MiB, or more than 100 MiB in all"},
+            422: {"description": "A url Forge could not copy, or an invalid reference"},
+            503: {"description": "This Forge keeps no attachments (no presented-file store)"},
+            429: {"description": "attachment_rate_limited: the session's hourly budget"},
+            507: {"description": "storage_full: the presented-file store is full"},
+        },
+    )
+    async def stage_notification_attachments(
+        body: NotificationAttachmentsStageRequest,
+        session_id: UUID = Path(description="Session id"),
+        principal: Principal = Depends(extract_principal),
+    ) -> NotificationAttachmentsStageResponse:
+        """Check, copy and pin a notification's attachments before it is sent.
+
+        The session's broker calls this before it writes the notification turn, so a
+        refused attachment fails the send at once. ``url`` attachments come back as
+        ``file_id``s of copies Forge now keeps; the turn names only those.
+        """
+        session = await _session_for(session_id, principal, "emit_event")
+        if not notification_service.attachments_enabled:
+            return NotificationAttachmentsStageResponse(enabled=False, attachments=[])
+        if not body.attachments:
+            # The broker's question before an old-shape notify (LEX-3057 r2): does
+            # this Forge list the call's files as attachments?
+            return NotificationAttachmentsStageResponse(
+                enabled=notification_service.attachment_resolver is not None, attachments=[]
+            )
+        try:
+            batch = await notification_service.stage_attachments(session, body.attachments)
+        except NotificationAttachmentError as exc:
+            raise _attachment_http_error(exc) from exc
+        # Handed to the broker, which writes the turn; a turn that never comes leaves
+        # them unreferenced, and the sweep frees them after the grace period.
+        notification_service.settle_staged(batch)
+        staged = batch.attachments
+        return NotificationAttachmentsStageResponse(
+            enabled=True,
+            attachments=[
+                StagedAttachmentResponse(
+                    index=a.index,
+                    file_id=a.file_id,
+                    role=a.role.value,
+                    kind=a.kind.value,
+                    name=a.name,
+                    mime=a.mime,
+                    size=a.size,
+                    sha256=a.sha256,
+                    label=a.label,
+                    alt=a.alt,
+                    state=a.state.value,
+                )
+                for a in staged
+            ],
+        )
+
+    @router.get(
+        "/notifications/{notification_id}/attachments/{index}",
+        response_class=FileResponse,
+        dependencies=[Depends(require_scope(FORGE_SESSION_READ_SCOPE))],
+        responses={
+            200: {"description": "The attached file (range requests supported)"},
+            304: {"description": "If-None-Match named the ETag (the sha256): unchanged"},
+            404: {"description": "No such notification for this reader, or no such attachment"},
+        },
+    )
+    async def get_notification_attachment(
+        request: Request,
+        notification_id: UUID = Path(description="Notification id"),
+        index: int = Path(ge=0, description="Attachment index"),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """One attached document, for whoever may read the notification.
+
+        Served from Forge's pinned copy, so it works after the session is deleted
+        and without the session's broker. The type is the one detected from the
+        bytes; everything but PDF is sandboxed. The bytes never change (``ETag`` is
+        their sha256).
+        """
+        try:
+            attachment, path = await notification_service.attachment_content(
+                principal, notification_id, index
+            )
+        except NotificationNotFoundError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        media_type = attachment.mime
+        if media_type.startswith("text/"):
+            media_type += "; charset=utf-8"
+        etag = f'"{attachment.sha256}"'
+        headers = {
+            "cache-control": PRESENTED_FILE_DURABLE_CACHE,
+            "etag": etag,
+            **presented_file_safety_headers(attachment.mime),
+        }
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+        return FileResponse(
+            path=path,
+            media_type=media_type,
+            filename=attachment.name,
+            content_disposition_type="inline",
+            headers=headers,
+        )
+
+    @router.get(
+        "/notifications/{notification_id}/attachments/{index}/thumb",
+        dependencies=[Depends(require_scope(FORGE_SESSION_READ_SCOPE))],
+        responses={
+            200: {"description": "The attachment's thumbnail (its poster)"},
+            304: {"description": "If-None-Match named the ETag (the thumbnail's sha256)"},
+            404: {
+                "description": "No such notification for this reader, no such attachment, "
+                "or no thumbnail (pending, failed or none)"
+            },
+        },
+    )
+    async def get_notification_attachment_thumb(
+        request: Request,
+        notification_id: UUID = Path(description="Notification id"),
+        index: int = Path(ge=0, description="Attachment index"),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """One attachment's thumbnail, for whoever may read the notification (LEX-3062).
+
+        Rendered in the background after the notification is recorded; until it is
+        ``ready`` (and when it never will be) this answers 404, and the feed's
+        ``thumb_url`` is null. Works after the session is deleted. The bytes never
+        change (``ETag`` is their sha256).
+        """
+        try:
+            thumb = await notification_service.attachment_thumb(principal, notification_id, index)
+        except NotificationNotFoundError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        etag = f'"{thumb.sha256}"'
+        headers = {
+            "cache-control": PRESENTED_FILE_DURABLE_CACHE,
+            "etag": etag,
+            **presented_file_safety_headers(thumb.mime),
+        }
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+        return Response(content=thumb.content, media_type=thumb.mime, headers=headers)
 
     return router

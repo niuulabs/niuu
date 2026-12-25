@@ -451,7 +451,7 @@ async def _make_persistent_session(tmp_path) -> tuple[ModeSession, MagicMock]:
 
 _MODE_SUPPORT = {
     SDK: {"interrupt": True, "steer": True, "ask": True, "result": True},
-    PERSISTENT: {"interrupt": False, "steer": False, "ask": True, "result": True},
+    PERSISTENT: {"interrupt": True, "steer": False, "ask": True, "result": True},
     TMUX: {"interrupt": True, "steer": True, "ask": True, "result": True},
 }
 
@@ -493,7 +493,7 @@ def test_capabilities_match_documented_per_mode(mode: str) -> None:
     """Each mode advertises the DOCUMENTED capability semantics (per-mode expected set).
 
     This pins the deliberate per-mode differences (only tmux exposes a terminal;
-    persistent cannot interrupt/steer; sdk steers via interrupt_resume vs tmux's
+    persistent interrupts but cannot steer; sdk steers via interrupt_resume vs tmux's
     native) so a silent capability drift in any single transport fails its cell.
     """
     if mode == SDK:
@@ -509,7 +509,9 @@ def test_capabilities_match_documented_per_mode(mode: str) -> None:
         from skuld.transports.persistent_subprocess import PersistentSubprocessTransport
 
         caps = PersistentSubprocessTransport("/tmp").capabilities
-        assert caps.interrupt is False
+        # A stdio control_request interrupts the turn (LEX-3002); still no steering.
+        assert caps.interrupt is True
+        assert caps.queued_turns is False
         assert caps.steer is False
         assert caps.steering_mode == "none"
         assert caps.terminal_output is False
@@ -584,6 +586,57 @@ async def test_message_yields_one_result_with_usage(mode: str, tmp_path, monkeyp
 # ═══════════════════════════════════════════════════════════ CONTRACT: interrupt
 
 
+async def _persistent_interrupt_contract(tmp_path, monkeypatch) -> None:
+    """persistent_subprocess (LEX-3002): a stdio interrupt against the fake stream-json CLI.
+
+    The interrupt names its turn; it ends that turn only, and the next message
+    (queued behind it) runs as its own turn.
+    """
+    import os
+    import stat
+    import sys
+
+    from skuld.transports.persistent_subprocess import PersistentSubprocessTransport
+    from tests.test_skuld.test_voice_runner_delivery import FAKE_CLI
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (tmp_path / "log").mkdir()
+    script = bin_dir / "claude"
+    script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_CLI}" "$@"\n')
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_CLAUDE_LOG_DIR", str(tmp_path / "log"))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    events: list[dict] = []
+
+    async def on_event(event: dict) -> None:
+        events.append(event)
+
+    transport = PersistentSubprocessTransport(
+        str(workspace), queued_delivery=True, replay_user_messages=True
+    )
+    transport.on_event(on_event)
+    await transport.start()
+    try:
+        assert transport.capabilities.interrupt is True
+        await transport.send_message("TOOL 60 long", msg_id="m-long", request_id="r-long")
+        await transport.send_message("again", msg_id="m-again", request_id="r-again")
+        await _wait_until(lambda: any(e.get("type") == "assistant" for e in events))
+        await transport.send_control("interrupt", request_id="r-long")
+        await _wait_until(lambda: len([e for e in events if e.get("type") == "result"]) == 2)
+        results = [e for e in events if e.get("type") == "result"]
+        assert [(r["subtype"], r["request_id"]) for r in results] == [
+            ("error_during_execution", "r-long"),
+            ("success", "r-again"),
+        ]
+        # The fake CLI reports no usage, so the result shape is not asserted here.
+        assert results[-1]["result"] == "done: again"
+    finally:
+        await transport.stop()
+
+
 @pytest.mark.parametrize("mode", ALL_MODES)
 @pytest.mark.asyncio
 async def test_interrupt_cancels_and_leaves_session_reusable(
@@ -592,8 +645,8 @@ async def test_interrupt_cancels_and_leaves_session_reusable(
     """Interrupt cancels an active turn and a subsequent message still completes.
 
     Only modes whose capabilities advertise ``interrupt`` are exercised; a mode
-    that legitimately cannot interrupt (persistent_subprocess) is skipped with a
-    reason rather than asserted against an invented behavior.
+    that legitimately cannot interrupt is skipped with a reason rather than
+    asserted against an invented behavior.
     """
     if not _MODE_SUPPORT[mode]["interrupt"]:
         pytest.skip(
@@ -617,6 +670,10 @@ async def test_interrupt_cancels_and_leaves_session_reusable(
             assert_result_shape(session.results()[-1])
         finally:
             await session.transport.stop()
+        return
+
+    if mode == PERSISTENT:
+        await _persistent_interrupt_contract(tmp_path, monkeypatch)
         return
 
     # tmux_interactive — real interrupt of a long turn, then resume.

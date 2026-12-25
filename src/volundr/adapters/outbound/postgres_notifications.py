@@ -9,6 +9,7 @@ scheduled deliveries and, when it carries an image, its pending image copy
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
 from typing import Any
@@ -17,22 +18,29 @@ from uuid import UUID, uuid4
 import asyncpg
 
 from niuu.domain.notifications import (
+    AttachmentKind,
     NotificationImageRef,
     NotificationImageSourceKind,
     NotificationSpeak,
 )
 from volundr.adapters.outbound._jsonb import dumps_jsonb, scrub_text
 from volundr.domain.notification_ports import (
+    LegacyImageBackfillRepository,
     NotificationDeliveryRepository,
     NotificationImageRepository,
     NotificationRepository,
     NotificationRuleRepository,
+    NotificationThumbnailRepository,
 )
 from volundr.domain.notifications import (
     COPY_OF_KEY,
+    AttachmentThumbContent,
     ClaimedDelivery,
     DeliveryStatus,
+    LegacyNotificationImage,
     Notification,
+    NotificationAttachment,
+    NotificationAttachmentState,
     NotificationCandidate,
     NotificationDelivery,
     NotificationImage,
@@ -47,9 +55,14 @@ from volundr.domain.notifications import (
     NotificationRuleMatch,
     NotificationScope,
     NotificationStoreUnavailableError,
+    NotificationThumbState,
+    PendingAttachmentThumb,
     PendingNotificationImage,
     ProcessedNotificationImage,
     ReadWatermark,
+    RenderedThumbnail,
+    ThumbnailOutcome,
+    ThumbSettle,
     rule_owner_keys,
     rules_matching,
 )
@@ -92,6 +105,37 @@ ON CONFLICT (notification_id) DO NOTHING"""
 SELECT_IMAGE_STATES_SQL = """SELECT notification_id, state, alt, mime, width, height, error
 FROM forge_notification_images
 WHERE notification_id = ANY($1::uuid[])"""
+
+# Attachments (LEX-3057), recorded in the notification's own transaction.
+INSERT_ATTACHMENT_SQL = """INSERT INTO forge_notification_attachments
+    (notification_id, idx, file_id, source_session_id, role, kind, name, mime, size,
+     sha256, label, alt, state, error, thumb_state)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+ON CONFLICT (notification_id, idx) DO NOTHING"""
+
+# A page's attachments; never the thumbnail bytes.
+SELECT_ATTACHMENTS_SQL = """SELECT notification_id, idx, file_id, source_session_id, role,
+    kind, name, mime, size, sha256, label, alt, state, error, thumb_state, thumb_mime,
+    thumb_size, thumb_sha256, poster_w, poster_h, thumb_error
+FROM forge_notification_attachments
+WHERE notification_id = ANY($1::uuid[])
+ORDER BY notification_id, idx"""
+
+# Run in the projection transaction of the superseding row: the same owner, the same
+# stream (the one sent, else the session), an earlier seq.
+SUPERSEDE_SQL = """UPDATE forge_notifications SET superseded_by_notification_id = $5
+WHERE owner_id = $1 AND correlation_id = $2
+  AND COALESCE(metadata->>'stream', session_id::text) IS NOT DISTINCT FROM $3
+  AND seq < $4 AND superseded_by_notification_id IS NULL AND id <> $5
+RETURNING id"""
+
+SELECT_SUPERSEDED_BY_SQL = """SELECT id FROM forge_notifications
+WHERE superseded_by_notification_id = $1 ORDER BY seq"""
+
+SELECT_EXISTING_IDS_SQL = "SELECT id FROM forge_notifications WHERE id = ANY($1::uuid[])"
+
+SELECT_REFERENCED_DIGESTS_SQL = """SELECT DISTINCT sha256 FROM forge_notification_attachments
+WHERE state = 'ready' AND sha256 = ANY($1::text[])"""
 
 INSERT_DELIVERY_SQL = """INSERT INTO forge_notification_deliveries
     (id, notification_id, rule_id, sink)
@@ -153,6 +197,56 @@ def row_to_notification(row: asyncpg.Record | dict) -> Notification:
         resolved_at=row.get("resolved_at"),
         resolved_by_notification_id=row.get("resolved_by_notification_id"),
         resolution=row.get("resolution"),
+        # .get: rows from the migrated table always carry it (000131).
+        superseded_by=row.get("superseded_by_notification_id"),
+        # .get: rows from the migrated table always carry it (000134).
+        spoken_at=row.get("spoken_at"),
+    )
+
+
+def row_to_attachment(row: asyncpg.Record | dict) -> NotificationAttachment:
+    return NotificationAttachment(
+        index=row["idx"],
+        role=row["role"],
+        file_id=row["file_id"],
+        kind=row["kind"],
+        name=row["name"],
+        mime=row["mime"],
+        size=row["size"],
+        sha256=row["sha256"],
+        label=row["label"],
+        alt=row["alt"],
+        source_session_id=row["source_session_id"],
+        state=NotificationAttachmentState(row["state"]),
+        error=row["error"],
+        # .get: rows from the migrated table always carry these (000132).
+        thumb_state=NotificationThumbState(row.get("thumb_state") or "none"),
+        thumb_mime=row.get("thumb_mime"),
+        thumb_size=row.get("thumb_size"),
+        thumb_sha256=row.get("thumb_sha256"),
+        poster_w=row.get("poster_w"),
+        poster_h=row.get("poster_h"),
+        thumb_error=row.get("thumb_error"),
+    )
+
+
+def _attachment_args(notification_id: UUID, attachment: NotificationAttachment) -> tuple:
+    return (
+        notification_id,
+        attachment.index,
+        scrub_text(attachment.file_id),
+        attachment.source_session_id,
+        attachment.role.value,
+        attachment.kind.value,
+        scrub_text(attachment.name),
+        scrub_text(attachment.mime),
+        attachment.size,
+        attachment.sha256,
+        scrub_text(attachment.label),
+        scrub_text(attachment.alt),
+        attachment.state.value,
+        scrub_text(attachment.error),
+        attachment.thumb_state.value,
     )
 
 
@@ -176,19 +270,29 @@ def row_to_image(row: asyncpg.Record | dict) -> NotificationImage:
 async def attach_images(
     executor: asyncpg.Pool | asyncpg.Connection, notifications: list[Notification]
 ) -> list[Notification]:
-    """Return ``notifications`` with their image state (one query for the whole page)."""
+    """Return ``notifications`` with their image state and attachments (one query each
+    for the whole page)."""
     if not notifications:
         return notifications
     rows = await executor.fetch(
         SELECT_IMAGE_STATES_SQL, [notification.id for notification in notifications]
     )
     images = {row["notification_id"]: row_to_image(row) for row in rows}
-    return [
-        notification.model_copy(update={"image": images[notification.id]})
-        if notification.id in images
-        else notification
-        for notification in notifications
-    ]
+    attachment_rows = await executor.fetch(
+        SELECT_ATTACHMENTS_SQL, [notification.id for notification in notifications]
+    )
+    attachments: dict[UUID, list[NotificationAttachment]] = {}
+    for row in attachment_rows or []:
+        attachments.setdefault(row["notification_id"], []).append(row_to_attachment(row))
+    out = []
+    for notification in notifications:
+        update: dict[str, Any] = {}
+        if notification.id in images:
+            update["image"] = images[notification.id]
+        if notification.id in attachments:
+            update["attachments"] = attachments[notification.id]
+        out.append(notification.model_copy(update=update) if update else notification)
+    return out
 
 
 def row_to_rule(row: asyncpg.Record | dict) -> NotificationRule:
@@ -250,8 +354,18 @@ def _candidate_args(candidate: NotificationCandidate) -> tuple:
     )
 
 
-def scope_clause(scope: NotificationScope, params: list[Any]) -> str:
-    """SQL predicate for a reader's scope, mirroring ``notification_visible_to``."""
+#: Whether a ``forge_notifications`` row is an original, not somebody's recipient copy.
+NOT_A_COPY_SQL = f"metadata->>'{COPY_OF_KEY}' IS NULL"
+
+
+def scope_clause(
+    scope: NotificationScope, params: list[Any], *, not_a_copy: str = NOT_A_COPY_SQL
+) -> str:
+    """SQL predicate for a reader's scope, mirroring ``notification_visible_to``.
+
+    ``not_a_copy`` says how a row is known not to be about a recipient copy, for a table
+    that only names the notification.
+    """
     if scope.everyone:
         return "TRUE"
     params.append(scope.user_id)
@@ -261,10 +375,7 @@ def scope_clause(scope: NotificationScope, params: list[Any]) -> str:
     params.append(scope.tenant_id)
     tenant = f"${len(params)}"
     # Another person's recipient copy stays theirs: the admin sees the original.
-    return (
-        f"(owner_id = {user} OR (COALESCE(tenant_id, '') IN ('', {tenant}) "
-        f"AND metadata->>'{COPY_OF_KEY}' IS NULL))"
-    )
+    return f"(owner_id = {user} OR (COALESCE(tenant_id, '') IN ('', {tenant}) AND {not_a_copy}))"
 
 
 def feed_sql(
@@ -347,6 +458,23 @@ class PostgresNotificationRepository(NotificationRepository):
                     if candidate.image is not None:
                         notification = await self._schedule_image(
                             conn, notification, candidate.image
+                        )
+                    if candidate.attachments:
+                        await conn.executemany(
+                            INSERT_ATTACHMENT_SQL,
+                            [_attachment_args(notification.id, a) for a in candidate.attachments],
+                        )
+                        notification = notification.model_copy(
+                            update={"attachments": list(candidate.attachments)}
+                        )
+                    if notification.supersedes:
+                        await conn.fetch(
+                            SUPERSEDE_SQL,
+                            notification.owner_id,
+                            notification.supersedes,
+                            notification.stream,
+                            notification.seq,
+                            notification.id,
                         )
                     created.append(notification)
                 if created:
@@ -586,6 +714,21 @@ class PostgresNotificationRepository(NotificationRepository):
         )
         return await self._reread([row["id"] for row in rows])
 
+    async def mark_spoken(
+        self, owner_id: str, notification_id: UUID, *, spoken_at: datetime
+    ) -> Notification | None:
+        row = await self._pool.fetchrow(
+            "UPDATE forge_notifications SET spoken_at = $3 "
+            "WHERE owner_id = $1 AND id = $2 AND spoken_at IS NULL RETURNING id",
+            owner_id,
+            notification_id,
+            spoken_at,
+        )
+        if row is None:
+            return None
+        changed = await self._reread([row["id"]])
+        return changed[0] if changed else None
+
     async def resolve_correlated(
         self,
         owner_id: str,
@@ -613,6 +756,22 @@ class PostgresNotificationRepository(NotificationRepository):
             resolved_by,
         )
         return await self._reread([row["id"] for row in rows])
+
+    async def list_superseded_by(self, notification_id: UUID) -> list[Notification]:
+        rows = await self._pool.fetch(SELECT_SUPERSEDED_BY_SQL, notification_id)
+        return await self._reread([row["id"] for row in rows])
+
+    async def existing_ids(self, notification_ids: list[UUID]) -> set[UUID]:
+        if not notification_ids:
+            return set()
+        rows = await self._pool.fetch(SELECT_EXISTING_IDS_SQL, notification_ids)
+        return {row["id"] for row in rows}
+
+    async def referenced_attachment_digests(self, digests: list[str]) -> set[str]:
+        if not digests:
+            return set()
+        rows = await self._pool.fetch(SELECT_REFERENCED_DIGESTS_SQL, digests)
+        return {row["sha256"] for row in rows}
 
     async def latest_milestone_seqs(self, session_ids: list[UUID]) -> dict[UUID, int]:
         if not session_ids:
@@ -972,3 +1131,204 @@ class PostgresNotificationImageRepository(NotificationImageRepository):
         if row is None:
             return None
         return NotificationImageContent(mime=row["mime"], content=bytes(row["content"]))
+
+
+# Attachment thumbnails (LEX-3062). Claims and settles mirror the image copies.
+CLAIM_PENDING_THUMBS_SQL = """WITH due AS (
+    SELECT notification_id, idx FROM forge_notification_attachments
+    WHERE thumb_state = 'pending'
+      AND (thumb_lease_until IS NULL OR thumb_lease_until <= now())
+    ORDER BY created_at
+    FOR UPDATE SKIP LOCKED
+    LIMIT $1
+)
+UPDATE forge_notification_attachments a
+SET thumb_attempts = a.thumb_attempts + 1,
+    thumb_lease_until = now() + make_interval(secs => $2::double precision),
+    thumb_updated_at = now()
+FROM due
+WHERE a.notification_id = due.notification_id AND a.idx = due.idx
+RETURNING a.notification_id, a.idx, a.kind, a.mime, a.name, a.sha256, a.thumb_attempts"""
+
+_THUMB_SETTLE_GUARD = (
+    "WHERE notification_id = $1 AND idx = $2 AND thumb_attempts = $3 AND thumb_state = 'pending'"
+)
+
+MARK_THUMB_READY_SQL = f"""UPDATE forge_notification_attachments
+SET thumb_state = 'ready', thumb = $4, thumb_mime = $5, thumb_size = $6, thumb_sha256 = $7,
+    poster_w = $8, poster_h = $9, thumb_error = NULL, thumb_lease_until = NULL,
+    thumb_updated_at = now()
+{_THUMB_SETTLE_GUARD}"""
+
+MARK_THUMB_SETTLED_SQL = f"""UPDATE forge_notification_attachments
+SET thumb_state = $4, thumb_error = $5, thumb_lease_until = NULL, thumb_updated_at = now()
+{_THUMB_SETTLE_GUARD}"""
+
+RELEASE_THUMB_SQL = f"""UPDATE forge_notification_attachments
+SET thumb_error = $4, thumb_lease_until = NULL, thumb_updated_at = now()
+{_THUMB_SETTLE_GUARD}"""
+
+SETTLE_ALL_PENDING_THUMBS_SQL = """UPDATE forge_notification_attachments
+SET thumb_state = $1, thumb_error = $2, thumb_lease_until = NULL, thumb_updated_at = now()
+WHERE thumb_state = 'pending'
+  AND (thumb_lease_until IS NULL OR thumb_lease_until <= now())"""
+
+# Settles of one notification's thumbnails take turns on its row, so the settle that
+# leaves none pending sees every other settle committed and is the only one to say so.
+# NO KEY UPDATE: it does not block attachment inserts (their FK takes KEY SHARE).
+LOCK_NOTIFICATION_THUMBS_SQL = "SELECT 1 FROM forge_notifications WHERE id = $1 FOR NO KEY UPDATE"
+
+COUNT_PENDING_THUMBS_SQL = """SELECT count(*) FROM forge_notification_attachments
+WHERE notification_id = $1 AND thumb_state = 'pending'"""
+
+SELECT_THUMB_SQL = """SELECT thumb_mime, thumb_sha256, thumb FROM forge_notification_attachments
+WHERE notification_id = $1 AND idx = $2 AND thumb_state = 'ready'"""
+
+
+def row_to_pending_thumb(row: asyncpg.Record | dict) -> PendingAttachmentThumb:
+    return PendingAttachmentThumb(
+        notification_id=row["notification_id"],
+        index=row["idx"],
+        kind=AttachmentKind(row["kind"]),
+        mime=row["mime"],
+        name=row["name"],
+        sha256=row["sha256"],
+        attempts=row["thumb_attempts"],
+    )
+
+
+class PostgresNotificationThumbnailRepository(NotificationThumbnailRepository):
+    """Attachment thumbnails: lease-based claims, fenced settles and the stored bytes."""
+
+    def __init__(self, pool: asyncpg.Pool, *, max_error_chars: int, **_extra: object) -> None:
+        if max_error_chars < 1:
+            raise ValueError("max_error_chars must be at least 1")
+        self._pool = pool
+        self._max_error_chars = max_error_chars
+
+    async def claim_pending(
+        self, *, limit: int, lease_seconds: float
+    ) -> list[PendingAttachmentThumb]:
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        rows = await self._pool.fetch(CLAIM_PENDING_THUMBS_SQL, limit, float(lease_seconds))
+        return [row_to_pending_thumb(row) for row in rows]
+
+    async def _settle(
+        self, pending: PendingAttachmentThumb, sql: str, *values: object
+    ) -> ThumbSettle:
+        """Run one fenced settle under the notification's lock and say whether it was
+        the notification's last pending thumbnail."""
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(LOCK_NOTIFICATION_THUMBS_SQL, pending.notification_id)
+                result = await conn.execute(
+                    sql, pending.notification_id, pending.index, pending.attempts, *values
+                )
+                if result != "UPDATE 1":
+                    return ThumbSettle(applied=False)
+                left = await conn.fetchval(COUNT_PENDING_THUMBS_SQL, pending.notification_id)
+                return ThumbSettle(applied=True, completed=left == 0)
+
+    async def mark_ready(
+        self, pending: PendingAttachmentThumb, thumb: RenderedThumbnail
+    ) -> ThumbSettle:
+        return await self._settle(
+            pending,
+            MARK_THUMB_READY_SQL,
+            thumb.content,
+            thumb.mime,
+            len(thumb.content),
+            hashlib.sha256(thumb.content).hexdigest(),
+            thumb.width,
+            thumb.height,
+        )
+
+    async def mark_settled(
+        self, pending: PendingAttachmentThumb, *, outcome: ThumbnailOutcome, error: str
+    ) -> ThumbSettle:
+        return await self._settle(
+            pending,
+            MARK_THUMB_SETTLED_SQL,
+            outcome.value,
+            scrub_text(error[: self._max_error_chars]),
+        )
+
+    async def release_for_retry(self, pending: PendingAttachmentThumb, *, error: str) -> bool:
+        result = await self._pool.execute(
+            RELEASE_THUMB_SQL,
+            pending.notification_id,
+            pending.index,
+            pending.attempts,
+            scrub_text(error[: self._max_error_chars]),
+        )
+        return result == "UPDATE 1"
+
+    async def settle_all_pending(self, *, outcome: ThumbnailOutcome, error: str) -> int:
+        result = await self._pool.execute(
+            SETTLE_ALL_PENDING_THUMBS_SQL, outcome.value, scrub_text(error[: self._max_error_chars])
+        )
+        return int(result.rsplit(" ", 1)[-1])
+
+    async def get_thumb(self, notification_id: UUID, index: int) -> AttachmentThumbContent | None:
+        row = await self._pool.fetchrow(SELECT_THUMB_SQL, notification_id, index)
+        if row is None:
+            return None
+        return AttachmentThumbContent(
+            mime=row["thumb_mime"], sha256=row["thumb_sha256"], content=bytes(row["thumb"])
+        )
+
+
+# Legacy images to map to attachments (LEX-3065): settled rows whose notification has
+# no attachment yet, keyset-paged oldest first. Read only: the legacy table is kept.
+SELECT_UNMAPPED_IMAGES_SQL = """SELECT i.notification_id, n.session_id, i.source_kind,
+    i.source_ref, i.alt, i.state, i.mime, i.error, i.content, i.created_at
+FROM forge_notification_images i
+JOIN forge_notifications n ON n.id = i.notification_id
+WHERE i.state IN ('ready', 'failed')
+  AND ($1::timestamptz IS NULL OR (i.created_at, i.notification_id) > ($1, $2::uuid))
+  AND NOT EXISTS (
+      SELECT 1 FROM forge_notification_attachments a WHERE a.notification_id = i.notification_id
+  )
+ORDER BY i.created_at, i.notification_id
+LIMIT $3"""
+
+
+class PostgresLegacyImageBackfillRepository(LegacyImageBackfillRepository):
+    """Reads ``forge_notification_images`` and records attachments (LEX-3065)."""
+
+    def __init__(self, pool: asyncpg.Pool, **_extra: object) -> None:
+        self._pool = pool
+
+    async def list_unmapped(
+        self, *, after: tuple[datetime, UUID] | None, limit: int
+    ) -> list[LegacyNotificationImage]:
+        created_at, notification_id = after if after is not None else (None, None)
+        rows = await self._pool.fetch(
+            SELECT_UNMAPPED_IMAGES_SQL, created_at, notification_id, limit
+        )
+        return [
+            LegacyNotificationImage(
+                notification_id=row["notification_id"],
+                session_id=row["session_id"],
+                source_kind=row["source_kind"],
+                source_ref=row["source_ref"],
+                alt=row["alt"],
+                state=NotificationImageState(row["state"]),
+                mime=row["mime"],
+                error=row["error"],
+                content=bytes(row["content"]) if row["content"] is not None else None,
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    async def insert_attachment(
+        self, notification_id: UUID, attachment: NotificationAttachment
+    ) -> bool:
+        result = await self._pool.execute(
+            INSERT_ATTACHMENT_SQL, *_attachment_args(notification_id, attachment)
+        )
+        return result.rsplit(" ", 1)[-1] == "1"

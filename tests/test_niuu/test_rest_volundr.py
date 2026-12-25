@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -19,91 +18,11 @@ from starlette.responses import Response as StarletteResponse
 
 from identity.adapters.identity import AllowAllIdentityAdapter
 from niuu.adapters.inbound.rest_volundr import create_volundr_router
-from niuu.domain.models import InstanceKind, InstanceVisibility, Principal, RegisteredInstance
+from niuu.domain.models import Principal, RegisteredInstance
+from tests.support.guild_instances import StubInstanceService, make_instance
 
-
-def _instance(
-    instance_id: str,
-    *,
-    base_url: str,
-    tenant_id: str = "tenant-a",
-    enabled: bool = True,
-    is_default: bool = False,
-    tags: list[str] | None = None,
-    config: dict[str, Any] | None = None,
-) -> RegisteredInstance:
-    now = datetime.now(UTC)
-    # These fixtures exist to exercise aggregate-routing behavior, not the
-    # transport-security policy, so http:// fixtures opt into plaintext by
-    # default; a test exercising that policy itself overrides
-    # allow_plaintext explicitly (see test_guild_transport.py /
-    # test_rest_ravn.py's dedicated transport-security tests).
-    merged_config: dict[str, Any] = {"allow_plaintext": True, **(config or {})}
-    return RegisteredInstance(
-        id=instance_id,
-        kind=InstanceKind.VOLUNDR,
-        slug=instance_id,
-        name=f"Instance {instance_id}",
-        base_url=base_url,
-        visibility=InstanceVisibility.TENANT,
-        owner_id=None,
-        tenant_id=tenant_id,
-        enabled=enabled,
-        is_default=is_default,
-        config=merged_config,
-        created_at=now,
-        updated_at=now,
-        tags=tags or [],
-    )
-
-
-class StubInstanceService:
-    def __init__(self, instances: list[RegisteredInstance]) -> None:
-        self.instances = instances
-
-    async def list_visible(
-        self,
-        principal: Principal,
-        *,
-        kind: InstanceKind | None = None,
-        enabled_only: bool = False,
-        tags: list[str] | None = None,
-        match: str = "all",
-    ) -> list[RegisteredInstance]:
-        def _matches(instance: RegisteredInstance) -> bool:
-            if not tags:
-                return True
-            have = set(instance.tags)
-            want = set(tags)
-            return bool(have & want) if match == "any" else want <= have
-
-        return [
-            instance
-            for instance in self.instances
-            if (kind is None or instance.kind == kind)
-            and (instance.enabled or not enabled_only)
-            and instance.tenant_id == principal.tenant_id
-            and _matches(instance)
-        ]
-
-    async def list_for_delivery(
-        self, *, kind: InstanceKind | None = None
-    ) -> list[RegisteredInstance]:
-        return [
-            instance
-            for instance in self.instances
-            if (kind is None or instance.kind == kind) and instance.enabled
-        ]
-
-    async def get_visible(
-        self,
-        principal: Principal,
-        instance_id: str,
-    ) -> RegisteredInstance | None:
-        for instance in await self.list_visible(principal, kind=InstanceKind.VOLUNDR):
-            if instance.id == instance_id:
-                return instance
-        return None
+# Shared with the other facade tests through tests.support (LEX-3349).
+_instance = make_instance
 
 
 def _client(
@@ -4303,6 +4222,33 @@ def test_create_team_passes_the_forges_refusal_through() -> None:
     assert "exactly one member must lead" in response.json()["detail"]
 
 
+@pytest.mark.parametrize("carrier", ["header", "token", "access_token"])
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+@respx.mock(assert_all_mocked=True)
+def test_session_forge_mcp_refuses_scoped_credentials_in_every_carrier(carrier, method) -> None:
+    """Forwarding drops the query string, so the Guild checks every carrier itself."""
+    import jwt
+
+    client = _client([_instance("beta", base_url="http://beta")])
+    claims = {"token_use": "forge_session", "scopes": ["forge:notify"], "workload_session_id": "s2"}
+    token = jwt.encode({"sub": "u", **claims}, "synthetic-signing-key-0123456789abcdef", "HS256")
+    headers = _headers()
+    params = None
+    if carrier == "header":
+        headers = {**headers, "Authorization": f"Bearer {token}"}
+    else:
+        params = {carrier: token}
+    response = client.request(
+        method,
+        "/api/v1/forge/sessions/s2/forge-mcp",
+        headers=headers,
+        params=params,
+        json={"grants": ["message"]} if method == "PUT" else None,
+    )
+    assert response.status_code == 403
+    assert not respx.calls
+
+
 @respx.mock
 @pytest.mark.parametrize(
     "answer",
@@ -4434,3 +4380,179 @@ def test_people_search_that_is_not_a_list_is_a_bad_gateway() -> None:
     response = client.get("/api/v1/forge/participant-candidates", headers=_headers())
 
     assert response.status_code == 502
+
+
+@respx.mock
+def test_spoken_report_is_forwarded_to_the_named_node_and_tagged() -> None:
+    client = _client(
+        [
+            _instance("alpha", base_url="http://alpha", is_default=True),
+            _instance("beta", base_url="http://beta"),
+        ]
+    )
+    nid = "11111111-1111-1111-1111-111111111111"
+    route = respx.put(f"http://beta/api/v1/forge/notifications/{nid}/spoken").mock(
+        return_value=Response(200, json={"id": nid, "spoken_at": "2026-12-09T14:02:00Z"})
+    )
+
+    response = client.put(
+        f"/api/v1/forge/notifications/{nid}/spoken?instance_id=beta",
+        headers=_headers(),
+        json={"spoken_at": "2026-12-09T14:02:00Z"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["spoken_at"] == "2026-12-09T14:02:00Z"
+    assert response.json()["instance_id"] == "beta"
+    assert json.loads(route.calls.last.request.content) == {"spoken_at": "2026-12-09T14:02:00Z"}
+
+
+@respx.mock
+def test_spoken_report_refusals_pass_through() -> None:
+    client = _client([_instance("alpha", base_url="http://alpha", is_default=True)])
+    nid = "11111111-1111-1111-1111-111111111111"
+    respx.put(f"http://alpha/api/v1/forge/notifications/{nid}/spoken").mock(
+        return_value=Response(409, json={"detail": "carries no speak"})
+    )
+
+    response = client.put(f"/api/v1/forge/notifications/{nid}/spoken", headers=_headers())
+
+    assert response.status_code == 409
+    assert "carries no speak" in response.text
+
+
+def _credential_client(answer: StarletteResponse) -> tuple[TestClient, list[dict[str, Any]]]:
+    embedded = FastAPI()
+    seen: list[dict[str, Any]] = []
+
+    @embedded.get("/api/v1/forge/sessions/local-s1")
+    async def get_local_session() -> dict[str, Any]:
+        return {"id": "local-s1", "name": "Local", "status": "running"}
+
+    @embedded.post("/api/v1/forge/sessions/local-s1/forge-session-credential")
+    async def issue(request: Request) -> StarletteResponse:
+        seen.append(await request.json())
+        return answer
+
+    client = _client(
+        [
+            _instance(
+                "local",
+                base_url="embedded://local-forge",
+                is_default=True,
+                config={"transport": "embedded"},
+            )
+        ],
+        embedded_forge_app=embedded,
+    )
+    return client, seen
+
+
+def test_session_credential_is_served_by_the_local_forge_uncached() -> None:
+    from starlette.responses import JSONResponse
+
+    client, seen = _credential_client(
+        JSONResponse(
+            {"token": "synthetic", "grants": ["message"], "launch_id": "l", "expires_at": 1}
+        )
+    )
+    response = client.post(
+        "/api/v1/forge/sessions/local-s1/forge-session-credential",
+        headers=_headers(),
+        json={"launch_id": "l", "broker_accepts_token": True},
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["grants"] == ["message"]
+    assert seen == [{"launch_id": "l", "broker_accepts_token": True}]
+
+
+def test_session_credential_204_and_refusals_pass_through() -> None:
+    client, _ = _credential_client(StarletteResponse(status_code=204))
+    none = client.post(
+        "/api/v1/forge/sessions/local-s1/forge-session-credential",
+        headers=_headers(),
+        json={"launch_id": "l", "broker_accepts_token": False},
+    )
+    assert none.status_code == 204 and none.content == b""
+    assert none.headers["cache-control"] == "no-store"
+    client, _ = _credential_client(
+        StarletteResponse(content=b'{"detail":"stopped"}', status_code=409)
+    )
+    refused = client.post(
+        "/api/v1/forge/sessions/local-s1/forge-session-credential",
+        headers=_headers(),
+        json={"launch_id": "l", "broker_accepts_token": True},
+    )
+    assert refused.status_code == 409
+
+
+@respx.mock(assert_all_mocked=True)
+def test_session_credential_lookup_never_leaves_the_node() -> None:
+    """No Guild owner probe: the caller's bearer never reaches another node."""
+    embedded = FastAPI()
+    client = _client(
+        [
+            _instance(
+                "local",
+                base_url="embedded://local-forge",
+                is_default=True,
+                config={"transport": "embedded"},
+            ),
+            _instance("beta", base_url="http://beta"),
+        ],
+        embedded_forge_app=embedded,
+    )
+    path = "/api/v1/forge/sessions/s2/forge-session-credential"
+    posted = client.post(
+        path, headers=_headers(), json={"launch_id": "l", "broker_accepts_token": True}
+    )
+    fetched = client.get(path, headers=_headers())
+    assert posted.status_code == 404
+    assert fetched.status_code in {404, 405}
+    assert not respx.calls
+
+
+@respx.mock(assert_all_mocked=True)
+def test_session_credential_needs_a_local_forge() -> None:
+    client = _client([_instance("beta", base_url="http://beta", is_default=True)])
+    response = client.post(
+        "/api/v1/forge/sessions/s2/forge-session-credential",
+        headers=_headers(),
+        json={"launch_id": "l", "broker_accepts_token": True},
+    )
+    assert response.status_code == 503
+    assert not respx.calls
+
+
+@pytest.mark.parametrize("carrier", ["header", "token", "access_token"])
+@pytest.mark.parametrize(
+    "claims",
+    [
+        {"token_use": "valkyrie_build", "scopes": ["forge:session:create"]},
+        {"type": "pat", "scope": "forge:session:create"},
+    ],
+)
+def test_session_credential_refuses_scoped_credentials_in_every_carrier(carrier, claims) -> None:
+    """Forwarding drops the query string, so the gateway checks every carrier itself."""
+    import jwt
+    from starlette.responses import JSONResponse
+
+    client, seen = _credential_client(
+        JSONResponse({"token": "synthetic", "grants": [], "launch_id": "l", "expires_at": 1})
+    )
+    token = jwt.encode({"sub": "u", **claims}, "synthetic-signing-key-0123456789abcdef", "HS256")
+    headers = _headers()
+    params = None
+    if carrier == "header":
+        headers = {**headers, "Authorization": f"Bearer {token}"}
+    else:
+        params = {carrier: token}
+    response = client.post(
+        "/api/v1/forge/sessions/local-s1/forge-session-credential",
+        headers=headers,
+        params=params,
+        json={"launch_id": "l", "broker_accepts_token": True},
+    )
+    assert response.status_code == 403
+    assert seen == []

@@ -1,0 +1,10 @@
+←  ☒ Fruit  ✔ Submit  →
+
+Review your answers
+
+ ● Which fruits should go in the salad?
+   → Banana, "A custom fruit answer that is long enough to wrap past the right edge of this pane, which is one hundred
+   and twenty columns wide"
+
+❯ 1. Submit answers
+  2. Cancel
