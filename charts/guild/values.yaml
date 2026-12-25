@@ -161,6 +161,9 @@ guild:
   # GET /api/v1/forge/guild with the node this Guild targets by default; empty
   # answers 404 there.
   url: ""
+  # -- Origin where the owner reads their projects, e.g. https://projects.example.com.
+  # Lexi learns it from the same answer; empty: there is none.
+  projectsUrl: ""
   # -- Relay requests the Forges sign for their sessions (docs/operator/forge-peering.md).
   # Which Forge may sign, and for which tenants, is config.peer_tenants on its entry in
   # registry.instances; a Forge without it signs for nobody.

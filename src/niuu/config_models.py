@@ -490,6 +490,11 @@ class GuildMembershipConfig(BaseModel):
     )
     instance_name: str = Field(default="", description="That instance's display name.")
     instance_slug: str = Field(default="", description="That instance's slug.")
+    projects_url: str = Field(
+        default="",
+        description="Origin where the Guild's owner reads their projects, which clients "
+        "learn from GET /api/v1/forge/guild; empty when there is none.",
+    )
     peering: GuildPeeringConfig = Field(default_factory=GuildPeeringConfig)
 
     @model_validator(mode="after")
@@ -498,6 +503,13 @@ class GuildMembershipConfig(BaseModel):
         self.instance_id = self.instance_id.strip()
         self.instance_name = self.instance_name.strip()
         self.instance_slug = self.instance_slug.strip()
+        self.projects_url = self.projects_url.strip().rstrip("/")
+        if self.projects_url and not re.match(r"^https?://[^/\s]+$", self.projects_url):
+            raise ValueError(
+                f"guild.projects_url {self.projects_url!r} must be an http(s) origin without a path"
+            )
+        if self.projects_url and not self.url:
+            raise ValueError("guild.projects_url is served with the Guild, so set guild.url")
         if self.url and not re.match(r"^https?://[^/\s]+(/\S*)?$", self.url):
             raise ValueError(f"guild.url {self.url!r} must be an http(s) URL")
         instance = (self.instance_id, self.instance_name, self.instance_slug)
@@ -522,7 +534,9 @@ class GuildMembershipConfig(BaseModel):
             if self.instance_id
             else None
         )
-        return GuildMembership(guild_url=self.url, instance=instance)
+        return GuildMembership(
+            guild_url=self.url, instance=instance, projects_url=self.projects_url
+        )
 
 
 class SessionPreviewConfig(BaseModel):

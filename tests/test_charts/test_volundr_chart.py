@@ -2056,6 +2056,8 @@ class TestGuildMembership:
             "guild.instanceName=Valhalla",
             "--set",
             "guild.instanceSlug=valhalla",
+            "--set",
+            "guild.projectsUrl=https://projects.example",
         )
 
         assert config["guild"] == {
@@ -2063,6 +2065,7 @@ class TestGuildMembership:
             "instance_id": "ae40cfda-426a-46b4-a080-1ad668000859",
             "instance_name": "Valhalla",
             "instance_slug": "valhalla",
+            "projects_url": "https://projects.example",
         }
         assert GuildMembershipConfig(**config["guild"]).membership() is not None
 
@@ -2087,6 +2090,14 @@ class TestGuildMembership:
         assert "guild" not in self._config("guild")
         config = self._config("guild", "--set", "guild.url=https://yggdrasil.niuu.world")
         assert config["guild"] == {"url": "https://yggdrasil.niuu.world"}
+        config = self._config(
+            "guild",
+            "--set",
+            "guild.url=https://yggdrasil.niuu.world",
+            "--set",
+            "guild.projectsUrl=https://projects.example",
+        )
+        assert config["guild"]["projects_url"] == "https://projects.example"
 
 
 @pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is required")

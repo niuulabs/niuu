@@ -33,10 +33,15 @@ class GuildInstance:
 
 @dataclass(frozen=True)
 class GuildMembership:
-    """The Guild's public origin and, when known, this host's instance in it."""
+    """The Guild's public origin and, when known, this host's instance in it.
+
+    ``projects_url`` is where the Guild's owner reads their projects (a read-only
+    page of a Ledger); empty when the Guild has none.
+    """
 
     guild_url: str
     instance: GuildInstance | None = None
+    projects_url: str = ""
 
     def wire(self) -> dict[str, Any]:
         """The ``GET /api/v1/forge/guild`` body."""
@@ -45,4 +50,5 @@ class GuildMembership:
             "instance_id": self.instance.id if self.instance else None,
             "instance_name": self.instance.name if self.instance else None,
             "instance_slug": self.instance.slug if self.instance else None,
+            "projects_url": self.projects_url or None,
         }
