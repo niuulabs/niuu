@@ -1,7 +1,6 @@
 import * as yaml from 'js-yaml';
 import type {
   CliTool,
-  McpServerConfig,
   ResourceConfig,
   RuleConfig,
   SessionSource,
@@ -16,18 +15,9 @@ interface PresetYamlDoc {
   model?: string | null;
   system_prompt?: string | null;
   resource_config?: Record<string, string | undefined>;
-  mcp_servers?: Array<{
-    name: string;
-    type: string;
-    command?: string;
-    url?: string;
-    args?: string[];
-    env?: Record<string, string>;
-  }>;
   terminal_sidecar?: { enabled: boolean; allowed_commands: string[] };
   skills?: Array<{ name: string; path?: string; inline?: string }>;
   rules?: Array<{ path?: string; inline?: string }>;
-  env_vars?: Record<string, string>;
   env_secret_refs?: string[];
   source?:
     | { type: 'git'; repo: string; branch: string }
@@ -38,7 +28,6 @@ interface PresetYamlDoc {
       }
     | null;
   integration_ids?: string[];
-  setup_scripts?: string[];
   workload_config?: WorkloadConfig;
 }
 
@@ -48,17 +37,17 @@ export interface PresetRuntimeFields {
   model: string;
   systemPrompt: string;
   resourceConfig: ResourceConfig;
-  mcpServers: McpServerConfig[];
   terminalSidecar: TerminalSidecarConfig;
   skills: SkillConfig[];
   rules: RuleConfig[];
-  envVars: Record<string, string>;
   envSecretRefs: string[];
   source: SessionSource | null;
   integrationIds: string[];
-  setupScripts: string[];
   workloadConfig: WorkloadConfig;
 }
+
+/** Keys a session create does not carry. Refused, so nothing typed is silently dropped. */
+const UNAPPLIED_KEYS = ['env_vars', 'setup_scripts', 'mcp_servers'];
 
 export function serializePresetYaml(fields: PresetRuntimeFields): string {
   const doc: PresetYamlDoc = {
@@ -68,28 +57,15 @@ export function serializePresetYaml(fields: PresetRuntimeFields): string {
     system_prompt: fields.systemPrompt || null,
     resource_config:
       Object.keys(fields.resourceConfig).length > 0 ? fields.resourceConfig : undefined,
-    mcp_servers:
-      fields.mcpServers.length > 0
-        ? fields.mcpServers.map((server) => ({
-            name: server.name,
-            type: server.type,
-            ...(server.command ? { command: server.command } : {}),
-            ...(server.url ? { url: server.url } : {}),
-            ...(server.args?.length ? { args: server.args } : {}),
-            ...(server.env && Object.keys(server.env).length > 0 ? { env: server.env } : {}),
-          }))
-        : undefined,
     terminal_sidecar: {
       enabled: fields.terminalSidecar.enabled,
       allowed_commands: fields.terminalSidecar.allowedCommands,
     },
     skills: fields.skills.length > 0 ? fields.skills : undefined,
     rules: fields.rules.length > 0 ? fields.rules : undefined,
-    env_vars: Object.keys(fields.envVars).length > 0 ? fields.envVars : undefined,
     env_secret_refs: fields.envSecretRefs.length > 0 ? fields.envSecretRefs : undefined,
     source: fields.source ?? undefined,
     integration_ids: fields.integrationIds.length > 0 ? fields.integrationIds : undefined,
-    setup_scripts: fields.setupScripts.length > 0 ? fields.setupScripts : undefined,
     workload_config:
       Object.keys(fields.workloadConfig).length > 0 ? fields.workloadConfig : undefined,
   };
@@ -103,6 +79,11 @@ export function parsePresetYaml(yamlContent: string): Partial<PresetRuntimeField
   const parsed = yaml.load(yamlContent) as PresetYamlDoc | null;
   if (!parsed || typeof parsed !== 'object') return {};
 
+  const unapplied = UNAPPLIED_KEYS.filter((key) => key in parsed);
+  if (unapplied.length > 0) {
+    throw new Error(`A session does not take ${unapplied.join(', ')}. Remove to continue.`);
+  }
+
   const result: Partial<PresetRuntimeFields> = {};
 
   if (parsed.cli_tool) result.cliTool = parsed.cli_tool as CliTool;
@@ -110,16 +91,6 @@ export function parsePresetYaml(yamlContent: string): Partial<PresetRuntimeField
   if (parsed.model !== undefined) result.model = parsed.model ?? '';
   if (parsed.system_prompt !== undefined) result.systemPrompt = parsed.system_prompt ?? '';
   if (parsed.resource_config) result.resourceConfig = parsed.resource_config;
-  if (parsed.mcp_servers) {
-    result.mcpServers = parsed.mcp_servers.map((server) => ({
-      name: server.name,
-      type: server.type as McpServerConfig['type'],
-      command: server.command,
-      url: server.url,
-      args: server.args,
-      env: server.env,
-    }));
-  }
   if (parsed.terminal_sidecar) {
     result.terminalSidecar = {
       enabled: parsed.terminal_sidecar.enabled,
@@ -128,11 +99,9 @@ export function parsePresetYaml(yamlContent: string): Partial<PresetRuntimeField
   }
   if (parsed.skills) result.skills = parsed.skills;
   if (parsed.rules) result.rules = parsed.rules;
-  if (parsed.env_vars) result.envVars = parsed.env_vars;
   if (parsed.env_secret_refs) result.envSecretRefs = parsed.env_secret_refs;
   if (parsed.source !== undefined) result.source = parsed.source as SessionSource | null;
   if (parsed.integration_ids) result.integrationIds = parsed.integration_ids;
-  if (parsed.setup_scripts) result.setupScripts = parsed.setup_scripts;
   if (parsed.workload_config) result.workloadConfig = parsed.workload_config;
 
   return result;

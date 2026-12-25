@@ -403,21 +403,19 @@ describe('LaunchWizard', () => {
     );
   });
 
-  it('launches with runtime settings without saving a launch spec', async () => {
+  it('launches what was typed in the yaml view without switching back first', async () => {
     const service = createMockVolundrService();
     const saveLaunchSpec = vi.spyOn(service, 'saveLaunchSpec');
     const startSession = vi.spyOn(service, 'startSession');
     wrap(true, vi.fn(), service);
 
     await advanceToRuntime();
-
     fireEvent.click(screen.getByText('show advanced'));
-    fireEvent.click(screen.getByText('add env var'));
-
-    const envInputs = screen.getAllByPlaceholderText(/KEY|value/);
-    fireEvent.change(envInputs[0]!, { target: { value: 'LOG_LEVEL' } });
-    fireEvent.change(envInputs[1]!, { target: { value: 'debug' } });
-
+    fireEvent.click(screen.getByText('edit as yaml'));
+    const yaml = screen.getByPlaceholderText('Launch spec YAML') as HTMLTextAreaElement;
+    fireEvent.change(yaml, {
+      target: { value: yaml.value.replace(/system_prompt:.*/, 'system_prompt: From the yaml') },
+    });
     fireEvent.click(screen.getByTestId('wizard-next'));
     await screen.findByTestId('step-confirm-content');
     await waitFor(() => expect(screen.getByTestId('wizard-next')).toBeEnabled());
@@ -425,9 +423,25 @@ describe('LaunchWizard', () => {
 
     await waitFor(() => expect(startSession).toHaveBeenCalled());
     expect(startSession).toHaveBeenCalledWith(
-      expect.objectContaining({ launchSpec: undefined, launchSpecId: undefined }),
+      expect.objectContaining({ systemPrompt: 'From the yaml' }),
     );
     expect(saveLaunchSpec).not.toHaveBeenCalled();
+  });
+
+  it('stays on the runtime step while the yaml view cannot be applied', async () => {
+    wrap();
+
+    await advanceToRuntime();
+    fireEvent.click(screen.getByText('show advanced'));
+    fireEvent.click(screen.getByText('edit as yaml'));
+    fireEvent.change(screen.getByPlaceholderText('Launch spec YAML'), {
+      target: { value: 'env_vars:\n  LOG_LEVEL: debug' },
+    });
+    fireEvent.click(screen.getByText('hide advanced'));
+    fireEvent.click(screen.getByTestId('wizard-next'));
+
+    expect(screen.getByTestId('step-runtime-content')).toBeInTheDocument();
+    expect(screen.getByText(/does not take env_vars/)).toBeInTheDocument();
   });
 
   it('launches a saved launch spec by id without writing it again', async () => {
@@ -503,18 +517,10 @@ resource_config:
   cpu: "3"
   memory: "12Gi"
   gpu: "1"
-mcp_servers:
-  - name: review-http
-    type: http
-    url: http://localhost:3010/mcp
-env_vars:
-  LOG_LEVEL: debug
 env_secret_refs:
   - openai-key
 integration_ids:
   - github-primary
-setup_scripts:
-  - pnpm lint
 workload_config:
   a2aCardUrl: https://anybrowse.dev/.well-known/agent-card.json
   a2aVisibility: public
@@ -546,9 +552,6 @@ source:
     expect(screen.getByText('~/code/niuu/custom')).toBeInTheDocument();
     expect(screen.getByText('openai-key')).toBeInTheDocument();
     expect(screen.getByText(/github-primary/)).toBeInTheDocument();
-    expect(screen.getByText('review-http')).toBeInTheDocument();
-    expect(screen.getByText('LOG_LEVEL=debug')).toBeInTheDocument();
-    expect(screen.getByText('pnpm lint')).toBeInTheDocument();
     expect(screen.getByText(/Keep answers short\./)).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId('wizard-back'));
@@ -727,71 +730,6 @@ source:
     expect(
       await screen.findByText("This host's tools could not be loaded: no catalogue"),
     ).toBeInTheDocument();
-  });
-
-  it('manages custom mcp servers in advanced runtime settings', async () => {
-    wrap();
-
-    await advanceToRuntime();
-
-    fireEvent.click(screen.getByText('show advanced'));
-
-    fireEvent.click(screen.getByText('add custom server'));
-    fireEvent.change(screen.getByPlaceholderText('filesystem'), {
-      target: { value: 'review-stdio' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('uvx'), {
-      target: { value: 'uvx' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('mcp-filesystem /workspace'), {
-      target: { value: 'mcp-review /workspace' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('KEY'), {
-      target: { value: 'TOKEN' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('value'), {
-      target: { value: 'secret' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'add' }));
-
-    const envRow = screen.getByDisplayValue('TOKEN').parentElement as HTMLElement;
-    fireEvent.click(within(envRow).getByRole('button', { name: 'remove' }));
-    await waitFor(() => {
-      expect(screen.queryByDisplayValue('TOKEN')).not.toBeInTheDocument();
-    });
-
-    fireEvent.change(screen.getByPlaceholderText('KEY'), {
-      target: { value: 'TOKEN' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('value'), {
-      target: { value: 'secret' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'add' }));
-    fireEvent.click(screen.getByRole('button', { name: 'add server' }));
-
-    await screen.findByText('uvx mcp-review /workspace');
-
-    fireEvent.click(screen.getByText('add custom server'));
-    fireEvent.change(screen.getByPlaceholderText('filesystem'), {
-      target: { value: 'review-http' },
-    });
-    fireEvent.change(screen.getByDisplayValue('stdio'), {
-      target: { value: 'http' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('http://localhost:3000/sse'), {
-      target: { value: 'http://localhost:3010/mcp' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'add server' }));
-
-    await screen.findByText('http://localhost:3010/mcp');
-
-    const reviewHttpCard = screen.getByText('review-http').parentElement
-      ?.parentElement as HTMLElement;
-    fireEvent.click(within(reviewHttpCard).getByRole('button', { name: 'remove' }));
-
-    await waitFor(() => {
-      expect(screen.queryByText('http://localhost:3010/mcp')).not.toBeInTheDocument();
-    });
   });
 
   it('navigates to the created session once booting completes', async () => {

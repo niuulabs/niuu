@@ -3,6 +3,7 @@ import type {
   IntegrationConnection,
   SessionDefinition,
   TrackerIssue,
+  VolundrLaunchSpec,
   VolundrTarget,
 } from '../models/volundr.model';
 import {
@@ -207,6 +208,7 @@ export function ConfirmStep({
   targets,
   runsAs,
   sessionTools = [],
+  selectedSpec = null,
 }: {
   form: WizardForm;
   models: Record<string, RuntimeModelDescriptor>;
@@ -217,6 +219,7 @@ export function ConfirmStep({
   runsAs?: SessionRuntimeOffer;
   /** Names of the host's MCP servers this session turns on. */
   sessionTools?: string[];
+  selectedSpec?: VolundrLaunchSpec | null;
 }) {
   const modelLabel = formatModelOption(form.model, models[form.model]);
   const definitionLabel =
@@ -289,15 +292,15 @@ export function ConfirmStep({
           />
         </SectionCard>
 
-        <SectionCard
-          title="Advanced runtime"
-          description="Additional runtime wiring and bootstrap instructions."
-        >
+        <SectionCard title="Advanced runtime" description="Tools and prompt overrides.">
           <ConfirmChipList
             title="MCP servers"
             items={[
               ...sessionTools,
-              ...form.mcpServers.map((server) => server.name),
+              // A catalog spec's own servers are applied by the Forge; a saved spec's are not.
+              ...(selectedSpec?.scope === 'system' ? selectedSpec.mcpServers : []).map(
+                (server) => server.name,
+              ),
               ...integrations
                 .filter(
                   (item) => item.slug === 'mcp' && form.selectedIntegrations.includes(item.id),
@@ -305,18 +308,6 @@ export function ConfirmStep({
                 .map(formatIntegrationLabel),
             ]}
             emptyLabel="No MCP servers attached"
-          />
-          <ConfirmChipList
-            title="Environment"
-            items={form.envVars
-              .filter((entry) => entry.key.trim())
-              .map((entry) => `${entry.key}=${entry.value}`)}
-            emptyLabel="No custom environment variables"
-          />
-          <ConfirmChipList
-            title="Setup scripts"
-            items={form.setupScripts.filter((script) => script.trim())}
-            emptyLabel="No setup scripts"
           />
           {form.systemPrompt.trim() || form.initialPrompt.trim() ? (
             <div className="niuu:rounded-md niuu:border niuu:border-border-subtle niuu:bg-bg-primary niuu:p-3">
