@@ -34,6 +34,10 @@ class MCPServerConfig:
     tools_when_capped: tuple[str, ...] = ()
     #: Tags the machine of a session with this server must carry.
     host_tags: tuple[str, ...] = ()
+    #: Every session gets this server, whether or not it asks for it.
+    default: bool = False
+    #: When and how a session should use the server; joins its system prompt.
+    instructions: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.args, tuple):

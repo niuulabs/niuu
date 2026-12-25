@@ -104,6 +104,33 @@ async def test_no_token_or_no_url_stops_the_start(tmp_path: Path) -> None:
         )
 
 
+async def test_a_server_the_session_can_do_without_waits_for_its_token(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(workload_servers, "_MIN_WAIT_S", 0.01)
+    optional = {**LEDGER, "required": False}
+    exchange = Exchange()
+    exchange.failures = [RuntimeError("away")]
+    keeper = WorkloadServers(tmp_path, exchange)
+
+    [ledger] = await keeper.resolve([optional])
+    token_file = Path(bridge_config(ledger)["credential"]["file"])
+    assert not token_file.exists()
+    async with asyncio.timeout(5):
+        while not token_file.exists():
+            await asyncio.sleep(0.01)
+    await keeper.stop()
+
+
+async def test_a_required_server_stops_the_start_also_after_an_optional_one(tmp_path) -> None:
+    exchange = Exchange()
+    exchange.failures = [RuntimeError("away"), RuntimeError("still away")]
+    with pytest.raises(ProgramError, match="still away"):
+        await WorkloadServers(tmp_path, exchange).resolve(
+            [{**LEDGER, "name": "first", "required": False}, LEDGER]
+        )
+
+
 async def test_a_token_is_renewed_and_a_failure_tried_again(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(workload_servers, "_MIN_WAIT_S", 0.01)
     monkeypatch.setattr(workload_servers, "_RETRY_S", 0.01)

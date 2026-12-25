@@ -599,6 +599,22 @@ class MCPServerEntry(BaseModel):
             "of them. A name the server does not list fails the server. Others ignore it."
         ),
     )
+    default: bool = Field(
+        default=False,
+        description=(
+            "Give this server to every session of this Forge, also one that does not ask for "
+            "it. Such a session starts without the server when it cannot be reached; one that "
+            "asks for it by name does not start. Not with `credential` or `host_tags`, which "
+            "would keep other sessions from starting."
+        ),
+    )
+    instructions: str = Field(
+        default="",
+        description=(
+            "When and how to use this server, added to the system prompt of every session "
+            "that has it."
+        ),
+    )
 
     @model_validator(mode="after")
     def _program_is_the_command(self) -> "MCPServerEntry":
@@ -627,6 +643,16 @@ class MCPServerEntry(BaseModel):
             raise ValueError(
                 f"mcp_servers entry {self.name!r}: workload_audience is for a url, and takes "
                 "the place of credential"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _default_starts_every_session(self) -> "MCPServerEntry":
+        if self.default and (self.credential or self.host_tags or self.program):
+            raise ValueError(
+                f"mcp_servers entry {self.name!r}: default gives the server to every session, "
+                "and credential, host_tags or program would keep some of them from starting; "
+                "leave default out and ask for the server by name"
             )
         return self
 

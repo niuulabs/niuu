@@ -21,6 +21,7 @@ from volundr.domain.services.memory_context import MemoryContextError, attached_
 from volundr.domain.services.session_mcp_servers import (
     MCP_SERVERS_KEY,
     catalogue_servers,
+    default_servers,
     requested_mcp_servers,
     session_entry,
     with_session_headers,
@@ -369,8 +370,9 @@ class SessionMCPContributor(SessionContributor):
     """Converts attached session resources into MCP server configs.
 
     The contributor is generic at the session layer: it inspects attached
-    resources and emits ``mcpServers`` into session values: the Mimir mounts, and the
-    servers the session asks for by name (``workload_config.mcp_servers``).
+    resources and emits ``mcpServers`` into session values: the Mimir mounts, the servers
+    the session asks for by name (``workload_config.mcp_servers``) and the catalogue's
+    ``default`` ones, which every session gets.
 
     With the memory gateway (*memory_gateway_url*, ``memory.gateway_url``) the session's
     one ``memory`` server carries every mount, and the gateway holds their limits: this
@@ -400,14 +402,18 @@ class SessionMCPContributor(SessionContributor):
         session: Session,
         context: SessionContext,
     ) -> SessionContribution:
-        requested = catalogue_servers(
-            requested_mcp_servers(context.workload_config), self._mcp_server_provider
-        )
+        names = requested_mcp_servers(context.workload_config)
+        requested = catalogue_servers(names, self._mcp_server_provider)
+        defaults = default_servers(names, self._mcp_server_provider)
         if context.runtime_backend == "openshell":
             self._refuse_credentials(requested)
         servers = [
             *self._mimir_servers(self._resolve_workload(context)),
             *(with_session_headers(session_entry(server), session) for server in requested),
+            *(
+                with_session_headers(session_entry(server, required=False), session)
+                for server in defaults
+            ),
         ]
         if not servers:
             return SessionContribution()

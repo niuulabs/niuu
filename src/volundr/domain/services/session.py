@@ -115,6 +115,7 @@ from volundr.domain.services.session_mcp_servers import (
     catalogue_entries,
     catalogue_servers,
     with_server_host_tags,
+    with_server_instructions,
 )
 from volundr.domain.services.session_startup import SessionStartupRecorder
 from volundr.domain.session_changes import SessionChanges
@@ -2228,6 +2229,13 @@ class SessionService:
                 session_values.get("systemPrompt", ""),
                 facts=offers_facts(workload_config.get("mimir")),
             )
+        session_values = spec.values.get("session") or {}
+        prompt = session_values.get("systemPrompt", "")
+        instructed = with_server_instructions(
+            prompt, spec.values.get("mcpServers", []), self._mcp_server_provider
+        )
+        if instructed != prompt:
+            spec.values.setdefault("session", {})["systemPrompt"] = instructed
         spec.forge_session = await self._deliver_forge_session(session, spec)
         if session.coordination and (
             project_context := session.workload_config.get("project_context")
