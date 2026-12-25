@@ -2,11 +2,11 @@
   "name": "npm-bootstrap",
   "private": true,
   "dependencies": {
-    "npm": "11.21.2",
-    "@isaacs/nonrecursive-glob-match": "1.1.0",
-    "glob": "14.0.6",
-    "minimatch": "11.0.10",
-    "path-scurry": "3.0.0",
-    "postcss-selector-parser": "7.1.8"
+    "npm": "11.21.3",
+    "@isaacs/nonrecursive-glob-match": "1.1.9",
+    "glob": "14.0.9",
+    "minimatch": "11.0.21",
+    "path-scurry": "3.0.3",
+    "postcss-selector-parser": "7.2.1"
   }
 }
