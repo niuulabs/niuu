@@ -5,7 +5,8 @@
     "npm": "11.21.2",
     "@isaacs/nonrecursive-glob-match": "1.1.0",
     "glob": "14.0.6",
-    "minimatch": "11.0.8",
-    "path-scurry": "3.0.0"
+    "minimatch": "11.0.10",
+    "path-scurry": "3.0.0",
+    "postcss-selector-parser": "7.1.8"
   }
 }
