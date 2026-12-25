@@ -31,6 +31,7 @@ from volundr.domain.services.session import (
 from volundr.domain.services.session_mcp_servers import MCP_SERVERS_KEY
 from volundr.domain.session_broker import broker_base_url
 from volundr.domain.session_connections import without_resolved_connections
+from volundr.domain.session_launch_spec import without_launch_spec
 from volundr.domain.session_resize import ResizeRequest, ResizeResult
 from volundr.domain.workflow_session import (
     PERSONA_DEFINITION_KEY,
@@ -309,8 +310,11 @@ class ForgeService:
             description=_seeded_description(data),
             **(project_options or {}),
         )
-        # The record of a launch's connections is written by the launch, never by a caller.
-        workload_config = without_resolved_connections(data.workload_config or {})
+        # The records of a launch's connections and spec are written by the launch, never by
+        # a caller.
+        workload_config = without_launch_spec(
+            without_resolved_connections(data.workload_config or {})
+        )
         persona_name = getattr(data, "persona_name", "")
         if persona_name:
             workload_config[PERSONA_NAME_KEY] = persona_name
