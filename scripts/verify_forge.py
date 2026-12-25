@@ -121,6 +121,8 @@ def command_for(lane: str, report: Path, *, coverage: bool = False) -> list[str]
             "tests/test_adapters/test_session_usage_postgres_integration.py",
             "tests/test_adapters/test_session_changes_postgres_integration.py",
             "tests/test_adapters/test_push_gateway_postgres_integration.py",
+            "tests/test_adapters/test_question_state_postgres_integration.py",
+            "tests/test_adapters/test_message_log_postgres_integration.py",
             "tests/test_skuld/test_forge_nul_persistence.py::test_nul_entries_persist_to_real_pg_and_round_trip",
             "tests/test_skuld/test_forge_nul_persistence.py::test_real_pg_rejects_raw_nul_without_sanitization",
             "-m",
