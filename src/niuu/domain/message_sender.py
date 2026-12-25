@@ -62,7 +62,7 @@ _VOICE_CALL_REQUEST_ID = re.compile(r"^voice-call-[A-Za-z0-9._:-]+$")
 
 # A one-line slash command (``/clear``, ``/effort high``), not prose that starts with
 # a path such as ``/tmp/app.py``: the harness runs it, the model never reads it.
-_SLASH_COMMAND = re.compile(r"^\s*/[A-Za-z][\w:-]*(?:[ \t][^\n]*)?\s*$")
+_SLASH_COMMAND = re.compile(r"/[A-Za-z][\w:-]*(?:[ \t][^\n]*)?")
 
 
 class SenderError(ValueError):
@@ -191,7 +191,7 @@ def text_for_model(sender: dict[str, Any], content: str) -> str:
     else starting with ``/`` is prose and is headed.
     """
     header = sender_header(sender)
-    if header is None or _SLASH_COMMAND.match(content):
+    if header is None or _SLASH_COMMAND.fullmatch(content.strip()):
         return content
     return f"{header}\n\n{content}"
 

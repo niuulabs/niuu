@@ -1,5 +1,7 @@
 """LEX-1910: the server-set sender label and the header the receiving model sees."""
 
+import time
+
 import pytest
 
 from niuu.domain.message_sender import (
@@ -178,3 +180,12 @@ def test_prose_that_starts_with_a_slash_is_headed(prose):
     unknown = {"kind": "agent", "sub_kind": "unknown"}
 
     assert text_for_model(unknown, prose) == f"{sender_header(unknown)}\n\n{prose}"
+
+
+def test_a_command_followed_by_many_spaces_is_read_in_linear_time():
+    unknown = {"kind": "agent", "sub_kind": "unknown"}
+    prose = "/A" + " " * 50_000 + "\nx"
+
+    started = time.perf_counter()
+    assert text_for_model(unknown, prose).startswith(sender_header(unknown))
+    assert time.perf_counter() - started < 1

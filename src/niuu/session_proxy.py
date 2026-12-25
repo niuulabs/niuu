@@ -64,7 +64,12 @@ def _is_file_body_route(method: str, path: str) -> bool:
 def _log_broker_failure(session_id: str, method: str, path: str, reason: str, detail: str) -> None:
     """One line saying why a proxied read to a session broker failed (LEX-1847)."""
     logger.warning(
-        "Session %s broker failed %s %s: %s (%s)", session_id, method, path, reason, detail
+        "Session %s broker failed %s %s: %s (%s)",
+        _sanitize_log(session_id),
+        method,
+        _sanitize_log(path),
+        reason,
+        _sanitize_log(detail),
     )
 
 
