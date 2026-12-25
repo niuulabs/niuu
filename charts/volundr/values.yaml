@@ -914,6 +914,7 @@ chronicle:
 # -- MCP servers sessions ask for by name (`mcp_servers` on session create, or a launch
 # spec's `mcpServers: [{name: ...}]`). `program` pins a program no session image carries: the
 # session installs it when it starts, on whatever it runs, and does not start without it.
+# `default: true` gives a server to every session, and `instructions` tells them when to use it.
 # Keys are the Forge config's (snake_case). See docs/operator/session-tools.md.
 mcpServers: []
 #  - name: solidcraft

@@ -53,10 +53,14 @@ class WorkloadServers:
     async def resolve(self, servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """*servers* with every one that names an audience behind the bridge.
 
+        A server that is not ``required`` keeps its bridge when its first token cannot be
+        had: the token is tried again, and the server works once there is one.
+
         Raises:
-            ProgramError: a server has no url, or its first token cannot be had.
+            ProgramError: a server has no url, or a required one's first token cannot be had.
         """
         wanted: dict[str, float] = {}
+        failed: set[str] = set()
         resolved = []
         for server in servers:
             audience = server.get(WORKLOAD_AUDIENCE_KEY)
@@ -66,14 +70,20 @@ class WorkloadServers:
             name = server.get("name")
             if not server.get("url"):
                 raise ProgramError(f"MCP server {name!r} names a workload_audience but no url")
-            if audience not in wanted:
+            required = server.get("required") is not False
+            if audience not in wanted or (required and audience in failed):
                 try:
                     wanted[audience] = await self._renew(audience)
+                    failed.discard(audience)
                 except Exception as exc:
-                    raise ProgramError(
-                        f"MCP server {name!r} takes this session's own identity, and no token "
-                        f"for the audience {audience!r} could be had: {exc}"
-                    ) from exc
+                    if required:
+                        raise ProgramError(
+                            f"MCP server {name!r} takes this session's own identity, and no "
+                            f"token for the audience {audience!r} could be had: {exc}"
+                        ) from exc
+                    logger.warning("MCP server %r has no token yet: %s", name, exc)
+                    wanted[audience] = self._clock()
+                    failed.add(audience)
             resolved.append(self._bridged(server, self._token_file(audience)))
         self._tasks += [
             asyncio.create_task(self._keep(audience, expires))

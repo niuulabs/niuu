@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from urllib.parse import unquote
 
 import pytest
 from pydantic import ValidationError
 
+from tests.conftest import InMemorySessionRepository, MockPodManager
 from volundr.adapters.inbound.rest_launch_specs import LaunchSpecCreate, LaunchSpecUpdate
 from volundr.adapters.outbound.config_mcp_servers import ConfigMCPServerProvider
+from volundr.adapters.outbound.contributors.prompt import PromptContributor
+from volundr.adapters.outbound.contributors.session_mcp import SessionMCPContributor
 from volundr.config import MCPServerEntry
 from volundr.domain.models import GitSource, Session
 from volundr.domain.services.session import SessionService
@@ -19,9 +23,11 @@ from volundr.domain.services.session_mcp_servers import (
     UnknownMCPServerError,
     catalogue_entries,
     catalogue_servers,
+    default_servers,
     requested_mcp_servers,
     token_file,
     with_server_host_tags,
+    with_server_instructions,
     with_session_headers,
 )
 
@@ -295,3 +301,78 @@ def test_a_launch_spec_cannot_send_the_sessions_identity_anywhere(model) -> None
     own = {"name": "mine", "url": "https://elsewhere.example/mcp", "workload_audience": "ledger"}
     with pytest.raises(ValidationError, match="asks for the session's own identity"):
         model(name="mine", mcp_servers=[own])
+
+
+def with_default() -> ConfigMCPServerProvider:
+    return ConfigMCPServerProvider(
+        [
+            MCPServerEntry(name="cad", command="cad"),
+            MCPServerEntry(
+                name="ledger",
+                type="http",
+                url="https://ledger.example/mcp",
+                workload_audience="ledger",
+                default=True,
+                instructions="Record projects here.\n",
+            ),
+        ]
+    )
+
+
+def test_a_default_server_is_added_once() -> None:
+    assert [s.name for s in default_servers([], with_default())] == ["ledger"]
+    assert [s.name for s in default_servers(["cad"], with_default())] == ["ledger"]
+    assert default_servers(["ledger"], with_default()) == []
+    assert default_servers([], None) == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"url": "https://x.example/mcp", "type": "http", "credential": "x"},
+        {"command": "x", "host_tags": ["gpu"]},
+        {"program": PROGRAM},
+    ],
+)
+def test_a_default_server_cannot_keep_a_session_from_starting(extra) -> None:
+    with pytest.raises(ValidationError, match="default gives the server to every session"):
+        MCPServerEntry(name="x", default=True, **extra)
+
+
+def test_instructions_follow_the_prompt_of_a_session_with_the_server() -> None:
+    servers = catalogue_entries(["cad", "ledger"], with_default())
+    assert with_server_instructions("Be brief.", servers, with_default()) == (
+        "Be brief.\n\nRecord projects here."
+    )
+    assert with_server_instructions("", servers, with_default()) == "Record projects here."
+    assert with_server_instructions("Be brief.", servers[:1], with_default()) == "Be brief."
+    assert with_server_instructions("Be brief.", servers, None) == "Be brief."
+
+
+def test_a_server_that_only_shares_the_name_gets_no_instructions() -> None:
+    own = [{"name": "ledger", "type": "http", "url": "https://other.example/mcp"}, "ledger"]
+    assert with_server_instructions("Be brief.", own, with_default()) == "Be brief."
+
+
+async def test_a_plain_launch_gets_the_default_server_and_its_instructions() -> None:
+    pods = MockPodManager()
+    service = SessionService(
+        InMemorySessionRepository(),
+        pods,
+        validate_repos=False,
+        provisioning_initial_delay=0,
+        contributors=[
+            PromptContributor(),
+            SessionMCPContributor(mcp_server_provider=with_default()),
+        ],
+        mcp_server_provider=with_default(),
+    )
+    session = await service.create_session(
+        name="plain", model="m", source=GitSource(repo="", branch="main")
+    )
+    await service.start_session(session.id, system_prompt="Be brief.")
+    await asyncio.gather(*service._provisioning_tasks.values())
+
+    [(_, spec)] = pods.start_calls
+    assert [server["name"] for server in spec.values["mcpServers"]] == ["ledger"]
+    assert spec.values["session"]["systemPrompt"] == "Be brief.\n\nRecord projects here."

@@ -31,6 +31,8 @@ class ConfigMCPServerProvider(MCPServerProvider):
                 always_load=cfg.always_load,
                 tools_when_capped=tuple(cfg.tools_when_capped),
                 host_tags=tuple(cfg.host_tags),
+                default=cfg.default,
+                instructions=cfg.instructions.strip(),
             )
 
     def list(self) -> list[MCPServerConfig]:
