@@ -9,6 +9,7 @@ gets its own schema, migrated through the production startup runner, and drops i
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -192,6 +193,27 @@ async def test_events_are_scoped_paged_and_headed(pool):
     assert len(await repo.events_after(ADMIN, after=0, limit=10)) == 3
     assert [e.owner_id for e in await repo.events_after(OTHER, after=0, limit=10)] == ["owner-b"]
     assert await repo.head_seq(NotificationScope("nobody", "t", False)) == 0
+
+
+async def test_an_admin_reads_no_event_of_another_persons_copy(pool):
+    """The admin sees the original's events; a recipient's copy stays the recipient's."""
+    repo = PostgresQuestionRepository(pool)
+    original, copy = uuid4(), uuid4()
+    for notification, metadata in ((original, {}), (copy, {"copy_of": str(original)})):
+        await pool.execute(
+            """INSERT INTO forge_notifications
+                   (id, dedupe_key, owner_id, tenant_id, kind, severity, source, title, metadata)
+               VALUES ($1, $2, 'owner-a', 'tenant-a', 'attention', 'info', 'agent', 't', $3)""",
+            notification,
+            str(notification),
+            json.dumps(metadata),
+        )
+        await _claim(repo, notification, "phone", str(notification))
+
+    seen = await repo.events_after(ADMIN, after=0, limit=10)
+    assert [event.notification_id for event in seen] == [original]
+    assert await repo.head_seq(ADMIN) == seen[-1].seq
+    assert len(await repo.events_after(OWNER, after=0, limit=10)) == 2
 
 
 async def test_an_event_waits_for_the_one_before_it_to_commit(pool):

@@ -250,8 +250,18 @@ def _candidate_args(candidate: NotificationCandidate) -> tuple:
     )
 
 
-def scope_clause(scope: NotificationScope, params: list[Any]) -> str:
-    """SQL predicate for a reader's scope, mirroring ``notification_visible_to``."""
+#: Whether a ``forge_notifications`` row is an original, not somebody's recipient copy.
+NOT_A_COPY_SQL = f"metadata->>'{COPY_OF_KEY}' IS NULL"
+
+
+def scope_clause(
+    scope: NotificationScope, params: list[Any], *, not_a_copy: str = NOT_A_COPY_SQL
+) -> str:
+    """SQL predicate for a reader's scope, mirroring ``notification_visible_to``.
+
+    ``not_a_copy`` says how a row is known not to be about a recipient copy, for a table
+    that only names the notification.
+    """
     if scope.everyone:
         return "TRUE"
     params.append(scope.user_id)
@@ -261,10 +271,7 @@ def scope_clause(scope: NotificationScope, params: list[Any]) -> str:
     params.append(scope.tenant_id)
     tenant = f"${len(params)}"
     # Another person's recipient copy stays theirs: the admin sees the original.
-    return (
-        f"(owner_id = {user} OR (COALESCE(tenant_id, '') IN ('', {tenant}) "
-        f"AND metadata->>'{COPY_OF_KEY}' IS NULL))"
-    )
+    return f"(owner_id = {user} OR (COALESCE(tenant_id, '') IN ('', {tenant}) AND {not_a_copy}))"
 
 
 def feed_sql(
