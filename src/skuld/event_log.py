@@ -59,7 +59,7 @@ class _EventLogHeadUnavailableError(Exception):
 
 def sanitize_log(value: object) -> str:
     """Sanitize a value for safe log output (prevent log injection)."""
-    return str(value).replace("\\n", "\\\\n").replace("\\r", "\\\\r")
+    return str(value).replace("\n", "\\n").replace("\r", "\\r")
 
 
 _sanitize_log = sanitize_log

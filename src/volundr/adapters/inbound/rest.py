@@ -5495,10 +5495,10 @@ def create_router(
             logger.error(
                 "Answer to question %s is recorded but not delivered to session %s (%s): "
                 "the answering device must retry with request_id %s",
-                notification_id,
-                notification.session_id,
-                exc.detail,
-                body.request_id,
+                _sanitize_log(notification_id),
+                _sanitize_log(notification.session_id),
+                _sanitize_log(exc.detail),
+                _sanitize_log(body.request_id),
             )
             raise HTTPException(
                 status_code=exc.status_code,

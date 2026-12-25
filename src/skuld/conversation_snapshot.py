@@ -81,6 +81,11 @@ def _envelope_size(frame: dict, max_bytes: int, what: str) -> int:
     return size
 
 
+def _sanitize_log(value: object) -> str:
+    """Sanitize a value for safe log output (prevent log injection)."""
+    return str(value).replace("\n", "\\n").replace("\r", "\\r")
+
+
 def _log_oversize_item(page: dict, max_bytes: int) -> None:
     size = snapshot_byte_size(page)
     if size <= max_bytes:
@@ -94,7 +99,7 @@ def _log_oversize_item(page: dict, max_bytes: int) -> None:
         size - max_bytes,
         max_bytes,
         "the smallest complete part range of turn" if window else "turn",
-        turn.get("id"),
+        _sanitize_log(turn.get("id")),
         "" if window else " (clients can request part_paging=1 to page within a turn)",
     )
 
