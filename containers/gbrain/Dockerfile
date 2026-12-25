@@ -1,4 +1,4 @@
-FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8
 ARG GBRAIN_REF=f8d1e3936d908935ce96e18c14249aecd85fb5b2
 USER root
 # CI passes the UTC date, so the registry layer cache cannot keep this upgrade
