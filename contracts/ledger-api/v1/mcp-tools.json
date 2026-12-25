@@ -111,7 +111,7 @@
     {
       "name": "ledger_ask_open",
       "call": "ask_open",
-      "description": "Open the one ask of an item, for the person who decides it (decider; absent: the tenant's default): question, options with stable ids and next steps, select, declared free text, recipient, optional default. Revision 1; the Ledger computes the digest and keeps the evidence.",
+      "description": "Open the one ask of an item, for the person who decides it (decider; absent: the tenant's default): question, options with stable ids and next steps, select, declared free text, recipient, optional default. Revision 1; the Ledger computes the digest and keeps the evidence. Work (a task, a commitment) carries no ask (validation_failed): ask on an item of its own, a decision or an approval, and let the work wait for the options that free it (edge_add with a condition).",
       "inputSchema": {
         "$ref": "schemas/ledger-api.schema.json#/$defs/ask_open.input"
       },

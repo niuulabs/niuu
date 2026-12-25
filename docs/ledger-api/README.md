@@ -212,7 +212,15 @@ Rules that keep agents from answering for the decider by other means:
   options that free it. Without an ask there are none to name, so `edge_add` onto it is `conditional_edge_required`: put
   an ask with options on it first, or on a new item when it is closed. Otherwise closing the item would start the work,
   whatever was decided. The same goes for a kind an implementation adds whose items are decided by a person;
-- `ask_open` on an item that already has plain dependents (from open items) is `conditional_edge_required`;
+- **work carries no ask**: `ask_open` on a `task` or a `commitment`, whoever asks, is `validation_failed`, and nothing is
+  written. The question is an item of its own (`decision` or `approval`), and the work waits for it with a conditional
+  edge that names the options that free it; on the task itself no answer could say whether it may start. The same goes for
+  a kind an implementation adds whose items are work somebody takes up, and an implementation that can change an item's
+  kind doesn't turn an asked item into one of these. An ask a Ledger holds on such an item from before the rule stays
+  readable, and may be withdrawn; an answer to it is `answer_invalid`, also while the item waits, and `ask_revise`
+  `validation_failed`. Editing the item goes on as before;
+- `ask_open` on an item that already has plain dependents (from open items) is `conditional_edge_required`, unless the
+  item is work: then the rule before this one counts;
 - removing a conditional edge is protected, whatever the ask's state;
 - closing the asked item, or the work that waits on it, is protected while the ask is open; closing the waiting work as
   `done` stays protected until its condition is `met` (see "Items");
@@ -287,10 +295,10 @@ be withdrawn (`ask_answered`); revise it instead.
 
 **What an ask holds back.** An ask gates the items with a **conditional edge of their own** onto it, and nothing else:
 not the asked item itself, nor work that waits on a gated item only through a plain edge. So work that needs an
-approval is an item of its own with a conditional edge onto the ask. An open item of kind `approval` is never in
-`ready`, but an item of another kind comes back there once its own ask is answered (whatever the answer) or withdrawn:
-whoever takes it from `ready` looks at its `ask_state` and reads the ask first. A refusal or a withdrawal permits
-nothing.
+answer is an item of its own with a conditional edge onto the ask, and it carries no ask itself. An open item of kind
+`approval` is never in `ready`, but an asked item of another kind, a `decision` for example, comes back there once its
+ask is answered (whatever the answer) or withdrawn: whoever takes it from `ready` looks at its `ask_state` and reads the
+ask first. A refusal or a withdrawal permits nothing.
 
 The **asker** (the principal that opened the ask) keeps the right to revise and withdraw it while it is open, also when
 the item has gone to somebody else.

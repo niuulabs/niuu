@@ -83,8 +83,13 @@ addition or, where it would break a reader, by `2`.
 32. **A decision never frees work by being closed.** Without an ask, a plain edge onto a `decision` or an `approval` was
     met by `done`, whatever had been decided: a no could start the work. Now only an answer that chose one of the
     options the edge names does, so the ask comes first. This refuses a call that 1.0 took before, and an edge from
-    before is no longer met by `done`: the one exception to "`1.x` only adds" ([versioning.md](versioning.md)): it was
+    before is no longer met by `done`: an exception to "`1.x` only adds" ([versioning.md](versioning.md)): it was
     settled before any Ledger accepted answers through 1.0, and the forms of calls and answers are the same.
 33. **The Ledger says how many taps an answer takes.** Doors and apps each worked it out from what they knew of an item, and
     could differ. One optional field, `needs_confirmation`, and leaving it out means the careful answer, so a Ledger
     without it and a client that doesn't know it both stay right.
+34. **Work carries no question of its own.** A task with an ask came back into `ready` after any answer, so after a no
+    somebody could start it. Letting an option say that it releases the item it is asked on would be a second way to say
+    what a conditional edge says already, and every client would need to know both. So the question is an item of its own,
+    and the work waits for the options that free it. This refuses a call that 1.0 took before, the second exception to
+    "`1.x` only adds" ([versioning.md](versioning.md)), settled like decision 32 before any Ledger accepted answers.

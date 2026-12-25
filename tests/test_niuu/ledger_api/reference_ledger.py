@@ -49,6 +49,9 @@ MUTATIONS = frozenset(
         "plain_edge_onto_a_closed_decision",
         "plain_edge_onto_asked_work",
         "plain_edge_onto_closed_asked_work",
+        "ask_on_a_task",
+        "ask_on_a_commitment",
+        "ask_on_work_by_its_owner",
         "permit_any_revision",
         "unbound_consequences",
         "replay_stale_claim",
@@ -223,7 +226,7 @@ class ReferenceLedger:
         self.authorities_own_nothing = False
         #: Seconds a call takes before it runs, by call name (a slow Ledger).
         self.delays: dict[str, float] = {}
-        self.kinds = ["task", "decision", "approval", "waiting", "idea"]
+        self.kinds = ["task", "decision", "approval", "waiting", "commitment", "idea"]
 
     # ── plumbing ───────────────────────────────────────────────────────────
     def app(self) -> Starlette:
@@ -767,7 +770,7 @@ class ReferenceLedger:
         self._own_items_only(cred, src["owner"], answered)
         lax = ask_id is not None and (
             ("plain_edge_after_answer" in self.mutations and self.s.asks[ask_id]["state"] != "open")
-            or ("plain_edge_onto_asked_work" in self.mutations and dst["kind"] == "task")
+            or ("plain_edge_onto_asked_work" in self.mutations and dst["kind"] == "waiting")
             or ("plain_edge_onto_closed_asked_work" in self.mutations and dst["state"] != "open")
         )
         if ask_id is not None and condition is None and not lax:
@@ -922,6 +925,16 @@ class ReferenceLedger:
         self._own_items_only(cred, item["owner"])
         if item["state"] != "open":
             raise Refusal("item_closed", "the item is closed")
+        if item["kind"] in ("task", "commitment"):
+            lax = f"ask_on_a_{item['kind']}" in self.mutations or (
+                "ask_on_work_by_its_owner" in self.mutations and cred.principal == item["owner"]
+            )
+            if not lax:
+                raise Refusal(
+                    "validation_failed",
+                    f"a {item['kind']} carries no ask: put it on an item of its own and let this "
+                    "one wait for the options that free it",
+                )
         if item.get("_ask"):
             raise Refusal("ask_exists", "the item already carries an ask")
         plain = [
@@ -995,6 +1008,8 @@ class ReferenceLedger:
             raise Refusal("ask_stale", "another revision is current", current=self._render_ask(ask))
         if self.s.items[ask["item_id"]]["state"] != "open":
             raise Refusal("item_closed", "the item is closed")
+        if self.s.items[ask["item_id"]]["kind"] in ("task", "commitment"):
+            raise Refusal("validation_failed", "work carries no ask: put it on a new item")
         self._check_terms(b["terms"])
         self._check_options_kept(ask, b["terms"])
         evidence = self._keep_evidence(b.get("evidence", []))
@@ -1107,6 +1122,8 @@ class ReferenceLedger:
                     else {"current": self._render_ask(ask)}
                 ),
             )
+        if self.s.items[ask["item_id"]]["kind"] in ("task", "commitment"):
+            raise Refusal("answer_invalid", "work takes no answer: put the ask on a new item")
         if not self._ready(self.s.items[ask["item_id"]]):
             raise Refusal("ask_not_ready", "the item is not Ready")
         self._fit(ask, st["answer"])

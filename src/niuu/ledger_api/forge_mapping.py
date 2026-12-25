@@ -138,7 +138,9 @@ def map_item(item: AskItem, *, notification_id: str, owner: str, decider: str) -
     body = {
         "producer_key": f"forge/{notification_id}/{item.id}",
         "owner": owner,
-        "kind": "task" if item.kind == "action" else "decision",
+        # Also for something the person does: the answer is asked of them, and a task carries
+        # no ask.
+        "kind": "decision",
         "title": title,
         "reason": REASON,
     }

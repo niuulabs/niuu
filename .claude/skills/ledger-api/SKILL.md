@@ -31,7 +31,8 @@ work around an open question. The contract: `docs/ledger-api/README.md`; tools: 
 
 ## Ask a person
 
-1. `ledger_item_create` (kind `decision`, `approval` or `task`; `owner` = whoever is responsible for the work, often you).
+1. `ledger_item_create` (kind `decision` or `approval`; `owner` = whoever is responsible for the work, often you). A question is an
+   item of its own: a `task` or a `commitment` carries none (`validation_failed`), it waits for the question (step 3).
    Money, people outside, deleting, access, or anything that can't be undone: `approval`, so that the answer takes a second tap.
 2. `ledger_ask_open` with `terms` (and `decider`, the person who answers, when it is not the default `ledger_whoami`
    shows): a `question`; 2–4 `options` with short stable `id`s, a `label` and the `next_step` each one causes; at most

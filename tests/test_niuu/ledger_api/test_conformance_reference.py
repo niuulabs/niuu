@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import typer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from typer.testing import CliRunner
 
 from cli.commands.ledger import create_ledger_commands
@@ -20,6 +21,7 @@ from niuu.ledger_api.canonical import terms_digest
 from niuu.ledger_api.client import LedgerCallError, LedgerClient, Reply
 from niuu.ledger_api.conformance.harness import CredentialsError, Harness, load_credentials
 from niuu.ledger_api.conformance.runner import run_conformance
+from niuu.ledger_api.statement import build_statement, sign_statement
 from tests.test_niuu.ledger_api.conftest import Served
 from tests.test_niuu.ledger_api.reference_ledger import Credential, Edge, ReferenceLedger
 
@@ -78,6 +80,9 @@ MUTANTS = {
         "check_protection",
         {"test_plain_edge_refused_after_answer_or_withdrawal"},
     ),
+    "ask_on_a_task": ("check_protection", {"test_work_carries_no_ask"}),
+    "ask_on_a_commitment": ("check_protection", {"test_work_carries_no_ask"}),
+    "ask_on_work_by_its_owner": ("check_protection", {"test_work_carries_no_ask"}),
     "permit_any_revision": ("check_defaults", {"test_permission_is_bound_to_the_terms_seen"}),
     "unbound_consequences": ("check_asks", {"test_consequences_are_bound_to_the_revision"}),
     "replay_stale_claim": ("check_delivery", {"test_replayed_claim_is_rechecked"}),
@@ -660,6 +665,53 @@ def test_an_edge_from_before_the_rule_is_never_met(
             assert [e["state"] for e in now["depends_on"]] == ["pending"]
             again = _write(client, "edge_add", **{"from": task, "to": decision})
             assert again.code == "conditional_edge_required", again.describe()
+    finally:
+        client.close()
+
+
+def test_an_ask_on_work_from_before_the_rule(serve_ledger: Callable[..., Served]) -> None:
+    """A task that carries an ask since before stays readable with it, and its asker may end it; it
+    is neither answered nor asked again, and no second one takes its place."""
+    served = serve_ledger()
+    key = Ed25519PrivateKey.generate()
+    served.ledger.authorities["authority:forge"] = key.public_key()
+    client = LedgerClient(served.url + "/ledger-api/v1", "tok-agent", 5.0)
+    try:
+        new = {"kind": "decision", "title": "T", "reason": "n/a", "owner": "person:alex"}
+        made = _write(client, "item_create", producer_key="old-asked-task", **new)
+        item_id = made.result["item"]["item_id"]
+        ask = _write(client, "ask_open", item_id=item_id, terms=_terms()).result["ask"]
+        served.ledger.s.items[item_id]["kind"] = "task"
+        first = {**new, "kind": "task"}
+        before = _write(client, "item_create", producer_key="first", **first).result["item"]
+        # It waits as well: that isn't what the answer is refused for.
+        ends = {"from": item_id, "to": before["item_id"]}
+        assert _write(client, "edge_add", **ends).ok
+        ask = client.call("ask_get", {"ask_id": ask["ask_id"]}).result["ask"]
+        said = build_statement(
+            authority="authority:forge", ask=ask, options=["yes"], request_id="r-old-answer"
+        )
+        signed = {"statement": said, "signature": sign_statement(said, key)}
+        authority = LedgerClient(served.url + "/ledger-api/v1", "tok-authority", 5.0)
+        try:
+            told = authority.call("answer", {"request_id": "r-old-answer", **signed})
+        finally:
+            authority.close()
+        assert told.code == "answer_invalid", told.describe()
+        assert "work takes no answer" in told.describe()
+        revised = {"ask_id": ask["ask_id"], "if_revision": ask["revision"]}
+        reply = _write(client, "ask_revise", terms=_terms(), **revised)
+        assert reply.code == "validation_failed", reply.describe()
+        for state in ("open", "withdrawn"):
+            read = client.call("item_get", {"item_id": item_id}).result
+            assert read["item"]["kind"] == "task" and read["ask"]["ask_id"] == ask["ask_id"]
+            again = _write(client, "ask_open", item_id=item_id, terms=_terms())
+            assert again.code == "validation_failed", again.describe()
+            assert read["ask"]["state"] == state
+            if state == "open":
+                assert _write(client, "ask_withdraw", ask_id=ask["ask_id"]).ok
+        kept = client.call("ask_get", {"ask_id": ask["ask_id"]}).result["ask"]
+        assert (kept["state"], kept["digest"]) == ("withdrawn", ask["digest"])
     finally:
         client.close()
 

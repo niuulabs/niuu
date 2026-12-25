@@ -99,7 +99,7 @@ def test_default_at_a_time_and_none() -> None:
 def test_action_items() -> None:
     ask = _ask({"id": "do", "kind": "action", "text": "Restart the router", "allow_text": True})
     [m] = map_notification_ask(ask, notification_id="n", owner="agent:steve", decider="person:alex")
-    assert m.item["kind"] == "task"
+    assert m.item["kind"] == "decision"  # A task carries no ask.
     assert [o["id"] for o in m.terms["options"]] == ["done"] and m.terms["text"] == "optional"
     assert m.option_ids == {"Done": "done"}
     _valid(m)

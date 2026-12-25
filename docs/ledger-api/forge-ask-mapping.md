@@ -10,7 +10,7 @@ and its tests.
 |---|---|
 | a notification with items `i1 … in` | `n` items, each with its own ask; producer key `forge/{notification_id}/{item_id}` |
 | `kind: question` | item kind `decision` |
-| `kind: action` (the user reports doing something) | item kind `task`; with no options, one option `done` ("Done"), mapped back through `option_ids` |
+| `kind: action` (the user reports doing something) | item kind `decision`, because a task carries no ask; with no options, one option `done` ("Done"), mapped back through `option_ids` |
 | `header`, else `text` | item `title`: its first line, at most 200 characters; longer text is cut with "…" and `title_shortened` is set (the ask's `question` always carries the whole text) |
 | `text` | ask `question` |
 | option `label` | option `label`; option `id` from the label: lowercase, runs of other characters as `-`, the legacy "(Recommended)" suffix dropped, at most 64 characters, `-2`, `-3` … on a collision |
