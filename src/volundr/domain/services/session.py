@@ -124,6 +124,11 @@ from volundr.domain.session_initial_prompt import (
     without_initial_prompt,
 )
 from volundr.domain.session_launch_facts import LAUNCH_FACTS_KEY, without_launch_facts
+from volundr.domain.session_launch_spec import (
+    launch_spec_of,
+    with_launch_spec,
+    without_launch_spec,
+)
 from volundr.domain.session_read_state import SessionReadState, SessionReadStateChange
 from volundr.domain.session_resize import (
     RESOURCE_CONFIG_KEY,
@@ -1515,6 +1520,12 @@ class SessionService:
         # (e.g. Grok ACP) instead of falling back to the platform default.
         definition = definition or session.session_definition
 
+        # Restart parity for the launch spec: the REST start endpoint names none, so a
+        # restart applies the one the session was launched with. One this Forge no longer
+        # defines refuses the start; it is never swapped for the default.
+        launch_spec = launch_spec or launch_spec_of(session.workload_config)
+        self.require_launch_spec(launch_spec)
+
         # Restart parity for workload identity: the REST start endpoint calls us
         # with the DEFAULT workload_type ("session") and no config, so a naive
         # copy would demote a special workload to a plain CLI session on
@@ -1589,6 +1600,10 @@ class SessionService:
         )
         if resource_config:
             workload_config = {**workload_config, RESOURCE_CONFIG_KEY: dict(resource_config)}
+
+        # Only a launch records the spec: whatever a request's workload config said is
+        # replaced by the spec this launch applies.
+        workload_config = with_launch_spec(workload_config, launch_spec)
 
         # Set chat_endpoint eagerly — Flux/Gateway sessions know their public
         # route before the pod is ready; local mode falls back to the root proxy.
@@ -2082,9 +2097,11 @@ class SessionService:
             # empty workload config must still read as empty to them.
             # Nor the record of the previous launch's facts: a contributor reports what
             # this launch establishes and never reads what an earlier one did.
-            workload_config=without_initial_prompt(
-                without_resolved_connections(
-                    without_launch_facts(without_forge_mcp(workload_config))
+            workload_config=without_launch_spec(
+                without_initial_prompt(
+                    without_resolved_connections(
+                        without_launch_facts(without_forge_mcp(workload_config))
+                    )
                 )
             ),
             unit_members=await self._unit_member_contexts(session, principal),
