@@ -73,6 +73,7 @@ class TransportLifecycleMixin:
             "reasoning_effort": self._restored_effort(),
             "service_tier": getattr(self, "_runtime_service_tier", None),
             "effort_control_timeout_s": self._settings.effort_control_timeout_s,
+            "effort_confirm_settle_s": self._settings.effort_confirm_settle_s,
             "mcp_reconnect_timeout_s": self._settings.mcp_reconnect_timeout_s,
             "sdk_port": self._settings.port,
             "session_id": self.session_id,
@@ -107,6 +108,12 @@ class TransportLifecycleMixin:
             "question_result_history_limit": self._settings.tmux_question_result_history_limit,
             "native_text_wait_s": self._settings.tmux_native_text_wait_s,
             "native_text_poll_s": self._settings.tmux_native_text_poll_s,
+            "native_control_sweep_interval_s": (
+                self._settings.tmux_native_control_sweep_interval_s
+            ),
+            "native_control_absent_checks": self._settings.tmux_native_control_absent_checks,
+            "prompt_suggestions": self._settings.tmux_prompt_suggestions,
+            "person_only_prompt_timeout_s": self._settings.tmux_person_only_prompt_timeout_s,
             "codex_receive_max_bytes": self._settings.codex_receive_max_bytes,
             "claude_sdk_max_message_bytes": self._settings.claude_sdk_max_message_bytes,
             "live_frame_max_bytes": self._settings.live_frame_max_bytes,
@@ -398,6 +405,11 @@ class TransportLifecycleMixin:
             self._report_startup_failure()
             return
         self._transport.on_event(self._handle_cli_event)
+        if self._transport.capabilities.native_controls:
+            # LEX-1979: close the questions the CLI is not asking, now and every sweep.
+            self._question_reconcile_task = asyncio.create_task(
+                self._run_question_reconcile_loop(), name=f"question-reconcile-{self.session_id}"
+            )
 
         # A session without a checkout starts with no workspace directory.
         Path(self.workspace_dir).mkdir(parents=True, exist_ok=True)
@@ -536,12 +548,17 @@ class TransportLifecycleMixin:
         if self._chronicle_watcher:
             await self._chronicle_watcher.stop()
 
+        # An open turn is saved as interrupted, then logged by the drain (LEX-1982).
+        await self._interrupt_open_turn("broker_shutdown")
         # Drain and stop the durable event-log worker so the last turn persists
         await self._stop_event_log()
 
         if self._activity_heartbeat_task is not None:
             self._activity_heartbeat_task.cancel()
             await asyncio.gather(self._activity_heartbeat_task, return_exceptions=True)
+        if self._question_reconcile_task is not None:
+            self._question_reconcile_task.cancel()
+            await asyncio.gather(self._question_reconcile_task, return_exceptions=True)
             self._activity_heartbeat_task = None
 
         if self._permission_auto_approval_tasks:

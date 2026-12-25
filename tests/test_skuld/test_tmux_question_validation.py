@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 
@@ -385,25 +384,16 @@ async def _workflow_gate(transport, events):
             "permission_mode": "auto",
         }
     )
-    for _ in range(200):
-        cards = _ask_user_questions(events)
-        if len(cards) == 2:
-            return cards
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"the live Workflow menu was never offered: {cards}")
+    # One card, sent once the menu is read, offering the menu's own rows (LEX-1950).
+    [card] = _ask_user_questions(events)
+    return card
 
 
 async def test_custom_gate_menu_is_offered_with_its_live_rows(bridge):
     """Regression: KSE fleet (30 Sep). Workflow's own gate was unanswerable for 44 min."""
     transport, events = bridge
     transport.capture_stdout = WORKFLOW_MENU
-    generic, live = await _workflow_gate(transport, events)
-    assert generic["request_id"] == live["request_id"]
-    assert [o["label"] for o in generic["questions"][0]["options"]] == [
-        "Allow",
-        "Allow & don't ask again",
-        "Deny",
-    ]
+    live = await _workflow_gate(transport, events)
     assert [o["label"] for o in live["questions"][0]["options"]] == [
         "Yes, run it",
         "View raw script",
@@ -423,7 +413,7 @@ async def test_custom_gate_menu_is_offered_with_its_live_rows(bridge):
 async def test_generic_deny_picks_a_custom_gate_s_own_no_row(bridge):
     transport, events = bridge
     transport.capture_stdout = WORKFLOW_MENU
-    _, live = await _workflow_gate(transport, events)
+    live = await _workflow_gate(transport, events)
     transport.steps.append(("3", "❯\n"))
     await transport.send_control(
         "ask_user_answer", request_id=live["request_id"], answers=[{"answer": "Deny"}]
@@ -443,7 +433,7 @@ async def test_generic_deny_picks_a_custom_gate_s_own_no_row(bridge):
 async def test_a_custom_gate_refuses_what_its_menu_cannot_do(bridge, answer, error):
     transport, events = bridge
     transport.capture_stdout = WORKFLOW_MENU
-    _, live = await _workflow_gate(transport, events)
+    live = await _workflow_gate(transport, events)
     with pytest.raises(ValueError, match=error):
         await transport.send_control(
             "ask_user_answer", request_id=live["request_id"], answers=[{"answer": answer}]
@@ -467,20 +457,16 @@ SCOPED_PERMISSION_MENU = """Do you want to proceed?
 
 
 async def _live_permission_card(transport, events, menu):
+    """One card, sent once the menu is read, offering the menu's own rows (LEX-1950)."""
     transport.capture_stdout = menu
     await hook(transport, "PermissionRequest", tool="Bash")
-    for _ in range(200):
-        cards = _ask_user_questions(events)
-        if len(cards) == 2:
-            return cards
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"the live permission menu was never offered: {cards}")
+    [card] = _ask_user_questions(events)
+    return card
 
 
 async def test_the_standard_permission_menu_is_offered_with_its_live_rows(bridge):
     transport, events = bridge
-    generic, live = await _live_permission_card(transport, events, SCOPED_PERMISSION_MENU)
-    assert generic["request_id"] == live["request_id"]
+    live = await _live_permission_card(transport, events, SCOPED_PERMISSION_MENU)
     assert [o["label"] for o in live["questions"][0]["options"]] == [
         "Yes",
         "Yes, and always allow access to shooter/ from this project",
@@ -490,7 +476,7 @@ async def test_the_standard_permission_menu_is_offered_with_its_live_rows(bridge
 
 async def test_a_live_scoped_row_is_answered_by_its_label(bridge):
     transport, events = bridge
-    _, live = await _live_permission_card(transport, events, SCOPED_PERMISSION_MENU)
+    live = await _live_permission_card(transport, events, SCOPED_PERMISSION_MENU)
     transport.steps.append(("2", "❯\n"))
     label = "Yes, and always allow access to shooter/ from this project"
     await transport.send_control(
@@ -503,7 +489,7 @@ async def test_a_live_scoped_row_is_answered_by_its_label(bridge):
 
 async def test_the_live_no_row_declines_with_escape(bridge):
     transport, events = bridge
-    _, live = await _live_permission_card(transport, events, SCOPED_PERMISSION_MENU)
+    live = await _live_permission_card(transport, events, SCOPED_PERMISSION_MENU)
     transport.steps.append(("Escape", "❯\n"))
     await transport.send_control(
         "ask_user_answer",
@@ -518,11 +504,11 @@ async def test_the_live_no_row_declines_with_escape(bridge):
 async def test_the_generic_dont_ask_again_maps_a_typographic_apostrophe_row(bridge):
     """Regression: "Allow & don't ask again" was refused against Claude's ’ row."""
     transport, events = bridge
-    generic, _ = await _live_permission_card(transport, events, CURLY_PERMISSION_MENU)
+    live = await _live_permission_card(transport, events, CURLY_PERMISSION_MENU)
     transport.steps.append(("2", "❯\n"))
     await transport.send_control(
         "ask_user_answer",
-        request_id=generic["request_id"],
+        request_id=live["request_id"],
         answers=[{"answer": "Allow & don't ask again"}],
     )
     assert _send_keys(transport) == ["2"]
@@ -530,11 +516,11 @@ async def test_the_generic_dont_ask_again_maps_a_typographic_apostrophe_row(brid
 
 async def test_a_generic_dont_ask_again_never_takes_a_project_wide_grant(bridge):
     transport, events = bridge
-    generic, _ = await _live_permission_card(transport, events, SCOPED_PERMISSION_MENU)
-    with pytest.raises(ValueError, match="live Claude menu"):
+    live = await _live_permission_card(transport, events, SCOPED_PERMISSION_MENU)
+    with pytest.raises(ValueError, match="live Claude menu has no"):
         await transport.send_control(
             "ask_user_answer",
-            request_id=generic["request_id"],
+            request_id=live["request_id"],
             answers=[{"answer": "Allow & don't ask again"}],
         )
     assert _send_keys(transport) == []

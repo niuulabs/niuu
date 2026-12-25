@@ -44,8 +44,11 @@ from niuu.domain.text_projection import REPAIR_KIND, apply_repair_markers, repai
 from niuu.domain.transcript_reducer import (
     CONVERSATIONAL_KINDS,
     GAP_KINDS,
+    QUESTION_RESOLVED_KIND,
     STEERING_FRAME_KINDS,
+    TURN_INTERRUPTED_KIND,
     Frame,
+    apply_question_closures,
     apply_steering_frames,
     is_per_connect_ephemeral,
     reduce_frames,
@@ -64,7 +67,13 @@ REBUILD_KINDS = (
     CONVERSATIONAL_KINDS
     | STEERING_FRAME_KINDS
     | GAP_KINDS
-    | {TURN_ROW_KIND, HISTORY_IMPORT_KIND, REPAIR_KIND}
+    | {
+        TURN_ROW_KIND,
+        HISTORY_IMPORT_KIND,
+        REPAIR_KIND,
+        TURN_INTERRUPTED_KIND,
+        QUESTION_RESOLVED_KIND,
+    }
 )
 """Every kind :func:`rebuild_turns` reads. All others (hooks, session chrome, telemetry)
 leave its output unchanged, so a reader may ask the log for only these."""
@@ -202,6 +211,7 @@ def rebuild_turns(entries: list[Frame]) -> RebuildResult:
     # Explicit verified repairs take precedence over automatic reconstruction,
     # including native item IDs/phases recovered from a separately verified log.
     turns = apply_steering_frames(result.turns, rows)
+    turns = apply_question_closures(turns, rows)
     turns = apply_repair_markers(turns, rows)
     turns = repair_legacy_turns(turns, rows)
     return RebuildResult(

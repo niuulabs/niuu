@@ -16,7 +16,12 @@ from volundr.adapters.outbound.contributors.prompt import PromptContributor
 from volundr.domain.models import Session, SessionStatus
 from volundr.domain.ports import SessionContribution
 from volundr.domain.services.session import SessionService
-from volundr.domain.session_initial_prompt import INITIAL_PROMPT_KEY, initial_prompt_of
+from volundr.domain.session_initial_prompt import (
+    INITIAL_PROMPT_KEY,
+    INITIAL_PROMPT_SENDER_KEY,
+    initial_prompt_of,
+    initial_prompt_sender_of,
+)
 
 PROMPT = "Fix the login bug"
 
@@ -144,3 +149,30 @@ async def test_a_request_cannot_set_the_stored_prompt():
 
     assert "initialPrompt" not in values
     assert initial_prompt_of((await forge.repository.get(session.id)).workload_config) == ""
+
+
+async def test_a_start_that_carries_the_prompt_again_keeps_who_wrote_it():
+    forge = Forge()
+    sender = {"kind": "agent", "sub_kind": "session", "id": "s-0", "name": "coordinator"}
+    session = await forge.create()
+    first = await forge.start(session, initial_prompt=PROMPT, initial_prompt_sender=sender)
+    assert first["initialPromptSender"] == sender
+    await forge.end(session, SessionStatus.STOPPED)
+
+    again = await forge.start(session)
+    assert (again["initialPrompt"], again["initialPromptSender"]) == (PROMPT, sender)
+    assert all(INITIAL_PROMPT_SENDER_KEY not in c.workload_config for c in forge.recorder.contexts)
+
+    # A new prompt that names no sender never inherits the old one's.
+    await forge.end(session, SessionStatus.STOPPED)
+    assert "initialPromptSender" not in await forge.start(session, initial_prompt="Do this")
+
+
+async def test_a_request_cannot_set_the_stored_prompt_s_sender():
+    forge = Forge()
+    session = await forge.create()
+
+    await forge.start(session, workload_config={INITIAL_PROMPT_SENDER_KEY: {"kind": "user"}})
+
+    stored = await forge.repository.get(session.id)
+    assert initial_prompt_sender_of(stored.workload_config) is None

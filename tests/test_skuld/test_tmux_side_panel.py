@@ -160,7 +160,7 @@ async def test_a_permission_menu_beside_the_diff_panel_offers_its_own_rows(nativ
         "  3. No, and tell Claude what to do differently (esc)",
         width=80,
     )
-    _, live = await _live_permission_card(transport, events, menu)
+    live = await _live_permission_card(transport, events, menu)
     assert [o["label"] for o in live["questions"][0]["options"]] == [
         "Yes",
         "Yes, and always allow access to shooter/ from this project",

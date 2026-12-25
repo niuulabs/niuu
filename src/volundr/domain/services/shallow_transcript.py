@@ -42,8 +42,11 @@ from niuu.domain.transcript_rebuild import (
 )
 from niuu.domain.transcript_reducer import (
     GAP_KINDS,
+    QUESTION_RESOLVED_KIND,
     STEERING_FRAME_KINDS,
     assistant_turn_id,
+    is_question_closure,
+    question_closure,
     reduce_frames,
 )
 
@@ -53,7 +56,9 @@ if TYPE_CHECKING:
 ElideTurn = Callable[[Any], Any]
 
 _RESULT_KIND = "result"
-_MARKER_KINDS = STEERING_FRAME_KINDS | GAP_KINDS | {HISTORY_IMPORT_KIND, REPAIR_KIND}
+_MARKER_KINDS = (
+    STEERING_FRAME_KINDS | GAP_KINDS | {HISTORY_IMPORT_KIND, REPAIR_KIND, QUESTION_RESOLVED_KIND}
+)
 
 SETTLED_KINDS = _MARKER_KINDS | {TURN_ROW_KIND, _RESULT_KIND}
 """The rows before the last settled turn that can still change the transcript. ``result``
@@ -135,6 +140,9 @@ class ShallowTranscriptFold:
             return replace(row, payload={k: payload[k] for k in _STEERING_KEYS if k in payload})
         if row.kind in GAP_KINDS:
             return replace(row, payload={})
+        if row.kind == QUESTION_RESOLVED_KIND:
+            # A dismissed question is closed in the turn that asked it, settled or not.
+            return row if question_closure(payload) is not None else None
         if row.kind == REPAIR_KIND:
             self._repaired = True
             return None
@@ -164,13 +172,16 @@ def _is_native(payload: dict[str, Any]) -> bool:
 
 
 def _elide_stamped(turn: dict[str, Any], elide_turn: ElideTurn) -> dict[str, Any]:
-    """Elide ``turn`` but keep each part's timeline stamp: the rebuild positions by it."""
+    """Elide ``turn`` but keep what the rebuild still reads: each part's timeline stamp (it
+    positions by it) and a question's closure whole (a real result replaces it)."""
     elided = elide_turn(turn)
     parts = turn.get("parts")
     if not isinstance(parts, list):
         return elided
     kept = [
-        {**after, TIMELINE_KEY: before[TIMELINE_KEY]}
+        before
+        if is_question_closure(before)
+        else {**after, TIMELINE_KEY: before[TIMELINE_KEY]}
         if isinstance(before, dict) and TIMELINE_KEY in before and TIMELINE_KEY not in after
         else after
         for before, after in zip(parts, elided["parts"], strict=True)

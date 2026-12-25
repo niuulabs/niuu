@@ -27,6 +27,7 @@ from typing import Any
 import httpx
 
 from niuu.cap_telemetry import record_degraded
+from niuu.domain.message_sender import SENDER_KEY, text_for_model
 from skuld.conversation_models import ConversationTurn
 from skuld.delivery_claims import DeliveryClaimError, claim_message, read_delivery
 from skuld.event_log import ForgeCredentialError, sanitize_log
@@ -75,7 +76,17 @@ class InitialPromptMixin:
                 prompt, InitialPromptError(f"This message was not sent: {exc}")
             )
             return
-        await self._spawn_user_delivery(prompt, msg_id=turn.id, request_id=request_id, author=None)
+        await self._spawn_user_delivery(
+            self._initial_prompt_for_model(prompt),
+            msg_id=turn.id,
+            request_id=request_id,
+            author=None,
+        )
+
+    def _initial_prompt_for_model(self, prompt: str) -> str:
+        """The first message as the model receives it: headed when not the user's (LEX-1910)."""
+        sender = self._settings.session.initial_prompt_sender
+        return prompt if sender is None else text_for_model(sender, prompt)
 
     async def _start_for_initial_prompt(self) -> None:
         try:
@@ -191,6 +202,7 @@ class InitialPromptMixin:
                 msg_id=self._initial_prompt_turn_id(prompt),
                 request_id=request_id,
                 source=INITIAL_PROMPT_SOURCE,
+                sender=self._settings.session.initial_prompt_sender,
             )
             return self._initial_prompt_turn(prompt)
         turn.metadata["steering_state"] = "pending"
@@ -202,6 +214,7 @@ class InitialPromptMixin:
                 "content": prompt,
                 "steering_state": "pending",
                 "created_at": turn.created_at,
+                **({SENDER_KEY: turn.sender} if turn.sender is not None else {}),
             }
         )
         return turn

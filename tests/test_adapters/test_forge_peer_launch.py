@@ -35,6 +35,7 @@ from volundr.domain.session_connections import (
     resolved_connections_of,
     with_resolved_connections,
 )
+from volundr.domain.session_initial_prompt import initial_prompt_sender_of
 from volundr.domain.session_runtimes import requested_host_selector
 from volundr.domain.session_size import SessionSize, SlotSize, require_size
 
@@ -218,6 +219,23 @@ async def test_a_worker_starts_where_the_machine_is_with_the_caller_as_parent(ne
     copy = await world.away.projects.repository.get(project.id)
     assert (copy.name, copy.home_instance_id) == ("shots", HOME)
     assert [item["id"] for item in listed.json()] == [str(worker.id)]
+
+
+async def test_a_worker_s_first_prompt_names_the_session_and_forge_that_launched_it() -> None:
+    world = world_with_machines()
+    project, coordinator, auth = await project_session(world, "lifecycle")
+    body = worker_body(
+        project, coordinator, target_tags=["blender"], initial_prompt="Render the shot"
+    )
+
+    async with over(world.home.app) as client:
+        created = await client.post(f"{PREFIX}/sessions", json=body, headers=auth)
+
+    assert created.status_code == 201, created.text
+    worker = await world.away.sessions.get(UUID(created.json()["id"]))
+    sender = initial_prompt_sender_of(worker.workload_config)
+    assert (sender["id"], sender["name"]) == (str(coordinator.id), "coordinator")
+    assert "home" in sender.values()
 
 
 async def test_the_copy_gives_the_role_the_owner_has_at_home() -> None:

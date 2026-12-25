@@ -250,7 +250,77 @@ def _duplicates_and_gaps() -> _Frames:
     return log
 
 
-_LOGS = [_plain, _open_turn, _timed_steering, _raw_only, _imported, _duplicates_and_gaps]
+def _dismissal(call: str, **extra) -> dict:
+    return {
+        "type": "ask_user_resolved",
+        "request_id": f"tty-{call}",
+        "dismissed": True,
+        "control_kind": "question",
+        "tool_use_id": call,
+        "dismiss_reason": "not_on_screen",
+        **extra,
+    }
+
+
+def _dismissed_questions() -> _Frames:
+    """Questions closed after, and inside, the settled turn that asked them (LEX-1979)."""
+    log = _Frames()
+    start = log.seq
+    log.user("U0")
+    log.add("assistant", {"message": {"content": [_question("ask-late")]}})
+    log.settle(start)
+    log.add("ask_user_resolved", {"request_id": "tty-answered", "decision": "Yes"})
+    log.add("ask_user_resolved", _dismissal("ask-late", native_result_content=_HEAVY))
+    start = log.seq
+    log.user("U1")
+    log.add("assistant", {"message": {"content": [_question("ask-inside")]}})
+    log.add("ask_user_resolved", _dismissal("ask-inside", native_result_content=_HEAVY))
+    log.settle(start)
+    log.exchange(2)
+    # The real result of a question closed two turns ago replaces its closure.
+    log.add(
+        "user",
+        {"message": {"content": [_result("ask-inside", "Blue")]}},
+    )
+    log.work("call-tail")
+    return log
+
+
+def _question(call: str) -> dict:
+    return {"type": "tool_use", "id": call, "name": "AskUserQuestion", "input": {"questions": []}}
+
+
+def _result(call: str, content: str) -> dict:
+    return {"type": "tool_result", "tool_use_id": call, "content": content}
+
+
+def _interrupted_turns() -> _Frames:
+    """A broker that stopped mid-turn, then one whose turn row never landed (LEX-1982)."""
+    log = _plain()
+    start = log.seq
+    log.user("U-stopped")
+    log.work("call-stopped")
+    log.add("turn_interrupted", {"type": "turn_interrupted", "reason": "shutdown"})
+    for turn in reduce_frames(log.rows[start:]).turns:
+        if turn["role"] == "assistant":
+            log.turn(turn)
+    log.user("U-lost")
+    log.work("call-lost")
+    log.add("turn_interrupted", {"type": "turn_interrupted", "reason": "shutdown"})
+    log.work("call-next-broker")
+    return log
+
+
+_LOGS = [
+    _plain,
+    _open_turn,
+    _timed_steering,
+    _raw_only,
+    _imported,
+    _duplicates_and_gaps,
+    _dismissed_questions,
+    _interrupted_turns,
+]
 
 
 @pytest.mark.parametrize("build", _LOGS)

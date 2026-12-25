@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import HTTPException
 
 from volundr.domain.execution_catalog import ExecutionSelectionError
@@ -17,6 +19,8 @@ from volundr.domain.project_ports import (
 from volundr.domain.services.projects import ProjectNotFoundError
 from volundr.domain.services.session import SessionAccessDeniedError
 
+logger = logging.getLogger(__name__)
+
 
 async def project_result(operation):
     try:
@@ -24,6 +28,8 @@ async def project_result(operation):
     except ProjectNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ProjectConflictError as exc:
+        # In the journal too (LEX-1858): a burst of 409s must say which conflict it was.
+        logger.warning("Project request refused (409): %s", exc)
         raise HTTPException(409, str(exc)) from exc
     except (SessionAccessDeniedError, ProjectAccessDeniedError) as exc:
         raise HTTPException(403, str(exc)) from exc
