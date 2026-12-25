@@ -158,6 +158,7 @@ def _pr_client(
 ) -> tuple[TestClient, AsyncMock]:
     user_integration = AsyncMock()
     user_integration.find_git_provider_for = AsyncMock(return_value=personal)
+    user_integration.find_own_git_provider_for = AsyncMock(return_value=personal)
     service = RepoService(
         MockGitRegistry(shared or []),
         user_integration=user_integration if with_integrations else None,

@@ -5,14 +5,16 @@ from __future__ import annotations
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from pydantic import BaseModel, Field
 
 from niuu.adapters.inbound.rest_repos import (
+    ADMIN_ROLE,
     CIStatusResponse,
     MergeResultResponse,
     PullRequestResponse,
 )
+from volundr.adapters.inbound.auth import require_role
 from volundr.adapters.inbound.session_access import authorize_session
 from volundr.domain.services.git_workflow import (
     GitWorkflowService,
@@ -201,6 +203,8 @@ def create_git_router(
 
     @router.post(
         "/repos/prs/{pr_number}/merge",
+        # This route merges with the platform's shared Git credentials.
+        dependencies=[Depends(require_role(ADMIN_ROLE))],
         response_model=MergeResultResponse,
         responses={
             404: {"model": ErrorResponse},
