@@ -22,6 +22,7 @@ from volundr.domain.ports import SessionContext, SessionContribution, SessionCon
 from volundr.domain.services.forge_session_launch import (
     ForgeMcpGrantEscalationError,
     grants_in,
+    launch_grants_of,
     launch_id_of,
     launch_spec_grants,
     with_forge_mcp,
@@ -79,6 +80,8 @@ class TestMintAtStart:
         assert stored.workload_config["forge_mcp"] == {
             "grants": [],
             "launch_id": credential.launch_id,
+            "launch_grants": [],
+            "launch_credential": True,
         }
         claims = forge.tokens.verify(credential.token)
         assert claims.session_id == str(session.id) and claims.owner_id == OWNER
@@ -88,7 +91,8 @@ class TestMintAtStart:
         session = await forge.session()
         stored = await forge.sessions.get(session.id)
         await forge.sessions.update(
-            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["message"]}}})
+            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["message"]}}}),
+            opens_launch=True,
         )
         first = await forge.start(session)
         await forge.set_status(session.id, SessionStatus.STOPPED)
@@ -104,7 +108,8 @@ class TestMintAtStart:
         session = await forge.session()
         stored = await forge.sessions.get(session.id)
         await forge.sessions.update(
-            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["lifecycle"]}}})
+            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["lifecycle"]}}}),
+            opens_launch=True,
         )
         credential = await forge.start(
             session, workload_config={"forge_mcp": {"grants": ["message"]}}
@@ -258,7 +263,8 @@ class TestEscalation:
         peer = await forge.session("peer")
         stored = await forge.sessions.get(peer.id)
         await forge.sessions.update(
-            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["message"]}}})
+            stored.model_copy(update={"workload_config": {"forge_mcp": {"grants": ["message"]}}}),
+            opens_launch=True,
         )
         caller = _session_principal(FORGE_SESSION_LIFECYCLE_SCOPE)
         await forge.session_service.start_session(peer.id, principal=caller)
@@ -305,6 +311,19 @@ class TestLaunchHelpers:
         assert launch_id_of({"forge_mcp": {"launch_id": ""}}) is None
         assert without_forge_mcp(updated) == {"persona": "p"}
         assert without_forge_mcp(None) == {}
+
+    def test_launch_grants_snapshot(self) -> None:
+        updated = with_forge_mcp(
+            None,
+            grants=[ForgeMcpGrant.MESSAGE],
+            launch_id="l",
+            launch_grants=[ForgeMcpGrant.MESSAGE, ForgeMcpGrant.LIFECYCLE],
+        )
+        assert launch_grants_of(updated) == {ForgeMcpGrant.MESSAGE, ForgeMcpGrant.LIFECYCLE}
+        assert launch_grants_of({"forge_mcp": {"launch_id": "l"}}) is None
+        assert launch_grants_of({"forge_mcp": {"launch_grants": []}}) == frozenset()
+        with pytest.raises(ValueError, match="must be a list"):
+            launch_grants_of({"forge_mcp": {"launch_grants": "message"}})
 
 
 class RecordingProjection:

@@ -8,7 +8,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
-from volundr.domain.push import ApnsPush, ApnsResult, GuildNotification, GuildQuestionEvent
+from volundr.domain.push import (
+    ApnsPush,
+    ApnsResult,
+    GuildNotification,
+    GuildQuestionEvent,
+    InterruptionLevel,
+)
+from volundr.domain.standby import AgentIdentity
 
 
 class ApplePushClient(ABC):
@@ -56,6 +63,8 @@ class GuildFeedPage:
     position: int = 0
     owner_unread_counts: Mapping[str, int] = field(default_factory=dict)
     node_pushes_alerts: bool = False
+    #: The nodes a merged page was read from (the gateway's newest page).
+    nodes: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -152,28 +161,68 @@ class PushDeliveryRepository(ABC):
 
     @abstractmethod
     async def record(
-        self, notifications: list[GuildNotification], positions: Mapping[str, int]
+        self,
+        notifications: list[GuildNotification],
+        positions: Mapping[str, int],
+        *,
+        due_at: Mapping[tuple[str, str], datetime] | None = None,
     ) -> list[GuildNotification]:
         """Store newly read notifications as pending alerts and advance the
-        positions, in one transaction. Returns the ones not seen before."""
+        positions, in one transaction. Returns the ones not seen before.
+
+        ``due_at`` (keyed ``(instance_id, notification id)``) holds an alert back until
+        that time (LEX-3067: a speak hold); every other one is due at once."""
 
     @abstractmethod
     async def claim_due(self, *, limit: int, lease_seconds: float) -> list[PushDelivery]:
         """Lease up to ``limit`` pending alerts whose next attempt is due."""
 
     @abstractmethod
-    async def settle(self, delivery: PushDelivery, status: PushDeliveryStatus, detail: str) -> bool:
-        """Close a claimed alert. False when the claim was lost to another worker."""
+    async def settle(
+        self,
+        delivery: PushDelivery,
+        status: PushDeliveryStatus,
+        detail: str,
+        *,
+        level: InterruptionLevel | None = None,
+    ) -> bool:
+        """Close a claimed alert. False when the claim was lost to another worker.
+
+        ``level`` is how a sent alert interrupted (LEX-3067: the rate limit and the
+        stream cap count by it); ``None`` for every other status."""
 
     @abstractmethod
     async def retry(self, delivery: PushDelivery, *, detail: str, retry_at: datetime) -> bool:
         """Keep a claimed alert pending until ``retry_at``."""
 
     @abstractmethod
-    async def count_sent_since(self, owner_id: str, since: datetime) -> int:
-        """How many alerts were sent to ``owner_id`` since ``since`` (rate limit).
+    async def collapse_id_of(
+        self, owner_id: str, instance_id: str, stream: str | None, correlation_id: str
+    ) -> str | None:
+        """The ``apns-collapse-id`` of the newest recorded notification of ``owner_id``
+        on ``instance_id`` in ``stream`` with ``correlation_id`` (LEX-3059: what a
+        superseding alert reuses); ``None`` when none is recorded."""
+
+    @abstractmethod
+    async def newer_in_chain(self, delivery: PushDelivery) -> str | None:
+        """The id of a notification recorded after ``delivery``'s on the same owner and
+        node that superseded into its ``apns-collapse-id`` (LEX-3059 r2: its alert must
+        not be re-sent over the newer one); ``None`` when there is none."""
+
+    @abstractmethod
+    async def rate_usage_since(
+        self, owner_id: str, since: datetime, *, passive_weight: float
+    ) -> float:
+        """The alerts sent to ``owner_id`` since ``since``, a passive one counting
+        ``passive_weight`` and every other one 1 (LEX-3067 rate limit). A row sent
+        before levels were stored counts as passive when its detail says so.
 
         The limit is the person's: one phone, whichever org the alerts came from."""
+
+    @abstractmethod
+    async def sounding_in_stream_since(self, owner_id: str, stream: str, since: datetime) -> int:
+        """How many sounding (not passive) alerts were sent to ``owner_id`` in
+        ``stream`` (the sender's named stream) since ``since`` (LEX-3067 stream cap)."""
 
     @abstractmethod
     async def count_by_tenant(self) -> dict[str, dict[str, int]]:
@@ -182,3 +231,32 @@ class PushDeliveryRepository(ABC):
     @abstractmethod
     async def prune_settled(self, before: datetime) -> int:
         """Delete alerts settled before ``before``; returns how many."""
+
+
+class AgentDirectory(ABC):
+    """The registered agents (LEX-3052): a session of one is titled by the agent's name
+    on the StandBy slide, never by its session name.
+
+    Only building a directory may raise (a registry that cannot be read at startup).
+    Once running, :meth:`agents` never raises: a registry that turns unreadable or
+    malformed keeps its last good entries, is logged and is counted in :meth:`health`,
+    so a bad hand edit cannot stop push delivery.
+    """
+
+    @abstractmethod
+    def agents(self, session_name: str) -> tuple[AgentIdentity, ...]:
+        """Every registered agent that runs as ``session_name``, on any host."""
+
+    @abstractmethod
+    def health(self) -> dict[str, object]:
+        """Reload failures since start and the last one, for the gateway's status."""
+
+    def lookup(self, session_name: str, nodes: tuple[str, ...] = ()) -> AgentIdentity | None:
+        """The agent running ``session_name`` on the node known by ``nodes`` (its Guild
+        slug and name): an entry naming a ``host`` matches only a node of that slug or
+        name (case-insensitive); an entry without one matches any node."""
+        names = {node.strip().lower() for node in nodes if node and node.strip()}
+        for agent in self.agents(session_name):
+            if agent.host is None or agent.host.lower() in names:
+                return agent
+        return None

@@ -160,6 +160,14 @@ jobs:
         with:
           version: v3.14.0
 
+      - name: Let Chromium use its sandbox
+        # Ubuntu 24.04 refuses unprivileged user namespaces to programs without an AppArmor
+        # profile; the thumbnail tests run Chromium with its sandbox on, as Forge does.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install the thumbnail tests' Chromium
+        # The browser Forge looks for first. The runner's own Chrome can leave a screenshot
+        # unanswered, which hung the run.
+        run: npx --yes playwright@1.65.1 install --with-deps chromium-headless-shell
       - name: Run test shard
         run: |
           set -o pipefail

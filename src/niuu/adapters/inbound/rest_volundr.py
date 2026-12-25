@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
-from urllib.parse import quote, urlsplit, urlunsplit
-from uuid import UUID
+from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import (
@@ -33,7 +35,23 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp
 
+from niuu.adapters.inbound.attachment_proxy import (
+    EmbeddedAttachmentResponse,
+    forwarded_request_headers,
+    stream_remote_attachment,
+)
 from niuu.adapters.inbound.auth import extract_principal, presented_session_claims
+from niuu.adapters.inbound.auth_context import presents_scoped_credential
+from niuu.adapters.inbound.forge_bookmark_feed import (
+    FleetCursor,
+    FleetCursorError,
+    NodeBookmarks,
+    NodePageError,
+    decode_fleet_cursor,
+    encode_fleet_cursor,
+    merge_bookmarks,
+    parse_node_page,
+)
 from niuu.adapters.inbound.forge_notification_feed import (
     FEEDLESS_INSTANCES_HEADER,
     CursorError,
@@ -44,6 +62,7 @@ from niuu.adapters.inbound.forge_notification_feed import (
     merge_newest,
 )
 from niuu.adapters.inbound.forge_session_stream import merge_events, remote_events
+from niuu.adapters.inbound.logged_send import send_logged
 from niuu.adapters.inbound.remote_urls import (
     build_remote_url,
 )
@@ -57,6 +76,14 @@ from niuu.adapters.inbound.remote_urls import (
     forward_websocket_identity_headers as _forward_websocket_headers,
 )
 from niuu.adapters.inbound.rest_project_teams import add_project_team_routes
+from niuu.adapters.inbound.session_file_stream import (
+    IDENTITY_ENCODING,
+    EmbeddedPassthroughResponse,
+    body_headers,
+    open_stream,
+    read_and_close,
+    relay_stream,
+)
 from niuu.adapters.inbound.source_health import (
     SOURCE_FAILURES_HEADER,
     SourceFailure,
@@ -66,16 +93,37 @@ from niuu.adapters.inbound.source_health import (
     source_failure,
     source_failures_header_value,
 )
-from niuu.adapters.inbound.streaming_asgi import StreamingASGITransport
 from niuu.adapters.inbound.ws_forge_replay import forward_replay
 from niuu.adapters.outbound.guild_transport import (
     GuildTransportError,
     build_guild_httpx_client,
 )
+from niuu.domain.bookmark_cursor import (
+    BIGINT_MAX,
+    BOOKMARK_READER_HEADER,
+    BOOKMARK_READER_MISMATCH,
+    BookmarkCursor,
+    BookmarkCursorError,
+    BookmarkReaderError,
+    decode_reader,
+    encode_reader,
+)
 from niuu.domain.guild_membership import GuildInstance, GuildMembership
-from niuu.domain.message_sender import SENDER_NODE_HEADER
+from niuu.domain.message_log import MessageEntry, SenderProof, keeps_text
+from niuu.domain.message_sender import (
+    SENDER_NODE_HEADER,
+    parse_claimed_sender,
+    sender_for_request_id,
+    session_sender,
+)
 from niuu.domain.models import InstanceKind, Principal, RegisteredInstance
-from niuu.domain.notifications import notification_image_url, notification_visible_to
+from niuu.domain.notifications import (
+    notification_attachment_url,
+    notification_image_url,
+    notification_standby_link,
+    notification_visible_to,
+)
+from niuu.domain.open_url import OPEN_URL_REQUEST_ID_PATTERN
 from niuu.domain.presented_files import (
     PRESENTED_FILE_CACHE_POLICIES,
     PRESENTED_FILE_DEFAULT_MAX_BYTES,
@@ -86,6 +134,7 @@ from niuu.domain.presented_files import (
 )
 from niuu.domain.services.forge_session_policy import policy_refusal
 from niuu.domain.services.instances import InstanceService
+from niuu.domain.services.message_log import LoggedMessage, MessageLog
 from niuu.domain.services.token_scope import (
     FORGE_PUSH_CALL_SCOPE,
     FORGE_SESSION_READ_SCOPE,
@@ -94,6 +143,7 @@ from niuu.domain.services.token_scope import (
     is_notification_delivery_token,
     require_scope,
 )
+from niuu.domain.session_icon import ICON_MAX_INPUT_BYTES, ICON_MEDIA_TYPE
 from niuu.domain.session_owners import SessionOwners
 from niuu.domain.tags import matches_tags, residual_selector, satisfiable, validate_match
 from niuu.forge_mcp.credentials import token_scopes
@@ -427,7 +477,9 @@ def _route_missing(response: httpx.Response) -> bool:
 
 #: A node's structured answer refusals (LEX-1932): passed through whole, so the app
 #: reads the first answer, the close, or that it must retry with the same request_id.
-_ANSWER_CODES = frozenset({"question_answered", "question_closed", "answer_not_delivered"})
+_ANSWER_CODES = frozenset(
+    {"question_answered", "question_closed", "answer_not_delivered", "answer_unconfirmed"}
+)
 
 
 def _answer_code(response: httpx.Response) -> str | None:
@@ -463,10 +515,24 @@ def _resize_timeout(body: bytes) -> float:
 _MCP_RECONNECT_ANSWER_SECONDS = 600.0
 
 
+#: A node's machine-readable error code header (e.g. ``resolve_path_unsupported``),
+#: passed through with the error so a client can tell refusals apart.
+FORGE_ERROR_CODE_HEADER = "x-forge-error-code"
+
+
 def _ensure_remote_success(response: httpx.Response) -> None:
     if response.status_code < 400:
         return
-    raise HTTPException(status_code=response.status_code, detail=_upstream_detail(response)[:1000])
+    code = response.headers.get(FORGE_ERROR_CODE_HEADER)
+    raise HTTPException(
+        status_code=response.status_code,
+        detail=_upstream_detail(response)[:1000],
+        headers={FORGE_ERROR_CODE_HEADER: code} if code else None,
+    )
+
+
+#: A node's answers to an open-url result that carry the request's state (LEX-3033).
+_OPEN_URL_RESULT_STATUSES = frozenset({200, 400, 409, 410})
 
 
 def _merge_layer_ends(answers: list[dict[str, Any]]) -> dict[str, Any]:
@@ -543,8 +609,28 @@ def _passthrough_json(
     )
 
 
+#: Per-reader hints (LEX-3516): only the reader they name may receive them.
+READER_EVENTS = frozenset({"session_read_state", "session_bookmark"})
+BOOKMARK_EVENT = "session_bookmark"
+#: The only fields a relayed bookmark hint carries (an older node also sent a snapshot).
+BOOKMARK_HINT_FIELDS = ("session_id", "owner_id", "tenant_id", "turn_id")
+
+
 def _event_visible(name: str, data: Any, principal: Principal) -> bool:
-    """Owner-scope ``session_notification`` events; every other event passes."""
+    """Owner-scope notifications and reader-scope hints; every other event passes.
+
+    Nodes filter too; this re-check keeps an older or unscoped node from relaying a
+    reader's hint (or another owner's notification) to every subscriber of its stream.
+    A bookmark hint must also name the subscriber's tenant when the subscriber has one;
+    a read-state hint carries no tenant and is matched on the reader alone.
+    """
+    if name in READER_EVENTS:
+        if not isinstance(data, dict) or data.get("owner_id") != principal.user_id:
+            return False
+        tenant = data.get("tenant_id")
+        if name == BOOKMARK_EVENT and principal.tenant_id:
+            return tenant == principal.tenant_id
+        return not (tenant and principal.tenant_id and tenant != principal.tenant_id)
     if name != NOTIFICATION_EVENT:
         return True
     if not isinstance(data, dict):
@@ -559,10 +645,104 @@ def _event_visible(name: str, data: Any, principal: Principal) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class EmbeddedIdentity:
+    """The caller's resolved identity, for a Forge in this same process only.
+
+    Every ``x-auth-*`` key is set, empty when the principal has no value, so nothing the
+    client sent alongside survives into a mixed identity. Header values travel as
+    Latin-1 bytes (what the in-process Forge reads them as); an id Latin-1 cannot carry
+    (``陳``) travels instead in the ``devUserId``/``devEmail``/``devTenantId``/``devRoles``
+    parameters, with the headers cleared. Only an allow-all Forge reads either form; a
+    token identity validates the bearer itself and ignores both.
+    """
+
+    headers: dict[str, bytes]
+    params: list[tuple[str, str]]
+
+    @classmethod
+    def of(cls, principal: Principal) -> EmbeddedIdentity:
+        fields = {
+            "x-auth-user-id": principal.user_id,
+            "x-auth-email": principal.email or "",
+            "x-auth-tenant": principal.tenant_id or "",
+            "x-auth-roles": ",".join(principal.roles),
+        }
+        try:
+            return cls({key: value.encode("latin-1") for key, value in fields.items()}, [])
+        except UnicodeEncodeError:
+            return cls(
+                {key: b"" for key in fields},
+                [
+                    ("devUserId", principal.user_id),
+                    ("devEmail", principal.email or ""),
+                    ("devTenantId", principal.tenant_id or ""),
+                    ("devRoles", ",".join(principal.roles)),
+                ],
+            )
+
+
+def _served_reader(response: httpx.Response) -> str | None:
+    """The reader a bookmark answer names, or None when it names none it can prove."""
+    value = response.headers.get(BOOKMARK_READER_HEADER)
+    if value is None:
+        return None
+    try:
+        return decode_reader(value)
+    except BookmarkReaderError:
+        return None
+
+
+def _require_reader(
+    response: httpx.Response, principal: Principal, instance: RegisteredInstance
+) -> None:
+    """Refuse a bookmark answer served for anyone but the caller (LEX-3516).
+
+    Forges of this release refuse a mismatch before acting (the request asserts the
+    reader); this check also covers an older Forge, which only names its reader.
+    """
+    served_for = _served_reader(response)
+    if served_for == principal.user_id:
+        return
+    raise HTTPException(
+        status.HTTP_502_BAD_GATEWAY,
+        f"Forge instance {instance.id} did not act as the caller for bookmarks "
+        f"(it named {'another reader' if served_for else 'no reader'}); its identity "
+        "configuration must resolve the caller's own credential",
+    )
+
+
+def _refused_reader(answer: httpx.Response) -> bool:
+    """A Forge (or facade) refused the asserted reader: it resolved someone else."""
+    return (
+        answer.status_code == status.HTTP_409_CONFLICT
+        and answer.headers.get(FORGE_ERROR_CODE_HEADER) == BOOKMARK_READER_MISMATCH
+    )
+
+
+def _asserted_reader_matches(request: Request, principal: Principal) -> None:
+    """A facade asked by another facade honours that facade's reader assertion."""
+    asserted = request.headers.get(BOOKMARK_READER_HEADER)
+    if asserted is None:
+        return
+    try:
+        reader = decode_reader(asserted)
+    except BookmarkReaderError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if reader != principal.user_id:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This host resolved the caller as a different reader than the one asserted",
+            headers={FORGE_ERROR_CODE_HEADER: BOOKMARK_READER_MISMATCH},
+        )
+
+
 def _tag_event(name: str, data: Any, instance: RegisteredInstance) -> Any:
     """Tag a live event with its node; notifications also get node-routed image URLs."""
     if name == NOTIFICATION_EVENT:
         return _tag_notification(data, instance)
+    if name == BOOKMARK_EVENT and isinstance(data, dict):
+        data = {key: data[key] for key in BOOKMARK_HINT_FIELDS if key in data}
     return _with_instance(data, instance)
 
 
@@ -592,8 +772,26 @@ def _tag_items(payload: Any, instance: RegisteredInstance) -> Any:
     return [_with_instance(item, instance, rebase_chat_endpoint=False) for item in payload]
 
 
+def _route_attachment(
+    attachment: dict[str, Any], notification_id: str, instance: RegisteredInstance
+) -> dict[str, Any]:
+    """An attachment's URLs through this facade: its bytes and, once rendered, its
+    thumbnail (LEX-3062) are served by the node that holds them."""
+    routed = {
+        **attachment,
+        "content_url": notification_attachment_url(
+            notification_id, attachment["index"], instance_id=instance.id
+        ),
+    }
+    if attachment.get("thumb_url"):
+        routed["thumb_url"] = notification_attachment_url(
+            notification_id, attachment["index"], thumbnail=True, instance_id=instance.id
+        )
+    return routed
+
+
 def _tag_notification(item: Any, instance: RegisteredInstance) -> Any:
-    """Tag a notification with its node and route its image URLs to that node.
+    """Tag a notification with its node and route its image and attachment URLs there.
 
     A node serves ``/api/v1/forge/notifications/{id}/image``; through this facade the
     same path needs ``instance_id`` so the request reaches the node holding the image.
@@ -603,6 +801,14 @@ def _tag_notification(item: Any, instance: RegisteredInstance) -> Any:
         return tagged
     image = tagged.get("image")
     notification_id = tagged.get("id")
+    if isinstance(notification_id, str) and isinstance(tagged.get("attachments"), list):
+        # Attachments (LEX-3057) are served by the node that holds them, like images.
+        tagged["attachments"] = [
+            _route_attachment(attachment, notification_id, instance)
+            if isinstance(attachment, dict) and isinstance(attachment.get("index"), int)
+            else attachment
+            for attachment in tagged["attachments"]
+        ]
     if not isinstance(image, dict) or not isinstance(notification_id, str):
         return tagged
     tagged["image"] = {
@@ -612,7 +818,27 @@ def _tag_notification(item: Any, instance: RegisteredInstance) -> Any:
             notification_id, thumbnail=True, instance_id=instance.id
         ),
     }
+    tagged["image"].pop("standby_url", None)
+    standby_url = _routed_standby_link(image.get("standby_url"), notification_id, instance)
+    if standby_url is not None:
+        tagged["image"]["standby_url"] = standby_url
     return tagged
+
+
+def _routed_standby_link(
+    link: Any, notification_id: str, instance: RegisteredInstance
+) -> str | None:
+    """The node's signed StandBy image link, routed to that node (LEX-3052 r1); the
+    signature is the node's and passes through untouched."""
+    if not isinstance(link, str) or not link:
+        return None
+    query = parse_qs(urlsplit(link).query)
+    expires, signature = query.get("expires", [""])[0], query.get("signature", [""])[0]
+    if not expires.isdigit() or not signature:
+        return None
+    return notification_standby_link(
+        notification_id, expires=int(expires), signature=signature, instance_id=instance.id
+    )
 
 
 def _tag_notifications(payload: Any, instance: RegisteredInstance) -> list[Any]:
@@ -757,6 +983,7 @@ async def _request_remote(
     extra_headers: dict[str, str] | None = None,
     embedded_app: ASGIApp | None = None,
     timeout: float = 30.0,
+    connect_timeout: float | None = None,
     node_relay: bool = False,
 ) -> httpx.Response:
     embedded = _uses_embedded_transport(instance)
@@ -793,22 +1020,9 @@ async def _request_remote(
     elif json_body is not None:
         request_kwargs["json"] = json_body
     if embedded:
-        if embedded_app is None:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Embedded Forge target is not available in this process",
-            )
-        remote_url = build_remote_url("http://embedded.local", remote_prefix, path)
-        transport = httpx.ASGITransport(app=embedded_app)
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://embedded.local",
-        ) as client:
-            return await client.request(
-                method,
-                remote_url,
-                **request_kwargs,
-            )
+        return await _request_embedded(
+            embedded_app, method=method, path=path, remote_prefix=remote_prefix, **request_kwargs
+        )
 
     dial_url = base_url or instance.base_url
     try:
@@ -818,7 +1032,10 @@ async def _request_remote(
 
     try:
         client = await build_guild_httpx_client(
-            instance, dial_url=dial_url, timeout_seconds=timeout
+            instance,
+            dial_url=dial_url,
+            timeout_seconds=timeout,
+            connect_timeout_seconds=connect_timeout,
         )
     except GuildTransportError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -831,57 +1048,79 @@ async def _request_remote(
     return response
 
 
-@asynccontextmanager
-async def _stream_remote(
-    instance: RegisteredInstance,
-    request: Request,
+#: What the send route accepts as a request id.
+_MESSAGE_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
+
+
+def _message_log_entry(
+    principal: Principal, session_id: str, body: dict[str, Any], *, relayed: bool
+) -> MessageEntry | None:
+    """The message as the front door sees it; ``None`` when no send route would take it."""
+    content, request_id = body.get("content"), body["request_id"]
+    if not isinstance(content, str) or not content.strip():
+        return None
+    if not isinstance(request_id, str) or not _MESSAGE_REQUEST_ID.fullmatch(request_id):
+        return None
+    claimed = body.get("sender")
+    proof: SenderProof = "inferred" if claimed is None else "named"
+    try:
+        if relayed:
+            proof = "relay"
+            sender = _attested_sender(claimed, relayed=True)
+        elif _is_session_principal(principal):
+            proof = "credential"
+            sender = _attested_sender({"session_id": principal.bound_session_id})
+        elif claimed is None:
+            sender = sender_for_request_id(request_id)
+        else:
+            sender = parse_claimed_sender(claimed)
+        target = UUID(session_id)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return MessageEntry(
+        target, sender, proof, request_id, body=content if keeps_text(sender) else None
+    )
+
+
+def _json_or_none(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except (ValueError, RecursionError):
+        return None
+
+
+def _passed_on(logged: LoggedMessage | None) -> contextlib.AbstractContextManager[None]:
+    """Around a request that may stay in this process: its send route then has the entry."""
+    return contextlib.nullcontext() if logged is None else logged.passed_on()
+
+
+def _attested_sender(attested: dict[str, Any], *, relayed: bool = False) -> dict[str, Any]:
+    return session_sender(
+        session_id=str(UUID(attested["session_id"])),
+        name=attested.get("session_name") or "",
+        host=attested.get("instance_name") or "",
+        relayed=relayed,
+    )
+
+
+async def _request_embedded(
+    embedded_app: ASGIApp | None,
     *,
     method: str,
     path: str,
     remote_prefix: str = "/api/v1/forge",
-    params: list[tuple[str, str]] | None = None,
-    extra_headers: dict[str, str] | None = None,
-    embedded_app: ASGIApp | None = None,
-    timeout: float = 30.0,
-) -> AsyncIterator[httpx.Response]:
-    """Like :func:`_request_remote`, but the response is not read: the caller streams its
-    body, and the connection closes when the block ends. For a large file."""
-    embedded = _uses_embedded_transport(instance)
-    if not embedded and presented_session_claims(request) is not None:
+    **request_kwargs: Any,
+) -> httpx.Response:
+    """A request to the Forge sharing this process (no network hop)."""
+    if embedded_app is None:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=LOCAL_NODE_ONLY_DETAIL.format(instance_id=instance.id),
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Embedded Forge target is not available in this process",
         )
-    headers = _forward_local_headers(request) if embedded else _forward_headers(request)
-    if extra_headers:
-        headers.update(extra_headers)
-    if embedded:
-        if embedded_app is None:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Embedded Forge target is not available in this process",
-            )
-        remote_url = build_remote_url("http://embedded.local", remote_prefix, path)
-        client = httpx.AsyncClient(
-            transport=StreamingASGITransport(embedded_app), base_url="http://embedded.local"
-        )
-    else:
-        try:
-            remote_url = build_remote_url(instance.base_url, remote_prefix, path)
-            client = await build_guild_httpx_client(
-                instance, dial_url=instance.base_url, timeout_seconds=timeout
-            )
-        except (ValueError, GuildTransportError) as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-    async with client:
-        upstream = await client.send(
-            client.build_request(method, remote_url, headers=headers, params=params),
-            stream=True,
-        )
-        try:
-            yield upstream
-        finally:
-            await upstream.aclose()
+    remote_url = build_remote_url("http://embedded.local", remote_prefix, path)
+    transport = httpx.ASGITransport(app=embedded_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://embedded.local") as client:
+        return await client.request(method, remote_url, **request_kwargs)
 
 
 async def _sync_persona_to_instance(
@@ -1099,6 +1338,7 @@ async def _find_runtime_owner(
     rebase_chat_endpoint: bool = True,
     local_scope: bool = False,
     extra_headers: dict[str, str] | None = None,
+    embedded_identity: EmbeddedIdentity | None = None,
     candidates: list[RegisteredInstance] | None = None,
     refusal_locates: bool = False,
 ) -> tuple[RegisteredInstance, dict[str, Any]]:
@@ -1110,18 +1350,26 @@ async def _find_runtime_owner(
     *refusal_locates*, the refusing node is returned instead (with an empty payload),
     for a route the node authorizes more widely than *path*: the session's people
     read its conversation on "read_room" although the node refuses them the session.
+
+    *embedded_identity* goes only to a Forge in this process, never over the network.
     """
 
     async def probe(
         instance: RegisteredInstance,
     ) -> tuple[RegisteredInstance, httpx.Response | httpx.RequestError | HTTPException]:
+        local = embedded_identity if _uses_embedded_transport(instance) else None
         try:
             response = await _request_remote(
                 instance,
                 request,
                 method="GET",
                 path=path,
-                extra_headers={**(extra_headers or {}), OWNER_PROBE_HEADER: "1"},
+                params=local.params if local and local.params else None,
+                extra_headers={
+                    **(extra_headers or {}),
+                    **(local.headers if local else {}),
+                    OWNER_PROBE_HEADER: "1",
+                },
                 embedded_app=embedded_app,
                 timeout=5.0,
             )
@@ -1240,6 +1488,7 @@ async def _find_session_owner(
     *,
     embedded_app: ASGIApp | None = None,
     extra_headers: dict[str, str] | None = None,
+    embedded_identity: EmbeddedIdentity | None = None,
     candidates: list[RegisteredInstance] | None = None,
     transcript: bool = False,
 ) -> tuple[RegisteredInstance, dict[str, Any]]:
@@ -1259,6 +1508,7 @@ async def _find_session_owner(
         embedded_app=embedded_app,
         local_scope=_local_session_scope(request),
         extra_headers=extra_headers,
+        embedded_identity=embedded_identity,
         candidates=candidates,
         refusal_locates=transcript,
     )
@@ -1610,6 +1860,35 @@ async def _session_route_guard(connection: HTTPConnection) -> None:
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=refusal)
 
 
+RawHeaders = list[tuple[bytes, bytes]]
+
+
+def _download_headers(node: Mapping[str, str]) -> dict[str, str]:
+    """A session download keeps its type and disposition."""
+    headers = {"content-type": node.get("content-type") or "application/octet-stream"}
+    if disposition := node.get("content-disposition"):
+        headers["content-disposition"] = disposition
+    return headers
+
+
+def _presented_file_headers(node: Mapping[str, str]) -> dict[str, str]:
+    """Agent-supplied content (judge R16-1): the safety policy is enforced here too,
+    whatever the node sent, and the node's cache policy is kept only when it is one of
+    the two known policies (an old or wrong node's answer is never cached)."""
+    media_type = node.get("content-type") or "application/octet-stream"
+    cache = node.get("cache-control")
+    headers = {
+        "content-type": media_type,
+        "cache-control": (
+            cache if cache in PRESENTED_FILE_CACHE_POLICIES else PRESENTED_FILE_LIVE_CACHE
+        ),
+        **presented_file_safety_headers(media_type),
+    }
+    if disposition := node.get("content-disposition"):
+        headers["content-disposition"] = disposition
+    return headers
+
+
 def create_volundr_router(
     service: InstanceService,
     *,
@@ -1624,11 +1903,19 @@ def create_volundr_router(
     presented_file_max_bytes: int = PRESENTED_FILE_DEFAULT_MAX_BYTES,
     feedless_recheck_seconds: float | None = None,
     session_owner_ttl_seconds: float | None = None,
+    notification_attachment_timeout_seconds: float = 90.0,
+    session_file_connect_timeout_seconds: float = 10.0,
+    session_file_read_timeout_seconds: float = 60.0,
 ) -> APIRouter:
     """Create a registry-aware Forge runtime router.
 
     ``guild_membership`` is this host's ``guild:`` configuration: on a Guild, its
     own public origin, served at ``GET /guild`` with the node it fronts.
+    ``notification_attachment_timeout_seconds`` bounds the calls that stage
+    attachments on a node (it copies url attachments first) and each read of an
+    attachment streamed back from one. ``session_file_*_timeout_seconds`` bound a
+    session download or presented file streamed from a remote node: connecting, and
+    the gap between chunks (no total limit, LEX-3349).
     """
     router = APIRouter(
         prefix="/api/v1/forge",
@@ -2148,8 +2435,9 @@ def create_volundr_router(
             status.HTTP_403_FORBIDDEN,
             f"Project {project_id} is not homed on this node, and a session credential reads "
             "only its own node, so it cannot bring the project here. Create the session "
-            "standalone and file it with PUT /sessions/{id}/project, or create it through "
-            "the Guild with your own identity.",
+            "standalone and ask an operator to file it with PUT /sessions/{id}/project (a "
+            "session credential cannot), or have an operator create it through the Guild "
+            "with their own identity.",
         )
 
     async def _ensure_project_on_instance(
@@ -3300,6 +3588,12 @@ def create_volundr_router(
             # them on to the Guild's push gateway node, so its flags are the ones that hold.
             "push_installs": push_capabilities.get("push_installs") is True,
             "push_voip": push_capabilities.get("push_voip") is True,
+            # LEX-2110: POST /sessions/{id}/files/resolve, when the node serves it.
+            "resolve_path": node_capabilities.get("resolve_path") is True,
+            "present_by_path": node_capabilities.get("resolve_path") is True,
+            # LEX-3033: POST /sessions/{id}/open-url/{request_id}/result, when the node
+            # serves it (this facade relays it to the owning node).
+            "open_url": node_capabilities.get("open_url") is True,
         }
         return flags
 
@@ -3601,6 +3895,7 @@ def create_volundr_router(
         return GuildMembership(
             guild_url=guild_membership.guild_url,
             instance=GuildInstance(id=default.id, name=default.name, slug=default.slug),
+            projects_url=guild_membership.projects_url,
         ).wire()
 
     # -- Notifications (contract §6) -------------------------------------------
@@ -3652,6 +3947,7 @@ def create_volundr_router(
         method: str,
         path: str,
         body: Any = None,
+        timeout: float | None = None,
     ) -> httpx.Response:
         response = await _request_remote(
             instance,
@@ -3661,6 +3957,7 @@ def create_volundr_router(
             params=_forward_params(request, drop=_FLEET_SELECTORS),
             json_body=body,
             embedded_app=embedded_forge_app,
+            **({"timeout": timeout} if timeout is not None else {}),
         )
         _ensure_remote_success(response)
         return response
@@ -3818,6 +4115,160 @@ def create_volundr_router(
             "unread_count": sum(state["unread_count"] for state in states.values()),
             "instances": states,
         }
+
+    @router.get("/bookmarks")
+    async def list_bookmarks(
+        request: Request,
+        response: Response,
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """The caller's message bookmarks, newest first (LEX-3516).
+
+        One node's list, or with ``all_instances=true`` every visible node's merged
+        newest first (``forge_bookmark_feed``). Paged with ``limit`` and the opaque
+        ``before`` cursor from ``next_before``. Only ``limit`` and ``before`` reach a
+        node. A node that fails, does not answer, answers malformed or names no reader is
+        listed in ``unavailable`` and asked again on the next page; one that acted as
+        someone else is listed there too but not asked again; a node without the
+        bookmark routes (an older Forge) is listed in ``unsupported``. Paging ends
+        (``next_before`` null) when only unanswering nodes are left. Never a 5xx.
+
+        ```
+        curl -H "Authorization: Bearer $TOKEN" \\
+          "$NIUU/api/v1/forge/bookmarks?all_instances=true&limit=50"
+        ```
+        """
+        _asserted_reader_matches(request, principal)
+        query = request.query_params
+        limit = _optional_limit(query.get("limit"))
+        if limit is not None and limit >= BIGINT_MAX:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT, f"limit must be below {BIGINT_MAX}"
+            )
+        limit_param = [("limit", str(limit))] if limit is not None else []
+        if not _fleet_request(request):
+            instance = await _notification_target(request, principal)
+            before = None
+            if "before" in query:
+                try:
+                    before = BookmarkCursor.parse(query["before"])
+                except BookmarkCursorError as exc:
+                    raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+            params = [*limit_param, *([("before", before.token())] if before else [])]
+            remote = await _bookmark_request(
+                instance, request, principal, method="GET", path="/bookmarks", params=params
+            )
+            _ensure_remote_success(remote)
+            _require_reader(remote, principal, instance)
+            payload = _remote_json(remote)
+            try:
+                page = parse_node_page(payload, limit=limit, before=before)
+            except NodePageError as exc:
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY, f"Unexpected Forge bookmark response: {exc}"
+                ) from exc
+            return _relayed(
+                response,
+                principal,
+                {
+                    "items": [_with_instance(item, instance) for _, item in page.items],
+                    "next_before": page.next_before.token() if page.next_before else None,
+                    "instance_id": instance.id,
+                },
+            )
+        try:
+            before_cursor = decode_fleet_cursor(query["before"]) if "before" in query else None
+        except FleetCursorError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+        visible = await _visible_instances(service, principal)
+        # A node missing from a before-cursor has no older bookmarks left.
+        cursor = before_cursor or FleetCursor({}, None)
+        instances = (
+            [i for i in visible if i.id in cursor.nodes] if before_cursor is not None else visible
+        )
+        asked = {instance.id: cursor.bound_for(instance.id) for instance in instances}
+
+        async def ask(instance: RegisteredInstance) -> httpx.Response:
+            position = asked[instance.id]
+            params = [*limit_param, *([("before", position.token())] if position else [])]
+            return await _bookmark_request(
+                instance, request, principal, method="GET", path="/bookmarks", params=params
+            )
+
+        answers = await asyncio.gather(*(ask(i) for i in instances), return_exceptions=True)
+        pages: dict[str, NodeBookmarks] = {}
+        unavailable: set[str] = set()
+        retry: set[str] = set()
+        unsupported: set[str] = set()
+        for instance, answer in zip(instances, answers, strict=True):
+            if not isinstance(answer, Exception) and isinstance(answer, BaseException):
+                raise answer  # cancellation and process control are never one node's fault
+            if isinstance(answer, httpx.Response) and _is_client_error(answer):
+                _ensure_remote_success(answer)  # a request error every node would repeat
+            try:
+                outcome = _node_outcome(instance, answer, principal, limit, asked[instance.id])
+            except Exception as exc:  # noqa: BLE001 — one node's fault, named below
+                logger.error("Forge instance %s failed the bookmark list: %s", instance.id, exc)
+                outcome = "retry"
+            if outcome == "unsupported":
+                unsupported.add(instance.id)
+            elif outcome in ("retry", "refused"):
+                unavailable.add(instance.id)
+                if outcome == "retry":
+                    retry.add(instance.id)
+            else:
+                pages[instance.id] = outcome
+        _set_unavailable(response, unavailable)
+        items, next_cursor = merge_bookmarks(
+            pages, asked=asked, previous_last=cursor.last, retry=retry, limit=limit
+        )
+        return _relayed(
+            response,
+            principal,
+            {
+                "items": items,
+                "next_before": encode_fleet_cursor(next_cursor) if next_cursor else None,
+                "unavailable": sorted(unavailable),
+                "unsupported": sorted(unsupported),
+            },
+        )
+
+    def _node_outcome(
+        instance: RegisteredInstance,
+        answer: Any,
+        principal: Principal,
+        limit: int | None,
+        before: BookmarkCursor | None,
+    ) -> NodeBookmarks | str:
+        """One node's part of the fleet list: its page, or how it failed.
+
+        ``retry``: it failed or cannot be verified (asked again next page); ``refused``:
+        it acted as someone else (not asked again); ``unsupported``: an older Forge.
+        """
+        if isinstance(answer, Exception):
+            if isinstance(answer, HTTPException) and answer.status_code < 500:
+                raise answer
+            return "retry"
+        if _route_is_missing(answer):
+            return "unsupported"
+        if _refused_reader(answer):
+            return "refused"
+        if answer.status_code >= 400:
+            return "retry"
+        served_for = _served_reader(answer)
+        if served_for is None:
+            return "retry"  # e.g. a login page: nothing proves who it answered for
+        if served_for != principal.user_id:
+            return "refused"
+        try:
+            page = parse_node_page(answer.json(), limit=limit, before=before)
+        except (ValueError, RecursionError, NodePageError) as exc:
+            logger.error("Forge instance %s answered a bad bookmark page: %s", instance.id, exc)
+            return "retry"
+        return NodeBookmarks(
+            [(position, _with_instance(item, instance)) for position, item in page.items],
+            page.next_before,
+        )
 
     # -- artifact publications (F1/F1n) and host identity (F7): one node at a time --------
 
@@ -4007,6 +4458,28 @@ def create_volundr_router(
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Invalid notification response")
         return _tag_notification(payload, instance)
 
+    @router.put("/notifications/{notification_id}/spoken")
+    async def report_notification_spoken(
+        request: Request,
+        notification_id: UUID,
+        body: dict[str, Any] | None = Body(default=None),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """A voice client spoke one notification, on the node that holds it (LEX-3067)."""
+        instance = await _notification_target(request, principal)
+        remote = await _proxy_to(
+            instance,
+            request,
+            method="PUT",
+            path=f"/notifications/{notification_id}/spoken",
+            body=body,
+        )
+        _ensure_remote_success(remote)
+        payload = _remote_json(remote)
+        if not isinstance(payload, dict):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Invalid notification response")
+        return _tag_notification(payload, instance)
+
     @router.post("/notifications/{notification_id}/answer")
     async def answer_question(
         request: Request,
@@ -4018,7 +4491,8 @@ def create_volundr_router(
 
         The node's answer passes through as it is, its structured refusals included:
         ``question_answered`` / ``question_closed`` (409, with the first answer or the
-        close) and ``answer_not_delivered`` (recorded; retry with the same request_id)."""
+        close), ``answer_not_delivered`` (recorded; retry with the same request_id) and
+        ``answer_unconfirmed`` (recorded; its message says how to go on)."""
         instance = await _notification_target(request, principal)
         remote = await _request_remote(
             instance,
@@ -4163,6 +4637,165 @@ def create_volundr_router(
             headers=headers,
         )
 
+    async def _node_attachment(request: Request, principal: Principal, path: str) -> Response:
+        """Stream ``path`` (an attachment or its thumbnail) from the node holding it."""
+        instance = await _notification_target(request, principal)
+        conditional = forwarded_request_headers(request.headers)
+        if _uses_embedded_transport(instance):
+            if embedded_forge_app is None:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Embedded Forge target is not available in this process",
+                )
+            return EmbeddedAttachmentResponse(
+                embedded_forge_app,
+                path=f"/api/v1/forge{path}",
+                headers={**_forward_local_headers(request), **conditional},
+                client=request.scope.get("client"),
+            )
+        if presented_session_claims(request) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=LOCAL_NODE_ONLY_DETAIL.format(instance_id=instance.id),
+            )
+        try:
+            url = build_remote_url(instance.base_url, "/api/v1/forge", path)
+            client = await build_guild_httpx_client(
+                instance,
+                dial_url=instance.base_url,
+                timeout_seconds=notification_attachment_timeout_seconds,
+            )
+        except (ValueError, GuildTransportError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return await stream_remote_attachment(
+            client, url, headers={**_forward_headers(request), **conditional}
+        )
+
+    @router.get("/notifications/{notification_id}/attachments/{index}")
+    async def get_notification_attachment(
+        request: Request,
+        notification_id: UUID,
+        index: int = Path(ge=0),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """One attached document from the node that holds it (LEX-3057; ``instance_id``
+        selects it, as for reads). The node applies the notification's read access and
+        its safety headers. Streamed, never held: ``Range``, ``If-Range`` and
+        ``If-None-Match`` go to the node, and its 206/304 come back as they are."""
+        return await _node_attachment(
+            request, principal, f"/notifications/{notification_id}/attachments/{index}"
+        )
+
+    @router.get("/notifications/{notification_id}/attachments/{index}/thumb")
+    async def get_notification_attachment_thumb(
+        request: Request,
+        notification_id: UUID,
+        index: int = Path(ge=0),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """An attachment's thumbnail from the node that holds it (LEX-3062), proxied like
+        the attachment: the node's 200/304/404 and headers come back as they are."""
+        return await _node_attachment(
+            request, principal, f"/notifications/{notification_id}/attachments/{index}/thumb"
+        )
+
+    @router.post("/sessions/{session_id}/notifications/attachments")
+    async def stage_session_notification_attachments(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        body: dict[str, Any] = Body(...),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """Stage a notification's attachments on the node that owns the session
+        (LEX-3057): the broker's check before it writes the notify turn. The node's
+        refusals (404/413/422/429/503/507 with ``detail.code``) come back as they are."""
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        try:
+            remote = await _request_remote(
+                instance,
+                request,
+                method="POST",
+                path=f"/sessions/{session_id}/notifications/attachments",
+                params=_forward_params(request, drop=_FLEET_SELECTORS),
+                json_body=body,
+                embedded_app=embedded_forge_app,
+                timeout=notification_attachment_timeout_seconds,
+            )
+        except httpx.TimeoutException as exc:
+            # The node is still copying past the facade's budget: a timeout the
+            # broker can name, not a 500 (r2 item 11).
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT,
+                "the node did not finish staging within "
+                f"{notification_attachment_timeout_seconds:g} s "
+                "(guild_notification_attachment_timeout_seconds)",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, f"the node did not answer ({type(exc).__name__})"
+            ) from exc
+        try:
+            payload = remote.json()
+        except ValueError:
+            _ensure_remote_success(remote)
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, "Forge returned invalid JSON"
+            ) from None
+        # Whole, so the broker reads ``detail.code`` (storage_full, attachment_too_large…).
+        return JSONResponse(payload, status_code=remote.status_code)
+
+    @router.get("/notifications/{notification_id}/standby-image")
+    async def get_standby_image_by_link(
+        request: Request,
+        notification_id: UUID,
+        expires: int = Query(description="The link's expiry (signed by the node)"),
+        signature: str = Query(min_length=1, max_length=128, description="The node's HMAC"),
+        instance_id: str | None = Query(
+            default=None,
+            min_length=1,
+            description="The node holding the image; without it, this node's own Forge",
+        ),
+    ) -> Response:
+        """LEX-3052 r1: a node's signed StandBy image link, with no credential.
+
+        The phone's notification service fetches a slide's thumbnail with no Forge
+        credential. The node that signed the link checks it and serves only that
+        rendition; this facade only routes the request there, carrying no identity.
+
+        Without ``instance_id`` the link is for this node's own Forge (LEX-3052 r2):
+        that is how Thor's facade relays a link to a member node, whose ``/api/v1/forge``
+        is its own facade too. It never fans out to other nodes.
+        """
+        params = [("expires", str(expires)), ("signature", signature)]
+        path = f"/notifications/{notification_id}/standby-image"
+        if instance_id is None:
+            if embedded_forge_app is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "This node runs no Forge")
+            remote = await _request_embedded(
+                embedded_forge_app, method="GET", path=path, params=params
+            )
+        else:
+            instance = await service.get_enabled_forge(instance_id)
+            if instance is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, f"Target not found: {instance_id}")
+            remote = await _request_remote(
+                instance,
+                request,
+                method="GET",
+                path=path,
+                params=params,
+                embedded_app=embedded_forge_app,
+                node_relay=True,
+            )
+        _ensure_remote_success(remote)
+        return Response(
+            content=remote.content,
+            media_type=remote.headers.get("content-type"),
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
     @router.get("/notifications/{notification_id}/deliveries")
     async def list_notification_deliveries(
         request: Request,
@@ -4208,17 +4841,27 @@ def create_volundr_router(
         body: dict[str, Any] = Body(...),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
-        """Direct submit on the owning node; 201 when new, 200 when deduplicated."""
+        """Direct submit on the owning node; 201 when new, 200 when deduplicated.
+
+        A 507 ``storage_full`` comes back whole: its detail says the notification was
+        sent text-only and names it, so the sender does not send it again (LEX-3065)."""
         instance, _ = await _find_session_owner(
             service, principal, request, session_id, embedded_app=embedded_forge_app
         )
-        remote = await _proxy_to(
+        remote = await _request_remote(
             instance,
             request,
             method="POST",
             path=f"/sessions/{session_id}/notifications",
-            body=body,
+            params=_forward_params(request, drop=_FLEET_SELECTORS),
+            json_body=body,
+            embedded_app=embedded_forge_app,
+            # A submit with url attachments copies them before it answers.
+            timeout=notification_attachment_timeout_seconds,
         )
+        if remote.status_code >= 400 and _answer_code(remote) == "storage_full":
+            raise HTTPException(remote.status_code, remote.json()["detail"])
+        _ensure_remote_success(remote)
         payload = _tag_notification(_remote_json(remote), instance)
         return JSONResponse(payload, status_code=remote.status_code)
 
@@ -4821,6 +5464,186 @@ def create_volundr_router(
             raise HTTPException(502, "Unexpected Forge status response")
         return {**payload, "host": instance.id}
 
+    # -- Message bookmarks (LEX-3516): per reader, on the Forge that owns the session ----
+
+    async def _bookmark_request(
+        instance: RegisteredInstance,
+        request: Request,
+        principal: Principal,
+        *,
+        method: str,
+        path: str,
+        params: list[tuple[str, str]] | None = None,
+    ) -> httpx.Response:
+        """One bookmark call to a Forge as the caller; a transport failure is a 502/504.
+
+        Every call asserts the reader (``X-Forge-Bookmark-Reader``); a Forge whose own
+        principal differs refuses before it reads or writes anything.
+        """
+        headers: dict[str, Any] = {BOOKMARK_READER_HEADER: encode_reader(principal.user_id)}
+        if _uses_embedded_transport(instance):
+            # A Forge in this process gets the identity this facade resolved (a
+            # devUserId caller included); a remote one only the bearer.
+            identity = EmbeddedIdentity.of(principal)
+            headers.update(identity.headers)
+            params = [*(params or []), *identity.params]
+        try:
+            return await _request_remote(
+                instance,
+                request,
+                method=method,
+                path=path,
+                params=params or None,
+                extra_headers=headers,
+                embedded_app=embedded_forge_app,
+            )
+        except httpx.TimeoutException as exc:
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT,
+                f"Forge instance {instance.id} did not answer the bookmark request in time",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                f"Forge instance {instance.id} could not be reached ({type(exc).__name__})",
+            ) from exc
+
+    def _relayed(response: Response, principal: Principal, payload: Any) -> Any:
+        """A bookmark answer this facade sends on: JSON it can send, naming its reader."""
+        try:
+            json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, "Forge returned a bookmark answer it cannot send on"
+            ) from exc
+        response.headers[BOOKMARK_READER_HEADER] = encode_reader(principal.user_id)
+        return payload
+
+    async def _bookmark_owner_call(
+        request: Request, principal: Principal, session_id: str, *, method: str, path: str
+    ) -> tuple[RegisteredInstance, Any]:
+        _asserted_reader_matches(request, principal)
+        instance, _ = await _find_session_owner(
+            service,
+            principal,
+            request,
+            session_id,
+            embedded_app=embedded_forge_app,
+            embedded_identity=EmbeddedIdentity.of(principal),
+        )
+        answer = await _bookmark_request(instance, request, principal, method=method, path=path)
+        _ensure_remote_success(answer)
+        _require_reader(answer, principal, instance)
+        return instance, _remote_json(answer)
+
+    async def _bookmark_delete(
+        request: Request, principal: Principal, session_id: str, path: str
+    ) -> tuple[RegisteredInstance, Any]:
+        """DELETE on whichever node holds the session, without needing read access to it.
+
+        Finding the owner through ``GET /sessions/{id}`` needs read access, which a reader
+        who lost it no longer has. A Forge's bookmark DELETE needs only the session to
+        exist (404 otherwise), so the nodes are asked in turn, the remembered owner first.
+        """
+        _asserted_reader_matches(request, principal)
+        selected = request.query_params.get("instance_id")
+        if selected:
+            candidates = [await _resolve_target_instance(service, principal, selected)]
+        elif _local_session_scope(request):
+            candidates = [await _local_session_instance(service, principal, request)]
+        else:
+            candidates = await _visible_instances(service, principal)
+            remembered = session_owners.owner_of(session_id) if session_owners else None
+            candidates.sort(key=lambda instance: instance.id != remembered)
+        unanswered: list[str] = []
+        for instance in candidates:
+            try:
+                answer = await _bookmark_request(
+                    instance, request, principal, method="DELETE", path=path
+                )
+            except HTTPException as exc:
+                if exc.status_code < 500:
+                    raise
+                unanswered.append(instance.id)
+                continue
+            if answer.status_code == status.HTTP_404_NOT_FOUND:
+                continue  # not this node's session (or an older Forge without the route)
+            if _refused_reader(answer):
+                unanswered.append(instance.id)  # it cannot act as the caller at all
+                continue
+            _ensure_remote_success(answer)
+            _require_reader(answer, principal, instance)
+            if session_owners is not None:
+                session_owners.learn([(session_id, instance.id)])
+            return instance, _remote_json(answer)
+        if unanswered:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                f"Session {session_id} was not found on the Forges that acted as the caller; "
+                f"{', '.join(unanswered)} did not answer or could not act as the caller",
+            )
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Session not found: {session_id}")
+
+    @router.put("/sessions/{session_id}/bookmarks/{turn_id}")
+    async def put_session_bookmark(
+        request: Request,
+        response: Response,
+        session_id: str = Path(description="Volundr session identifier"),
+        turn_id: str = Path(description="The message's conversation row id"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """Bookmark a message for the caller, on the session's own Forge (idempotent)."""
+        instance, payload = await _bookmark_owner_call(
+            request,
+            principal,
+            session_id,
+            method="PUT",
+            path=f"/sessions/{session_id}/bookmarks/{quote(turn_id, safe='')}",
+        )
+        return _relayed(response, principal, _with_instance(payload, instance))
+
+    @router.delete("/sessions/{session_id}/bookmarks/{turn_id}")
+    async def delete_session_bookmark(
+        request: Request,
+        response: Response,
+        session_id: str = Path(description="Volundr session identifier"),
+        turn_id: str = Path(description="The bookmark's turn_id"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """Remove the caller's bookmark on a message (idempotent; ``removed`` says if any).
+
+        Works for a reader who has since lost read access to the session.
+        """
+        instance, payload = await _bookmark_delete(
+            request,
+            principal,
+            session_id,
+            f"/sessions/{session_id}/bookmarks/{quote(turn_id, safe='')}",
+        )
+        return _relayed(response, principal, _with_instance(payload, instance))
+
+    @router.get("/sessions/{session_id}/bookmarks")
+    async def list_session_bookmarks(
+        request: Request,
+        response: Response,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """The caller's bookmarks in one session, newest first."""
+        instance, payload = await _bookmark_owner_call(
+            request, principal, session_id, method="GET", path=f"/sessions/{session_id}/bookmarks"
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Unexpected Forge bookmark response")
+        return _relayed(
+            response,
+            principal,
+            {
+                **_with_instance(payload, instance),
+                "items": [_with_instance(item, instance) for item in payload["items"]],
+            },
+        )
+
     async def _session_member_call(
         request: Request,
         session_id: UUID,
@@ -5249,9 +6072,128 @@ def create_volundr_router(
         payload = response.json()
         return _with_instance(payload, instance) if isinstance(payload, dict) else {}
 
+    icon_not_supported = "Update this session's Forge host to enable session icons"
+
+    @router.put("/sessions/{session_id}/icon")
+    async def set_session_icon(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """Set the session's icon on its owning host; the image passes through unchanged.
+
+        Bounded before it is buffered (the contract's 2 MiB); the owner validates,
+        re-encodes and answers, and its answer (422 and 413 included) comes back as is.
+        """
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > ICON_MAX_INPUT_BYTES:
+            raise HTTPException(
+                status.HTTP_413_CONTENT_TOO_LARGE,
+                f"icon exceeds {ICON_MAX_INPUT_BYTES} bytes (2 MiB); send a smaller image",
+            )
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > ICON_MAX_INPUT_BYTES:
+                raise HTTPException(
+                    status.HTTP_413_CONTENT_TOO_LARGE,
+                    f"icon exceeds {ICON_MAX_INPUT_BYTES} bytes (2 MiB); send a smaller image",
+                )
+            chunks.append(chunk)
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        content_type = request.headers.get("content-type")
+        response = await _request_remote(
+            instance,
+            request,
+            method="PUT",
+            path=f"/sessions/{session_id}/icon",
+            content_body=b"".join(chunks),
+            extra_headers={"content-type": content_type} if content_type else None,
+            embedded_app=embedded_forge_app,
+        )
+        if _route_missing(response):
+            raise HTTPException(501, icon_not_supported)
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type=response.headers.get("content-type"),
+        )
+
+    @router.delete("/sessions/{session_id}/icon", status_code=status.HTTP_204_NO_CONTENT)
+    async def clear_session_icon(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """Remove the session's icon on its owning host."""
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        response = await _request_remote(
+            instance,
+            request,
+            method="DELETE",
+            path=f"/sessions/{session_id}/icon",
+            embedded_app=embedded_forge_app,
+        )
+        if _route_missing(response):
+            raise HTTPException(501, icon_not_supported)
+        _ensure_remote_success(response)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @router.get("/sessions/{session_id}/icon")
+    async def get_session_icon(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """The session's icon PNG from its owning host (``?size=512|256|128``).
+
+        ``If-None-Match`` is forwarded, so a current ETag is answered 304 by the owner;
+        ``ETag`` and ``Cache-Control`` come back with the image.
+        """
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        if_none_match = request.headers.get("if-none-match")
+        response = await _request_remote(
+            instance,
+            request,
+            method="GET",
+            path=f"/sessions/{session_id}/icon",
+            params=_query_params(request),
+            extra_headers={"if-none-match": if_none_match} if if_none_match else None,
+            embedded_app=embedded_forge_app,
+        )
+        if _route_missing(response):
+            raise HTTPException(501, icon_not_supported)
+        headers = {
+            name: value
+            for name in ("etag", "cache-control")
+            if (value := response.headers.get(name)) is not None
+        }
+        if response.status_code == status.HTTP_304_NOT_MODIFIED:
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+        _ensure_remote_success(response)
+        return Response(
+            content=response.content,
+            media_type=ICON_MEDIA_TYPE,
+            headers={**headers, "x-content-type-options": "nosniff"},
+        )
+
     async def _forward_forge_mcp(
         request: Request, principal: Principal, session_id: str, method: str, body=None
     ) -> dict[str, Any]:
+        if presents_scoped_credential(request.scope):
+            # Checked here, in every identity mode: forwarding drops the query
+            # string, so the Forge behind would see an anonymous operator.
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "A scoped credential cannot read or change Forge MCP grants",
+            )
         instance, _ = await _find_session_owner(
             service, principal, request, session_id, embedded_app=embedded_forge_app
         )
@@ -5289,6 +6231,50 @@ def create_volundr_router(
         Operators only: the owning Forge refuses scoped credentials and audits changes.
         """
         return await _forward_forge_mcp(request, principal, session_id, "PUT", body)
+
+    @router.post("/sessions/{session_id}/forge-session-credential", include_in_schema=False)
+    async def issue_session_forge_credential(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        body: dict[str, Any] = Body(...),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """A VM session broker's own Forge credential, from this node's Forge only.
+
+        The guest's launch wrapper calls its own Forge through its callback link.
+        The token is a secret, so it is served only by this node's embedded Forge:
+        the request never leaves the node (no Guild owner lookup, which would send
+        the caller's bearer to other nodes), and a session this Forge does not own
+        gets its 404.
+        """
+        if presents_scoped_credential(request.scope):
+            # Checked here, in every identity mode: forwarding drops the query
+            # string, so the Forge behind would see an anonymous operator.
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "A scoped credential cannot fetch a session credential",
+            )
+        instance = await _local_session_instance(
+            service, principal, request, honour_selection=False
+        )
+        response = await _request_remote(
+            instance,
+            request,
+            method="POST",
+            path=f"/sessions/{session_id}/forge-session-credential",
+            json_body=body,
+            embedded_app=embedded_forge_app,
+        )
+        _ensure_remote_success(response)
+        headers = {"Cache-Control": "no-store"}
+        if response.status_code == status.HTTP_204_NO_CONTENT:
+            return Response(status_code=status.HTTP_204_NO_CONTENT, headers=headers)
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type="application/json",
+            headers=headers,
+        )
 
     async def _forward_native_controls(
         request: Request, principal: Principal, session_id: str, method: str, suffix: str = ""
@@ -5992,8 +6978,41 @@ def create_volundr_router(
             status_code=response.status_code,
         )
 
+    def _logged_message(
+        principal: Principal, session_id: str, body: dict[str, Any], *, relayed: bool = False
+    ) -> tuple[LoggedMessage | None, dict[str, Any]]:
+        """The entry for a message at this door, and the body with a request id of its own.
+
+        Every place the message passes then speaks of it by the same id. Nothing changes
+        while the log is off.
+        """
+        log: MessageLog | None = getattr(
+            getattr(embedded_forge_app, "state", None), "message_log", None
+        )
+        if log is None:
+            return None, body
+        body = {**body, "request_id": body.get("request_id") or str(uuid4())}
+        entry = _message_log_entry(principal, session_id, body, relayed=relayed)
+        if entry is None:
+            return None, body
+        return log.relayed_message(entry) if relayed else log.message(entry), body
+
+    async def _leaving(
+        logged: LoggedMessage | None, session_host: str, session: object = None
+    ) -> None:
+        """Just before a message goes to another machine."""
+        if logged is None:
+            return
+        name = session.get("name") if isinstance(session, dict) else None
+        logged.describe(session_host=session_host, session_name=name)
+        await logged.leaving()
+
     async def _relay_session_message(
-        request: Request, principal: Principal, session_id: str, body: dict[str, Any]
+        request: Request,
+        principal: Principal,
+        session_id: str,
+        body: dict[str, Any],
+        logged: LoggedMessage | None,
     ) -> JSONResponse:
         """A session's message to a session on another node (LEX-1710).
 
@@ -6003,10 +7022,11 @@ def create_volundr_router(
         owner owns. A target no node of this Guild knows goes to the Guild this host
         belongs to (``guild.url``).
         """
-        relay_body = {
-            "content": body.get("content", ""),
-            "sender": await _sender_attestation(request, principal),
-        }
+        attested = await _sender_attestation(request, principal)
+        if logged is not None:
+            with contextlib.suppress(ValueError):  # a name the other node will refuse
+                logged.describe(sender=_attested_sender(attested))
+        relay_body = {"content": body.get("content", ""), "sender": attested}
         # The envelope fields a caller may add. The sender is attested above, from this
         # node's own session record, never taken from the body.
         for key in ("request_id", "in_reply_to", "urgent", "peer"):
@@ -6061,6 +7081,8 @@ def create_volundr_router(
                 )
             if probe.status_code != status.HTTP_200_OK:
                 continue
+            if logged is not None:
+                await _leaving(logged, instance.name, _json_or_none(probe))
             response = await _request_remote(
                 instance,
                 request,
@@ -6077,6 +7099,7 @@ def create_volundr_router(
                 f"Session not found: {session_id} (not on this node, and this host belongs "
                 "to no Guild: set guild.url to reach sessions on other nodes)",
             )
+        await _leaving(logged, guild_membership.guild_url)
         try:
             async with httpx.AsyncClient(timeout=RELAY_TIMEOUT_SECONDS) as client:
                 response = await client.post(
@@ -6110,19 +7133,34 @@ def create_volundr_router(
                 status.HTTP_403_FORBIDDEN,
                 "A session sends through POST /sessions/{id}/messages on its own node",
             )
-        instance, _ = await _find_session_owner(
+        logged, body = _logged_message(principal, session_id, body, relayed=True)
+        return await send_logged(
+            logged, _pass_relay_on(request, session_id, body, principal, logged)
+        )
+
+    async def _pass_relay_on(
+        request: Request,
+        session_id: str,
+        body: dict[str, Any],
+        principal: Principal,
+        logged: LoggedMessage | None,
+    ) -> Response:
+        instance, target = await _find_session_owner(
             service, principal, request, session_id, embedded_app=embedded_forge_app
         )
-        response = await _request_remote(
-            instance,
-            request,
-            method="POST",
-            path=f"/sessions/{session_id}/messages/relayed",
-            json_body=body,
-            embedded_app=embedded_forge_app,
-            node_relay=not _uses_embedded_transport(instance),
-            timeout=RELAY_TIMEOUT_SECONDS,
-        )
+        if not _uses_embedded_transport(instance):
+            await _leaving(logged, instance.name, target)
+        with _passed_on(logged):
+            response = await _request_remote(
+                instance,
+                request,
+                method="POST",
+                path=f"/sessions/{session_id}/messages/relayed",
+                json_body=body,
+                embedded_app=embedded_forge_app,
+                node_relay=not _uses_embedded_transport(instance),
+                timeout=RELAY_TIMEOUT_SECONDS,
+            )
         return _relay_answer(response, session_id)
 
     @router.post("/sessions/{session_id}/messages")
@@ -6132,6 +7170,19 @@ def create_volundr_router(
         body: dict[str, Any] = Body(default_factory=dict),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
+        logged, body = _logged_message(principal, session_id, body)
+        return await send_logged(
+            logged, _send_message(request, session_id, body, principal, logged)
+        )
+
+    async def _send_message(
+        request: Request,
+        session_id: str,
+        body: dict[str, Any],
+        principal: Principal,
+        logged: LoggedMessage | None,
+    ) -> Response:
+        """Send it to the session's node. ``logged`` when the message log is on."""
         if _is_session_principal(principal) and not request.query_params.get("instance_id"):
             local = await _local_session_instance(service, principal, request)
             probe = await _request_remote(
@@ -6143,7 +7194,7 @@ def create_volundr_router(
                 timeout=5.0,
             )
             if probe.status_code == status.HTTP_404_NOT_FOUND:
-                return await _relay_session_message(request, principal, session_id, body)
+                return await _relay_session_message(request, principal, session_id, body, logged)
         elif _is_session_principal(principal):
             try:
                 selected = await _resolve_target_instance(
@@ -6154,28 +7205,33 @@ def create_volundr_router(
                 # the Guild this host belongs to knows it (LEX-1738).
                 if exc.status_code != status.HTTP_404_NOT_FOUND or guild_membership is None:
                     raise
-                return await _relay_session_message(request, principal, session_id, body)
+                return await _relay_session_message(request, principal, session_id, body, logged)
             if not _uses_embedded_transport(selected):
-                return await _relay_session_message(request, principal, session_id, body)
-        instance, _ = await _find_session_owner(
+                return await _relay_session_message(request, principal, session_id, body, logged)
+        instance, target = await _find_session_owner(
             service,
             principal,
             request,
             session_id,
             embedded_app=embedded_forge_app,
         )
-        response = await _request_remote(
-            instance,
-            request,
-            method="POST",
-            path=f"/sessions/{session_id}/messages",
-            json_body=body,
-            # The in-process Forge records a sending session's node from this (LEX-1910).
-            extra_headers=(
-                {SENDER_NODE_HEADER: instance.name} if _uses_embedded_transport(instance) else None
-            ),
-            embedded_app=embedded_forge_app,
-        )
+        if not _uses_embedded_transport(instance):
+            await _leaving(logged, instance.name, target)
+        with _passed_on(logged):
+            response = await _request_remote(
+                instance,
+                request,
+                method="POST",
+                path=f"/sessions/{session_id}/messages",
+                json_body=body,
+                # The in-process Forge records a sending session's node from this (LEX-1910).
+                extra_headers=(
+                    {SENDER_NODE_HEADER: instance.name}
+                    if _uses_embedded_transport(instance)
+                    else None
+                ),
+                embedded_app=embedded_forge_app,
+            )
         _ensure_message_delivered(response)
         payload = response.json()
         return JSONResponse(
@@ -6653,13 +7709,24 @@ def create_volundr_router(
         *,
         method: str,
         path: str,
+        carries_file: bool = False,
     ) -> httpx.Response:
+        """A session file call on the owning node. *carries_file* (an upload) times it
+        with ``session_file_stream`` instead of the short default (LEX-3349)."""
         instance, _ = await _find_session_owner(
             service,
             principal,
             request,
             session_id,
             embedded_app=embedded_forge_app,
+        )
+        timing: dict[str, Any] = (
+            {
+                "timeout": session_file_read_timeout_seconds,
+                "connect_timeout": session_file_connect_timeout_seconds,
+            }
+            if carries_file
+            else {}
         )
         extra_headers: dict[str, str] = {}
         for name in ("content-type", "accept"):
@@ -6676,6 +7743,103 @@ def create_volundr_router(
             content_body=body if body else None,
             extra_headers=extra_headers,
             embedded_app=embedded_forge_app,
+            **timing,
+        )
+
+    async def _stream_session_file(
+        request: Request,
+        principal: Principal,
+        session_id: str,
+        *,
+        path: str,
+        success_headers: Callable[[Mapping[str, str]], dict[str, str]],
+    ) -> Response:
+        """GET a session file from the owning node, streamed as it arrives (LEX-3349).
+
+        The embedded Forge runs with this request's own ``receive``/``send`` (no copy in
+        memory; its error answers reach the caller as it wrote them). A remote node is
+        read with an httpx stream: an error answer maps as ``_ensure_remote_success``
+        does, a 2xx is relayed with *success_headers* of the node's headers.
+        """
+        instance, _ = await _find_session_owner(
+            service, principal, request, session_id, embedded_app=embedded_forge_app
+        )
+        accept = {"accept": value} if (value := request.headers.get("accept")) else {}
+        query = urlencode(_query_params(request)).encode()
+        if _uses_embedded_transport(instance):
+            if embedded_forge_app is None:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Embedded Forge target is not available in this process",
+                )
+
+            def adjust(status_code: int, raw: list[tuple[bytes, bytes]]) -> RawHeaders:
+                if status_code >= 400:
+                    return raw
+                # Latin-1 maps every byte to one character and back: a header value
+                # (a non-ASCII filename in content-disposition) goes on byte for byte.
+                given = {
+                    name.decode("latin-1").lower(): value.decode("latin-1") for name, value in raw
+                }
+                kept = {**body_headers(given), **success_headers(given)}
+                return [
+                    (name.encode("latin-1"), value.encode("latin-1"))
+                    for name, value in kept.items()
+                ]
+
+            return EmbeddedPassthroughResponse(
+                embedded_forge_app,
+                method="GET",
+                path=f"/api/v1/forge{path}",
+                query_string=query,
+                headers={**_forward_local_headers(request), **accept},
+                client=request.scope.get("client"),
+                on_start=adjust,
+            )
+        if presented_session_claims(request) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=LOCAL_NODE_ONLY_DETAIL.format(instance_id=instance.id),
+            )
+        try:
+            url = build_remote_url(instance.base_url, "/api/v1/forge", path)
+            # httpx's read timeout is the gap between chunks: no total limit.
+            client = await build_guild_httpx_client(
+                instance,
+                dial_url=instance.base_url,
+                timeout_seconds=session_file_read_timeout_seconds,
+                connect_timeout_seconds=session_file_connect_timeout_seconds,
+            )
+        except (ValueError, GuildTransportError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        try:
+            upstream = await open_stream(
+                client,
+                "GET",
+                url,
+                params=_query_params(request),
+                headers={**_forward_headers(request), **accept, **IDENTITY_ENCODING},
+            )
+            if not upstream.is_success:
+                await read_and_close(upstream, client)
+        except httpx.RequestError as exc:
+            raise HTTPException(
+                status_code=502, detail=f"the node did not answer ({type(exc).__name__})"
+            ) from exc
+        if not upstream.is_success:
+            # An error maps as everywhere else; any other answer (a redirect: the
+            # client never follows one, see build_guild_httpx_client) is not the file.
+            _ensure_remote_success(upstream)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"node {instance.id} answered {upstream.status_code} instead of the file",
+            )
+        return await relay_stream(
+            upstream,
+            client,
+            label=f"{path} from node {instance.id}",
+            headers={**body_headers(upstream.headers), **success_headers(upstream.headers)},
+            media_type=upstream.headers.get("content-type", "application/octet-stream"),
         )
 
     @router.get("/sessions/{session_id}/files")
@@ -6701,23 +7865,58 @@ def create_volundr_router(
         session_id: str = Path(description="Volundr session identifier"),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
+        return await _stream_session_file(
+            request,
+            principal,
+            session_id,
+            path=f"/sessions/{session_id}/files/download",
+            success_headers=_download_headers,
+        )
+
+    @router.post("/sessions/{session_id}/files/resolve")
+    async def resolve_session_file_link(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        principal: Principal = Depends(extract_principal),
+    ) -> dict[str, Any]:
+        """LEX-2110: resolve a host path the session wrote, on the session's own node."""
         response = await _proxy_session_file_api(
             request,
             principal,
             session_id,
-            method="GET",
-            path=f"/sessions/{session_id}/files/download",
+            method="POST",
+            path=f"/sessions/{session_id}/files/resolve",
         )
         _ensure_remote_success(response)
-        headers: dict[str, str] = {}
-        disposition = response.headers.get("content-disposition")
-        if disposition:
-            headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
-            media_type=response.headers.get("content-type", "application/octet-stream"),
-            headers=headers,
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(502, "session node answered files/resolve with no record")
+        return payload
+
+    @router.post("/sessions/{session_id}/open-url/{request_id}/result")
+    async def post_open_url_result(
+        request: Request,
+        session_id: str = Path(description="Volundr session identifier"),
+        request_id: str = Path(
+            pattern=OPEN_URL_REQUEST_ID_PATTERN, description="open-url request id (ou_…)"
+        ),
+        principal: Principal = Depends(extract_principal),
+    ) -> Response:
+        """LEX-3033: the app's open-url result, on the session's own node.
+
+        The node's 200, and its 400/409/410 (which carry the request's state), reach the
+        caller whole; any other error as usual."""
+        response = await _proxy_session_file_api(
+            request,
+            principal,
+            session_id,
+            method="POST",
+            path=f"/sessions/{session_id}/open-url/{request_id}/result",
         )
+        if response.status_code in _OPEN_URL_RESULT_STATUSES:
+            return JSONResponse(response.json(), status_code=response.status_code)
+        _ensure_remote_success(response)
+        raise HTTPException(502, "session node answered open-url result unexpectedly")
 
     @router.get("/sessions/{session_id}/files/presented/{file_id}")
     async def download_presented_file(
@@ -6726,58 +7925,13 @@ def create_volundr_router(
         file_id: str = Path(description="Opaque presented-file id (present-file command)"),
         principal: Principal = Depends(extract_principal),
     ) -> Response:
-        instance, _ = await _find_session_owner(
-            service, principal, request, session_id, embedded_app=embedded_forge_app
+        return await _stream_session_file(
+            request,
+            principal,
+            session_id,
+            path=f"/sessions/{session_id}/files/presented/{file_id}",
+            success_headers=_presented_file_headers,
         )
-        # Streamed to the client as the node sends it, never held whole: a presented file
-        # has no size cap by default.
-        stack = AsyncExitStack()
-        try:
-            upstream = await stack.enter_async_context(
-                _stream_remote(
-                    instance,
-                    request,
-                    method="GET",
-                    path=f"/sessions/{session_id}/files/presented/{file_id}",
-                    params=_query_params(request),
-                    extra_headers={
-                        name: value for name in ("accept",) if (value := request.headers.get(name))
-                    },
-                    embedded_app=embedded_forge_app,
-                )
-            )
-            if upstream.status_code >= 400:
-                await upstream.aread()
-                _ensure_remote_success(upstream)
-        except BaseException:
-            await stack.aclose()
-            raise
-        # Agent-supplied content (judge R16-1): the safety policy is enforced here too, whatever
-        # the node sent, and the node's cache policy is kept (never cached when it sent none).
-        cache = upstream.headers.get("cache-control")
-        media_type = upstream.headers.get("content-type", "application/octet-stream")
-        headers: dict[str, str] = {
-            # Only the two known policies pass; anything else (an old or wrong node) isn't cached.
-            "cache-control": (
-                cache if cache in PRESENTED_FILE_CACHE_POLICIES else PRESENTED_FILE_LIVE_CACHE
-            ),
-            **presented_file_safety_headers(media_type),
-        }
-        disposition = upstream.headers.get("content-disposition")
-        if disposition:
-            headers["content-disposition"] = disposition
-        length = upstream.headers.get("content-length")
-        if length and "content-encoding" not in upstream.headers:
-            headers["content-length"] = length
-
-        async def body() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in upstream.aiter_bytes():
-                    yield chunk
-            finally:
-                await stack.aclose()
-
-        return StreamingResponse(body(), media_type=media_type, headers=headers)
 
     @router.put("/sessions/{session_id}/files/presented/{file_id}")
     async def store_presented_file(
@@ -6848,6 +8002,7 @@ def create_volundr_router(
             session_id,
             method="POST",
             path=f"/sessions/{session_id}/files/upload",
+            carries_file=True,
         )
         _ensure_remote_success(response)
         payload = response.json()
@@ -6865,6 +8020,7 @@ def create_volundr_router(
             session_id,
             method="PUT",
             path=f"/sessions/{session_id}/files/upload",
+            carries_file=True,
         )
         _ensure_remote_success(response)
         payload = response.json()

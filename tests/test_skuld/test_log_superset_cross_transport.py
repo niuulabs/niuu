@@ -269,10 +269,12 @@ async def _drive_sdk(broker: Broker, tmp_path, monkeypatch) -> set[str]:
 async def _drive_grok(broker: Broker, tmp_path, monkeypatch) -> set[str]:
     # Drive the REAL ACP read loop via the stdin/stdout queue fakes: handshake
     # answers are ready at start(); the prompt's streaming updates + result are
-    # queued only after the turn is registered (id=3), exactly as a live agent.
+    # queued only after the turn is registered (id=4), exactly as a live agent.
+    from tests.test_skuld.test_grok_transport import _handshake
+
     queue: asyncio.Queue = asyncio.Queue()
-    await queue.put(b'{"jsonrpc":"2.0","id":1,"result":{}}\n')
-    await queue.put(b'{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}\n')
+    for frame in _handshake("grok-4.7"):  # initialize, authenticate, session/new
+        await queue.put(frame)
 
     async def fake_readline() -> bytes:
         return await queue.get()
@@ -301,7 +303,7 @@ async def _drive_grok(broker: Broker, tmp_path, monkeypatch) -> set[str]:
         ).encode()
 
     monkeypatch.setattr(
-        "skuld.transports.grok.asyncio.create_subprocess_exec",
+        "skuld.transports.acp_stdio.asyncio.create_subprocess_exec",
         AsyncMock(return_value=mock_process),
     )
     await t.start()
@@ -325,7 +327,7 @@ async def _drive_grok(broker: Broker, tmp_path, monkeypatch) -> set[str]:
             }
         )
     )
-    await queue.put(b'{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","text":"done"}}\n')
+    await queue.put(b'{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","text":"done"}}\n')
     await asyncio.wait_for(send_task, timeout=5)
     await t.stop()
     return {"assistant", "content_block_delta", "result"}

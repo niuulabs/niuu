@@ -1076,6 +1076,7 @@ def _create_contributors(
     from volundr.adapters.outbound.contributors.local_mount import LocalMountContributor
     from volundr.adapters.outbound.contributors.room_role import RoomRoleSourceContributor
     from volundr.adapters.outbound.contributors.session_def import SessionDefinitionContributor
+    from volundr.adapters.outbound.contributors.voice_runner import VoiceRunnerContributor
     from volundr.adapters.outbound.contributors.workload_config import WorkloadConfigContributor
     from volundr.adapters.outbound.contributors.workload_identity import (
         WorkloadIdentityContributor,
@@ -1125,6 +1126,12 @@ def _create_contributors(
     if not _has_contributor("workload_config"):
         contributors.append(WorkloadConfigContributor())
         logger.info("Session contributor: workload_config (auto-wired)")
+
+    # After the session definition: a voiceRunner session's transport replaces the
+    # definition's (LEX-3002). Sessions that name no launch spec get nothing from it.
+    if not _has_contributor("voice_runner"):
+        contributors.append(VoiceRunnerContributor(voice_runner=settings.voice_runner))
+        logger.info("Session contributor: voice_runner (auto-wired)")
 
     if not _has_contributor("workload_identity"):
         contributors.append(WorkloadIdentityContributor())

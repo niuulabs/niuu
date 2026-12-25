@@ -34,6 +34,7 @@ from niuu.domain.message_author import AUTHOR_KEY, MessageAuthor
 from niuu.domain.message_sender import (
     SENDER_KEY,
     SenderError,
+    is_human,
     parse_recorded_sender,
     sender_for_request_id,
     text_for_model,
@@ -96,6 +97,7 @@ from skuld.chronicle_watcher import ChronicleWatcher
 from skuld.config import SkuldSettings
 from skuld.control_errors import (
     ControlRecoveryError,
+    HumanInputOnlyError,
     NativeControlsUnsupportedError,
     control_error_frame,
 )
@@ -171,6 +173,7 @@ from skuld.websocket_auth import (  # noqa: F401
 )
 from skuld.websocket_lifecycle import WebSocketLifecycleMixin
 from skuld.workflow_steps import WorkflowStepMixin
+from skuld.workload_servers import WorkloadServers
 from sleipnir.adapters.in_process import InProcessBus
 from sleipnir.domain.events import SleipnirEvent
 from sleipnir.ports.events import SleipnirPublisher
@@ -803,6 +806,7 @@ class Broker(
         self._startup_failure = ""
         # The configured MCP servers with their programs installed; None until startup did.
         self._installed_mcp_servers: list[dict[str, Any]] | None = None
+        self._workload_servers: WorkloadServers | None = None
         self._shutdown_started = False
         self._peer_pending_commands: dict[str, list[str]] = {}
         self._git_workspace_checkpoint: GitWorkspaceCheckpoint | None = None
@@ -2884,7 +2888,17 @@ class Broker(
             caps = getattr(self._transport, "capabilities", None)
             # Codex's live steering also emits exact user_consumed identities.
             # An old turn's output cannot prove a queued/uncertain send arrived.
-            if getattr(caps, "steering_mode", "none") not in {"native", "live"}:
+            # A queued-turns transport (LEX-3002) holds a message accepted during
+            # turn A until A ends and reports user_consumed for every message it
+            # starts, so A's output says nothing about B.
+            if (
+                getattr(caps, "steering_mode", "none")
+                not in {
+                    "native",
+                    "live",
+                }
+                and getattr(caps, "queued_turns", False) is not True
+            ):
                 await self._activate_pending_user_turns_backstop()
 
         tool_result_only_user_event = event_type == "user" and self._is_tool_result_only_user_event(
@@ -3073,7 +3087,12 @@ class Broker(
             part_start = len(acc.parts)
             note_message_id(acc, data)
             self._pending_message_ids = acc.message_ids
-            apply_assistant_blocks(acc, content_blocks, ts=frame_ts)
+            apply_assistant_blocks(
+                acc,
+                content_blocks,
+                ts=frame_ts,
+                parent_tool_use_id=data.get("parent_tool_use_id"),
+            )
             stamp_parts(acc.parts, data, start=part_start)
             self._pending_assistant_content = acc.content
             self._pending_assistant_last_seq = self._event_log_seq
@@ -3555,11 +3574,24 @@ class Broker(
                 )
 
             case "interrupt":
-                await self._transport.send_control("interrupt")
+                # Optional target (LEX-3002): a queued-turns transport interrupts
+                # only the turn of this message, never the one queued after it.
+                target = {
+                    key: str(data[frame_key])
+                    for key, frame_key in (
+                        ("msg_id", "target_msg_id"),
+                        ("request_id", "target_request_id"),
+                    )
+                    if data.get(frame_key)
+                }
+                await self._transport.send_control("interrupt", **target)
 
             # Phase 3: steer the current turn with additional user guidance
             case "steer_active_turn":
                 content = str(data.get("content") or "").strip()
+                if content and self._human_input_only:
+                    # A bare steer carries no sender; send it as a message so it is checked.
+                    raise HumanInputOnlyError(self._human_input_refusal(None))
                 if content:
                     await self._transport.send_control("steer", content=content)
 
@@ -3831,6 +3863,15 @@ class Broker(
                     if sender_ws:
                         await self._send_broker_frame_to(
                             sender_ws, control_error_frame(str(exc), data, code="invalid_sender")
+                        )
+                    return
+                if self._human_input_only and not is_human(sender):
+                    refusal = self._human_input_refusal(sender)
+                    logger.warning("_dispatch_browser_message: %s", refusal)
+                    if sender_ws:
+                        await self._send_broker_frame_to(
+                            sender_ws,
+                            control_error_frame(refusal, data, code=HumanInputOnlyError.code),
                         )
                     return
                 if request_id and self.volundr_api_url:
@@ -4708,6 +4749,39 @@ class Broker(
         for msg_id in flipped:
             await self._broadcast_user_active(msg_id)
 
+    def transport_counters(self) -> dict[str, int]:
+        """Counters the transport keeps of its cap hits, for the health payload.
+
+        ``interrupt_watchdog_hits``: interrupts Claude acknowledged without a
+        ``result`` within ``claude_stream.interrupt_result_timeout_s`` (LEX-3002).
+        """
+        counters: dict[str, int] = {}
+        hits = getattr(self._transport, "interrupt_watchdog_hits", None)
+        if isinstance(hits, int) and not isinstance(hits, bool):
+            counters["interrupt_watchdog_hits"] = hits
+        return counters
+
+    @property
+    def _human_input_only(self) -> bool:
+        """The transport's login lets only people drive it (agy.human_input_only)."""
+        return getattr(self._transport, "human_input_only", False) is True
+
+    @staticmethod
+    def _human_input_refusal(sender: dict[str, Any] | None) -> str:
+        who = "a sender Skuld cannot identify" if sender is None else f"sender {sender}"
+        return (
+            f"Refused a message from {who}: this session's Google login accepts messages "
+            "typed by a person only (agy.human_input_only). Send it from the Forge app or "
+            "the terminal yourself."
+        )
+
+    async def handle_agy_hook(self, event: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Answer one Antigravity CLI hook; the answer goes back to agy unchanged."""
+        handler = getattr(self._transport, "handle_agy_hook", None)
+        if not callable(handler):
+            raise RuntimeError("an agy hook reached a broker whose transport is not agy")
+        return await handler(event, payload)
+
     async def handle_claude_hook(self, payload: dict[str, Any]) -> None:
         """Ingest a Claude Code hook payload into the normal event pipeline.
 
@@ -5273,6 +5347,9 @@ class Broker(
         if self._transport is None:
             logger.warning("No transport available for explicit human room message")
             return
+        if self._human_input_only:
+            # Room text is relayed by the room, which cannot prove a person typed it.
+            raise HumanInputOnlyError(self._human_input_refusal(None))
         outbound = self._format_room_message_for_skuld(content, author)
         self._pending_explicit_human_messages.append((content, outbound))
         self._pending_explicit_human_response_count += 1

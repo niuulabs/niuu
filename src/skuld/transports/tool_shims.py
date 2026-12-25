@@ -11,6 +11,9 @@ from pathlib import Path
 
 import yaml
 
+from skuld.transports.notify_shims import FORGE_NOTIFY_SHIM, PRESENT_FILE_SHIM
+from skuld.transports.open_url_shim import OPEN_URL_SHIM
+
 
 def _ravn_config_has_mimir(config_path: str) -> bool:
     if not config_path:
@@ -23,84 +26,14 @@ def _ravn_config_has_mimir(config_path: str) -> bool:
     return isinstance(mimir, dict) and any(bool(value) for value in mimir.values())
 
 
-# The `present-file` command — an ENGINE-AGNOSTIC (claude + codex) PATH shim that hands the user a
-# file in the Lexi app (in-app SendUserFile). It POSTs the resolved absolute path to the broker's
-# loopback endpoint (URL from FORGE_PRESENT_FILE_URL, exported by every transport that installs the
-# shims) with the broker's per-start secret read from FORGE_BROKER_TOKEN_FILE; the broker stages
-# + emits the card. A pure-stdlib python3 script → no curl/jq dependency, no bash-quoting fragility.
-_PRESENT_FILE_SHIM = '''#!/usr/bin/env python3
-"""present-file <path> [--caption ...] [--title ...] [--key ...] — show the user a file.
-
---key names a document you revise: each present under one key is its next version."""
-import json, os, sys, urllib.request, urllib.error
-
-
-def main() -> None:
-    args = sys.argv[1:]
-    path = caption = title = key = None
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == "--caption":
-            caption = args[i + 1] if i + 1 < len(args) else None; i += 2
-        elif a == "--title":
-            title = args[i + 1] if i + 1 < len(args) else None; i += 2
-        elif a == "--key":
-            key = args[i + 1] if i + 1 < len(args) else None; i += 2
-        elif a.startswith("--key="):
-            key = a.split("=", 1)[1]; i += 1
-        elif a.startswith("--caption="):
-            caption = a.split("=", 1)[1]; i += 1
-        elif a.startswith("--title="):
-            title = a.split("=", 1)[1]; i += 1
-        else:
-            path = a; i += 1
-    if not path:
-        print(
-            'usage: present-file <path> [--caption "..."] [--title "..."] [--key name]',
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    url = os.environ.get("FORGE_PRESENT_FILE_URL")
-    if not url:
-        print("present-file: not available in this session", file=sys.stderr)
-        sys.exit(3)
-    headers = {"content-type": "application/json"}
-    token_file = os.environ.get("FORGE_BROKER_TOKEN_FILE")
-    if token_file:
-        # The broker's per-start loopback secret; read from the 0600 file, never from argv/env.
-        try:
-            with open(token_file, encoding="utf-8") as handle:
-                headers["authorization"] = "Bearer " + handle.read().strip()
-        except OSError as e:
-            print("present-file: cannot read the broker token:", e, file=sys.stderr)
-            sys.exit(3)
-    payload = {"path": os.path.abspath(os.path.expanduser(path))}
-    if caption:
-        payload["caption"] = caption
-    if title:
-        payload["title"] = title
-    if key:
-        payload["artifact_key"] = key
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode(), headers=headers, method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            sys.stdout.write(r.read().decode()); sys.stdout.write("\\n")
-    except urllib.error.HTTPError as e:
-        sys.stderr.write(e.read().decode()); sys.stderr.write("\\n"); sys.exit(1)
-    except Exception as e:  # noqa: BLE001 - surface any transport error to the agent
-        print("present-file:", e, file=sys.stderr); sys.exit(1)
-
-
-main()
-'''
-
-
 def _install_present_file_shim(bin_dir: Path) -> None:
     """Write the engine-agnostic ``present-file`` PATH shim into ``bin_dir``."""
-    _install_executable(bin_dir, "present-file", _PRESENT_FILE_SHIM)
+    _install_executable(bin_dir, "present-file", PRESENT_FILE_SHIM)
+
+
+def _install_forge_notify_shim(bin_dir: Path) -> None:
+    """Write the engine-agnostic ``forge-notify`` PATH shim into ``bin_dir`` (LEX-3058)."""
+    _install_executable(bin_dir, "forge-notify", FORGE_NOTIFY_SHIM)
 
 
 # The `forge-describe` command — engine-agnostic like present-file. It sets the session's
@@ -291,15 +224,88 @@ main()
 '''
 
 
+# The `forge-icon` command — engine-agnostic like forge-describe. It registers the session's
+# icon through the broker's loopback Forge MCP route (URL from FORGE_ICON_URL, exported only
+# when the broker serves the Forge MCP), so the broker's session token authorizes the write.
+_FORGE_ICON_SHIM = '''#!/usr/bin/env python3
+"""forge-icon <path> | forge-icon --clear — register (or remove) this session's icon."""
+import json, os, sys, urllib.request, urllib.error
+
+USAGE = "usage: forge-icon <path to a square PNG/JPEG/HEIC image> | forge-icon --clear"
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(USAGE + "\\n64-2048 px, 1:1, at most 2 MiB; Forge stores a 512x512 PNG.")
+        return
+    if len(args) != 1:
+        print(USAGE, file=sys.stderr)
+        sys.exit(2)
+    if args[0] == "--clear":
+        payload = {"clear": True}
+    elif args[0].startswith("-"):
+        print("forge-icon: unexpected option " + repr(args[0]) + "\\n" + USAGE, file=sys.stderr)
+        sys.exit(2)
+    else:
+        payload = {"path": os.path.abspath(os.path.expanduser(args[0]))}
+    url = os.environ.get("FORGE_ICON_URL")
+    if not url:
+        print("forge-icon: not available in this session", file=sys.stderr)
+        sys.exit(3)
+    headers = {"content-type": "application/json"}
+    token_file = os.environ.get("FORGE_BROKER_TOKEN_FILE")
+    if token_file:
+        # The broker's per-start loopback secret; read from the 0600 file, never from argv/env.
+        try:
+            with open(token_file, encoding="utf-8") as handle:
+                headers["authorization"] = "Bearer " + handle.read().strip()
+        except OSError as e:
+            print("forge-icon: cannot read the broker token:", e, file=sys.stderr)
+            sys.exit(3)
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(), headers=headers, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            result = json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(e.read().decode()); sys.stderr.write("\\n"); sys.exit(1)
+    except Exception as e:  # noqa: BLE001 - surface any transport error to the agent
+        print("forge-icon:", e, file=sys.stderr); sys.exit(1)
+    text = "".join(
+        part.get("text", "") for part in result.get("content") or [] if isinstance(part, dict)
+    )
+    if result.get("isError"):
+        print("forge-icon:", text, file=sys.stderr); sys.exit(1)
+    stored = result.get("structuredContent")
+    sys.stdout.write(json.dumps(stored, indent=2) if stored is not None else text)
+    sys.stdout.write("\\n")
+
+
+main()
+'''
+
+
 def _install_executable(bin_dir: Path, name: str, script: str) -> None:
     target = bin_dir / name
     target.write_text(script, encoding="utf-8")
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _install_open_url_shim(bin_dir: Path) -> None:
+    """Write the engine-agnostic ``open-url`` PATH shim into ``bin_dir`` (LEX-3033)."""
+    _install_executable(bin_dir, "open-url", OPEN_URL_SHIM)
+
+
 def _install_forge_describe_shim(bin_dir: Path) -> None:
     """Write the engine-agnostic ``forge-describe`` PATH shim into ``bin_dir``."""
     _install_executable(bin_dir, "forge-describe", _FORGE_DESCRIBE_SHIM)
+
+
+def _install_forge_icon_shim(bin_dir: Path) -> None:
+    """Write the engine-agnostic ``forge-icon`` PATH shim into ``bin_dir``."""
+    _install_executable(bin_dir, "forge-icon", _FORGE_ICON_SHIM)
 
 
 def _install_request_secret_shim(bin_dir: Path) -> None:
@@ -326,10 +332,13 @@ def ensure_codex_tool_shims(
     source_root = Path(__file__).resolve().parents[2]
     ravn_config = os.environ.get("RAVN_CONFIG", "").strip()
     mimir_configured = _ravn_config_has_mimir(ravn_config)
-    # Engine-agnostic present-file / forge-describe / request-secret commands (claude AND
-    # codex sessions).
+    # Engine-agnostic present-file / forge-notify / open-url / forge-describe / forge-icon /
+    # request-secret commands (claude AND codex sessions).
     _install_present_file_shim(bin_dir)
+    _install_forge_notify_shim(bin_dir)
+    _install_open_url_shim(bin_dir)
     _install_forge_describe_shim(bin_dir)
+    _install_forge_icon_shim(bin_dir)
     _install_request_secret_shim(bin_dir)
 
     commands: dict[str, tuple[str, str, str]] = {

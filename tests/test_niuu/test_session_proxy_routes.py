@@ -27,6 +27,13 @@ from niuu.session_proxy import SessionProxyGuardMissingError, bridge_websocket
 from volundr.adapters.outbound.identity import AllowAllIdentityAdapter
 
 
+def _streamed(mocked) -> httpx.Response:
+    """The broker's answer as the proxy's GET stream receives it (LEX-3349)."""
+    return httpx.Response(
+        mocked.status_code, headers=dict(mocked.headers), stream=httpx.ByteStream(mocked.content)
+    )
+
+
 async def _allow_attach(session_id, user_id, tenant_id, roles) -> bool:
     return True
 
@@ -112,15 +119,18 @@ class TestStandaloneSessionProxyRoutes:
         with patch("httpx.AsyncClient") as mock_client_cls:
             mock_client = AsyncMock()
             mock_client.request = AsyncMock(return_value=mock_response)
+            mock_client.build_request = MagicMock()
+            mock_client.send = AsyncMock(return_value=_streamed(mock_response))
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
             resp = client.get("/s/sess-open/api/conversation/history")
 
         assert resp.status_code == 200
-        request = mock_client.request.await_args
-        assert request.kwargs["url"] == (
-            "http://openshell.openshell.svc.cluster.local:8080/api/conversation/history"
+        request = mock_client.build_request.call_args
+        assert request.args == (
+            "GET",
+            "http://openshell.openshell.svc.cluster.local:8080/api/conversation/history",
         )
         assert request.kwargs["headers"]["Host"] == "forge-123--skuld.openshell.localhost:8080"
 
@@ -174,13 +184,27 @@ def _mock_http_client(mock_client_cls) -> AsyncMock:
     response = MagicMock()
     response.content = b"{}"
     response.status_code = 200
-    response.headers = {"content-type": "application/json"}
+    response.headers = httpx.Headers({"content-type": "application/json"})
     mock_client = AsyncMock()
     mock_client.request = AsyncMock(return_value=response)
+    mock_client.build_request = MagicMock()
+    mock_client.send = AsyncMock(return_value=_streamed(response))
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=False)
     mock_client_cls.return_value = mock_client
     return mock_client
+
+
+def _sent(mock_client: AsyncMock) -> dict:
+    """What the broker was asked: a GET is built and streamed, the rest use ``request``."""
+    calls = [*mock_client.build_request.call_args_list, *mock_client.request.await_args_list]
+    [call] = calls
+    return dict(zip(("method", "url"), call.args, strict=False)) | call.kwargs
+
+
+def _assert_nothing_sent(mock_client: AsyncMock) -> None:
+    mock_client.build_request.assert_not_called()
+    mock_client.request.assert_not_called()
 
 
 def _capture_ws_dial(captured: dict):
@@ -256,7 +280,7 @@ class TestSessionProxyIdentityPolicy:
             )
 
         assert resp.status_code == 200
-        request = mock_client.request.await_args.kwargs
+        request = mock_client.build_request.call_args.kwargs
         assert request["params"] == {"limit": "5"}
         identity = {k: v for k, v in request["headers"].items() if k.startswith("x-auth-")}
         assert identity == {
@@ -312,7 +336,7 @@ class TestHttpProxyAttachGuard:
             resp = TestClient(app).get("/s/sess/api/conversation/history")
 
         assert resp.status_code == 403
-        mock_client.request.assert_not_called()
+        mock_client.build_request.assert_not_called()
 
     def test_owner_allowed(self, tmp_path) -> None:
         seen: list[tuple] = []
@@ -545,7 +569,7 @@ class TestRoomRoleHeader:
             )
 
         assert resp.status_code == 200
-        headers = mock_client.request.await_args.kwargs["headers"]
+        headers = mock_client.build_request.call_args.kwargs["headers"]
         assert headers["x-niuu-room-role"] == "viewer"
 
     def test_http_stamps_viewer_when_no_role_can_be_resolved(self, tmp_path) -> None:
@@ -560,7 +584,7 @@ class TestRoomRoleHeader:
             )
 
         assert resp.status_code == 200
-        headers = mock_client.request.await_args.kwargs["headers"]
+        headers = mock_client.build_request.call_args.kwargs["headers"]
         assert headers["x-niuu-room-role"] == "viewer"
 
 
@@ -857,7 +881,7 @@ class TestDisplayNameHeader:
             )
 
         assert resp.status_code == 200
-        headers = mock_client.request.await_args.kwargs["headers"]
+        headers = _sent(mock_client)["headers"]
         assert headers["x-auth-display-name"] == "Alice%20Liddell"
 
     def test_http_forwards_no_client_name_when_the_proxy_has_none(self, tmp_path) -> None:
@@ -874,7 +898,7 @@ class TestDisplayNameHeader:
             )
 
         assert resp.status_code == 200
-        headers = mock_client.request.await_args.kwargs["headers"]
+        headers = _sent(mock_client)["headers"]
         assert "x-auth-display-name" not in headers
 
     def test_dev_identity_forwards_the_asserted_name(self, tmp_path) -> None:
@@ -907,7 +931,7 @@ class TestVoiceChannelProxyRoutes:
             resp = TestClient(app).post("/s/sess/voice/api/calls/c1:end?x=1", content=b'{"a": 1}')
 
         assert resp.status_code == 200
-        request = mock_client.request.await_args.kwargs
+        request = _sent(mock_client)
         assert request["method"] == "POST"
         assert request["url"] == "http://127.0.0.1:9123/voice/api/calls/c1%3Aend"
         assert request["params"] == {"x": "1"}
@@ -925,7 +949,7 @@ class TestVoiceChannelProxyRoutes:
             resp = TestClient(app).request(method, "/s/sess/voice/api/agents")
 
         assert resp.status_code == 200
-        assert mock_client.request.await_args.kwargs["method"] == method
+        assert _sent(mock_client)["method"] == method
 
     def test_put_is_not_a_voice_api_method(self, tmp_path) -> None:
         app, reg = _bare_app(tmp_path)
@@ -937,7 +961,7 @@ class TestVoiceChannelProxyRoutes:
             resp = TestClient(app).put("/s/sess/voice/api/agents")
 
         assert resp.status_code == 405
-        mock_client.request.assert_not_called()
+        _assert_nothing_sent(mock_client)
 
     @pytest.mark.parametrize("role", ["viewer", "approver", None])
     @pytest.mark.parametrize("method", ["GET", "POST"])
@@ -954,7 +978,7 @@ class TestVoiceChannelProxyRoutes:
 
         assert resp.status_code == 403
         assert resp.json()["detail"] == "This route requires the owner room role"
-        mock_client.request.assert_not_called()
+        _assert_nothing_sent(mock_client)
 
     def test_the_broker_api_keeps_its_own_per_route_roles(self, tmp_path) -> None:
         """Only the voice legs are owner-only: ``/api`` still asks each route's own role."""
@@ -968,9 +992,7 @@ class TestVoiceChannelProxyRoutes:
             write = TestClient(app).put("/s/sess/api/anything")
 
         assert read.status_code == 200
-        assert mock_client.request.await_args.kwargs["url"] == (
-            "http://127.0.0.1:9123/api/conversation/history"
-        )
+        assert _sent(mock_client)["url"] == ("http://127.0.0.1:9123/api/conversation/history")
         assert write.status_code == 403
         assert write.json()["detail"] == "This route requires the owner room role"
 
@@ -988,7 +1010,7 @@ class TestVoiceChannelProxyRoutes:
 
         assert resp.status_code == 403
         assert resp.json()["detail"] == "Not authorized for this session"
-        mock_client.request.assert_not_called()
+        _assert_nothing_sent(mock_client)
 
     def test_http_refuses_to_attach_without_a_guard_outside_dev(self, tmp_path) -> None:
         app, reg = _bare_app(tmp_path, guard=None)
@@ -1022,7 +1044,7 @@ class TestVoiceChannelProxyRoutes:
 
         assert resp.status_code == 400
         assert resp.json()["detail"] == "Invalid path"
-        mock_client.request.assert_not_called()
+        _assert_nothing_sent(mock_client)
 
     def test_http_reaches_an_external_target_at_the_voice_prefix(self, tmp_path) -> None:
         app, reg = _bare_app(tmp_path)
@@ -1039,7 +1061,7 @@ class TestVoiceChannelProxyRoutes:
             resp = TestClient(app).get("/s/sess-open/voice/api/agents")
 
         assert resp.status_code == 200
-        request = mock_client.request.await_args.kwargs
+        request = _sent(mock_client)
         assert (
             request["url"] == "http://openshell.openshell.svc.cluster.local:8080/voice/api/agents"
         )
@@ -1054,7 +1076,7 @@ class TestVoiceChannelProxyRoutes:
 
         with patch("httpx.AsyncClient") as mock_client_cls:
             mock_client = _mock_http_client(mock_client_cls)
-            mock_client.request.side_effect = httpx.ConnectError("refused")
+            mock_client.send.side_effect = httpx.ConnectError("refused")
             resp = TestClient(app).get("/s/sess/voice/api/agents")
 
         assert resp.status_code == 502
@@ -1069,9 +1091,7 @@ class TestVoiceChannelProxyRoutes:
             resp = TestClient(app).get("/s/sess/voice/health")
 
         assert resp.status_code == 200
-        assert mock_client.request.await_args.kwargs["url"] == (
-            "http://127.0.0.1:9123/voice/health"
-        )
+        assert _sent(mock_client)["url"] == ("http://127.0.0.1:9123/voice/health")
 
     def test_health_is_refused_below_owner(self, tmp_path) -> None:
         app, reg = _bare_app(tmp_path)
@@ -1083,7 +1103,7 @@ class TestVoiceChannelProxyRoutes:
             resp = TestClient(app).get("/s/sess/voice/health")
 
         assert resp.status_code == 403
-        mock_client.request.assert_not_called()
+        _assert_nothing_sent(mock_client)
 
     @pytest.mark.parametrize("url", ["/s/sess/voice", "/s/sess/voice/"])
     def test_ws_dials_the_brokers_voice_path_for_the_owner(self, tmp_path, url: str) -> None:

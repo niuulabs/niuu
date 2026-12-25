@@ -21,6 +21,7 @@ from volundr.domain.notification_ports import NotificationImageFetcher, Notifica
 from volundr.domain.notifications import (
     FetchedImage,
     NotificationImage,
+    NotificationImageContent,
     NotificationImageError,
     NotificationImageState,
     NotificationImageVariant,
@@ -86,6 +87,11 @@ class FakeProcessor(NotificationImageProcessor):
         if isinstance(self.outcome, BaseException):
             raise self.outcome
         return self.outcome
+
+    def standby(self, original: bytes) -> NotificationImageContent:
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return NotificationImageContent(mime="image/png", content=b"standby:" + original)
 
 
 def _worker(
@@ -382,7 +388,7 @@ class TestWorker:
             max_concurrent_fetches=1,
         )
 
-        class SlowProcessor(NotificationImageProcessor):
+        class SlowProcessor(FakeProcessor):
             def process(self, fetched):
                 time.sleep(0.2)
                 return PROCESSED

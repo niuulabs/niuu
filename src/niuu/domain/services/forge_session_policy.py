@@ -84,6 +84,8 @@ ROUTE_POLICIES: tuple[RoutePolicy, ...] = (
     RoutePolicy("GET", f"{_S}/notifications", _READ, Binding.OWNED),
     # Direct submit only for the token's own session (recorded as source=agent).
     RoutePolicy("POST", f"{_S}/notifications", FORGE_NOTIFY_SCOPE, Binding.OWN),
+    # The broker checks, copies and pins its notify's attachments first (LEX-3057).
+    RoutePolicy("POST", f"{_S}/notifications/attachments", FORGE_NOTIFY_SCOPE, Binding.OWN),
     # Session reads, owner-scoped.
     RoutePolicy("GET", f"{FORGE_PREFIX}/sessions", _READ, Binding.NONE),
     RoutePolicy("GET", _S, _READ, Binding.OWNED),
@@ -193,6 +195,11 @@ ROUTE_POLICIES: tuple[RoutePolicy, ...] = (
     # A short-lived realtime voice credential for a call with the session's owner, minted
     # from the owner's provider key by Forge: the session's own voice channel only.
     RoutePolicy("POST", f"{_S}/voice/client-secrets", FORGE_SESSION_VOICE_SCOPE, Binding.OWN),
+    # Session icons (LEX-2629): the agent sets its own icon (set_session_icon, forge-icon);
+    # any of the owner's icons can be read.
+    RoutePolicy("PUT", f"{_S}/icon", FORGE_NOTIFY_SCOPE, Binding.OWN),
+    RoutePolicy("DELETE", f"{_S}/icon", FORGE_NOTIFY_SCOPE, Binding.OWN),
+    RoutePolicy("GET", f"{_S}/icon", _READ, Binding.OWNED),
     # The Forge-hosted MCP. Each tool re-enters this allow-list as a REST call.
     RoutePolicy("POST", f"{FORGE_PREFIX}/mcp", None, Binding.NONE),
 )

@@ -1,0 +1,126 @@
+{{- with .Values.notificationThumbnails.renderer }}
+{{- if .enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "volundr.thumbnails.fullname" $ }}
+  labels:
+    {{- include "volundr.thumbnails.labels" $ | nindent 4 }}
+spec:
+  replicas: {{ .replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "volundr.thumbnails.selectorLabels" $ | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "volundr.thumbnails.labels" $ | nindent 8 }}
+    spec:
+      {{- include "volundr.imagePullSecrets" $ | nindent 6 }}
+      # It opens untrusted files: nothing in this pod is worth taking.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: thumbnails
+          image: {{ include "volundr.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: ["/opt/venv/bin/python", "-m", "uvicorn", "volundr.thumbnail_service:app"]
+          args: ["--host", "0.0.0.0", "--port", {{ .port | quote }}, "--no-access-log"]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: THUMBNAIL_WORK_DIR
+              value: /tmp/notification-thumbnails
+            # The pod is the sandbox: seccomp refuses the user namespaces Chromium's own needs.
+            - name: THUMBNAIL_CHROMIUM_SANDBOX
+              value: "false"
+          ports:
+            - name: http
+              containerPort: {{ .port }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 3
+            failureThreshold: 40
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 10
+          resources:
+            {{- toYaml .resources | nindent 12 }}
+          {{- with .securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            {{- with .scratchSizeLimit }}
+            sizeLimit: {{ . }}
+            {{- end }}
+      {{- with $.Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "volundr.thumbnails.fullname" $ }}
+  labels:
+    {{- include "volundr.thumbnails.labels" $ | nindent 4 }}
+spec:
+  ports:
+    - port: {{ .port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "volundr.thumbnails.selectorLabels" $ | nindent 4 }}
+---
+# Only Völundr may send it files, and it may open no connection at all, DNS included.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "volundr.thumbnails.fullname" $ }}
+  labels:
+    {{- include "volundr.thumbnails.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "volundr.thumbnails.selectorLabels" $ | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "volundr.selectorLabels" $ | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .port }}
+  egress: []
+{{- end }}
+{{- end }}

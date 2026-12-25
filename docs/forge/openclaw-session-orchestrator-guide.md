@@ -601,7 +601,7 @@ subscription like any other session route; with identity configured, an
 unauthenticated subscriber gets `401`. `heartbeat` reaches every subscriber.
 `stats_updated` also reaches every subscriber, but its figures cover only the
 sessions that subscriber may list, the same figures `GET /stats` returns to it.
-`session_read_state` reaches only the reader it names. `pr_merged`
+`session_read_state` and `session_bookmark` reach only the reader they name. `pr_merged`
 names no session, so it is only delivered when the deployment runs without
 identity. Session-scoped payloads carry `owner_id` and `tenant_id`.
 
@@ -623,6 +623,8 @@ Documented session-stream events:
 - `pr_created`
 - `pr_merged`
 - `session_notification` (owner-scoped; see "Session notifications" below)
+- `session_read_state` and `session_bookmark` (reader-scoped; see
+  `docs/forge-session-bookmarks.md` for the bookmark payload)
 
 Important real-world event:
 
@@ -1006,6 +1008,23 @@ Expected response:
 }
 ```
 
+#### What the answer says
+
+| Answer | Meaning |
+|---|---|
+| 200 `delivered` | the agent's input took the message |
+| 202 `pending` | the broker recorded it; read `GET /sessions/{id}/message-deliveries/{request_id}` for the outcome |
+| 409 with a plain `detail` | **not delivered**, now or later. `x-forge-error-code` says why: `session_starting` (its broker was not up within `message_broker_wait_seconds`, 8 s), `session_stopping`, `session_unreachable` or `message_not_taken` |
+| 409 `request_id_conflict` | this `request_id` belongs to another text |
+| 404 | no such session, or it is stopped: start it first |
+| 502 | the agent's input refused the message |
+| 503 | unconfirmed. `message_claim_unavailable`: Forge could not record the outcome, send again with the same `request_id`. `message_unconfirmed`: the broker keeps no delivery record (a flock's room, a pod without Forge's address) and gave no sign, so check the conversation first |
+
+Send again with the **same** `request_id` after a 409 "not delivered", a 503
+`message_claim_unavailable` or a lost answer: a broker that claims its messages never delivers one
+twice under one id. Forge records a refusal under that id, so a broker
+that reads the message late does not run it.
+
 ### Durable event-log replay (full fidelity)
 
 Every CLI frame a session produces — assistant text, thinking, tool_use,
@@ -1065,6 +1084,28 @@ Typical response shape:
   "last_activity": ""
 }
 ```
+
+The order of `turns` is the display order; do not sort it by `created_at`, role
+or part type. A present-file card (an assistant turn with `metadata.present_file`
+and one `present_file` tool part) sits where the agent presented it (LEX-2929).
+The agent's turn is served as rows around its cards: for each tool call that
+presented a card, the work up to and including that call (with its result and any
+subagent work under it), then the card(s) it presented; then the rest. The row
+before a card has a stable id derived from the presenting call, the same while the
+turn runs and after it ends, and `metadata.present_file_fragment.call_id`. The rest
+keeps the turn's id and its usage/cost/status, may have no parts, and while the turn
+runs it is the `in_progress` row. A placed card carries
+`metadata.present_file_placement` and never moves again. A card is placed by the call
+the broker recorded when it was presented (`metadata.present_file_anchor`), even when
+a human message was sent while the agent worked. Otherwise (older cards, or no single
+open call) it is matched by name inside the agent turn that was open when it was
+presented: the one call there that ran `present-file` with the card's exact file name
+(or `--title`); several same-name cards and as many such calls pair in stored order.
+A card that cannot be placed stays where it was stored, and never above a human
+message it came after. `projection_revision` ends in `;presented-1` as soon as the
+session holds any present-file card, and keeps it: every session with cards changes
+revision once (with its first card, or on the first read after this shipped). Treat a
+changed revision as a new order and drop any cached rows.
 
 To read only the newest turns ("what is the session doing?"), pass `tail`:
 

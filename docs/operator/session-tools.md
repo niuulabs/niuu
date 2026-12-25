@@ -1,6 +1,7 @@
 # Session tools
 
-A session tool is an MCP server a session asks for by name. The operator keeps the
+A session tool is an MCP server a session asks for by name, or gets because the operator
+made it a default. The operator keeps the
 catalogue (`mcp_servers` in the Forge config, `mcpServers` in the volundr chart); any
 session, on any harness that takes MCP servers (Claude Code, Codex, Grok) and any
 placement, can ask for any of its entries. Nothing is built into the session images.
@@ -36,6 +37,18 @@ mcpServers:
   Settings → Credentials; its field `token` (or `credential_key`) is sent to `url` as a bearer
   token. The token stays in the credential store: the config only names it. A launch spec
   cannot attach such a server, and a session on OpenShell cannot have one.
+- `workload_audience` (with `url`, instead of `credential`) signs the session in to the server
+  as itself, for a server that knows the cluster's identities. Its workload identity is
+  exchanged for a token of that audience alone, so the server cannot use it anywhere else; it is
+  renewed while the session runs. List the audience in `workloadIdentity.audiences` of the
+  Forge that answers the exchange. A session without a workload identity does not start with
+  such a server. A launch spec may attach it, by name.
+- `default: true` gives the server to every session of this Forge, whatever launches it and
+  also when nobody asks for it. A session starts without it when it cannot be reached; one that
+  asks for it by name does not start. Not with `credential`, `host_tags` or `program`, which
+  would keep other sessions from starting. Running sessions get it at their next start.
+- `instructions` tells a session when and how to use the server; it joins the system prompt of
+  every session that has it.
 - A `url` server is sent the session's id and name with every request, in the headers
   `X-Niuu-Session-Id` and `X-Niuu-Session-Name` (both percent-encoded UTF-8), so that it can
   attribute work to the niuu session. They are the session's as it starts; a rename reaches

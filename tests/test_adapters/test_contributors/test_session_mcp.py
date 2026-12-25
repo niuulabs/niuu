@@ -507,3 +507,27 @@ class TestServersAskedForByName:
                 },
             }
         ]
+
+    async def test_every_session_gets_a_default_server_it_can_start_without(self, session):
+        contributor = SessionMCPContributor(
+            mcp_server_provider=ConfigMCPServerProvider(
+                [
+                    MCPServerEntry(name="cad", command="cad"),
+                    MCPServerEntry(
+                        name="ledger", type="http", url="https://l.example/mcp", default=True
+                    ),
+                ]
+            )
+        )
+
+        async def required(workload_config: dict) -> dict[str, bool]:
+            result = await contributor.contribute(
+                session, SessionContext(workload_config=workload_config)
+            )
+            servers = result.values["mcpServers"]
+            assert servers[-1]["headers"][SESSION_ID_HEADER] == str(session.id)
+            return {server["name"]: server["required"] for server in servers}
+
+        assert await required({}) == {"ledger": False}
+        assert await required({"mcp_servers": ["cad"]}) == {"cad": True, "ledger": False}
+        assert await required({"mcp_servers": ["ledger"]}) == {"ledger": True}

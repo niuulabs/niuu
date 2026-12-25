@@ -321,7 +321,9 @@ async def test_index_is_cached_on_head_seq_and_refreshes_from_the_settled_turn()
     assert refreshed["revision"] == "8"
     ids = [i["tool_use_id"] for i in refreshed["items"]]
     assert ids == _full_rebuild_ids(await original(sid, after_seq=0, limit=100), sid)
-    assert ids[-1] == "pf_late"
+    # The card is logged inside the running turn: it does not cut that turn's earlier
+    # frames out of the index (LEX-2929), so the live call stays listed after it.
+    assert ids[-2:] == ["pf_late", "su_live"]
 
 
 @pytest.mark.asyncio
@@ -457,6 +459,7 @@ async def test_feature_flag_advertises_the_index():
     flags = client.get("/api/v1/forge/feature-flags").json()
     assert flags["attachments_index"] is True
     assert flags["session_descriptions"] is True
+    assert flags["session_icons"] is True
 
 
 def test_builder_handles_content_arrays_and_orphan_results():

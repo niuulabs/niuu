@@ -37,18 +37,36 @@ class ChronicleMixin:
                 "unfinished_work": None,
             }
 
+        if getattr(self._transport, "human_input_only", False) is True:
+            # The summary prompt is Skuld's, not a person's: a human-input-only login
+            # (agy.human_input_only) must not receive it. Chronicle keeps the artifacts.
+            logger.info("Human-input-only session: no AI summary prompt is sent")
+            return {
+                "summary": None,
+                "key_changes": self._artifacts.files_changed,
+                "unfinished_work": None,
+            }
+
         try:
-            await self._transport.send_message(CHRONICLE_SUMMARY_PROMPT)
+            if getattr(self._transport.capabilities, "queued_turns", False) is True:
+                # A queued-turns send returns on acceptance and last_result may
+                # still be the previous turn's: wait for the summary's own result.
+                last = await asyncio.wait_for(
+                    self._transport.run_turn(CHRONICLE_SUMMARY_PROMPT),
+                    timeout=SUMMARY_TIMEOUT_SECONDS,
+                )
+            else:
+                await self._transport.send_message(CHRONICLE_SUMMARY_PROMPT)
 
-            # Wait for the result event (set by _handle_cli_message)
-            deadline = time.monotonic() + SUMMARY_TIMEOUT_SECONDS
-            while time.monotonic() < deadline:
+                # Wait for the result event (set by _handle_cli_message)
+                deadline = time.monotonic() + SUMMARY_TIMEOUT_SECONDS
+                while time.monotonic() < deadline:
+                    last = self._transport.last_result
+                    if last is not None:
+                        break
+                    await asyncio.sleep(0.25)
+
                 last = self._transport.last_result
-                if last is not None:
-                    break
-                await asyncio.sleep(0.25)
-
-            last = self._transport.last_result
             if last is None:
                 logger.warning("Summary generation timed out after %ds", SUMMARY_TIMEOUT_SECONDS)
                 return {

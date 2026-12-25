@@ -23,6 +23,8 @@ class MCPServerConfig:
     #: The session owner's stored credential whose ``credential_key`` is sent to ``url``.
     credential: str = ""
     credential_key: str = "token"
+    #: The audience of the session's own workload token, sent to ``url`` instead.
+    workload_audience: str = ""
     default_tools_approval_mode: str | None = None
     startup_timeout_sec: float | None = None
     tool_timeout_sec: float | None = None
@@ -32,6 +34,10 @@ class MCPServerConfig:
     tools_when_capped: tuple[str, ...] = ()
     #: Tags the machine of a session with this server must carry.
     host_tags: tuple[str, ...] = ()
+    #: Every session gets this server, whether or not it asks for it.
+    default: bool = False
+    #: When and how a session should use the server; joins its system prompt.
+    instructions: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.args, tuple):

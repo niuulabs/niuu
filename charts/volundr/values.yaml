@@ -214,6 +214,52 @@ previewCache:
   # max_edge 1600. Example: {default_edge: 400, min_edge: 320, max_edge: 2048}
   edges: {}
 
+# Attachment thumbnails (LEX-3062): the default renderer's workspace (its HOME with
+# the font caches, and one directory per render, removed afterwards). The root
+# filesystem is read-only, so it lives on the /tmp scratch volume. Rendered into
+# config.yaml's notifications.attachments.thumbnails.kwargs.work_dir unless that is
+# set, or another renderer adapter is configured.
+notificationThumbnails:
+  # -- Writable directory for the thumbnail renderer (on the /tmp scratch volume)
+  workDir: /tmp/notification-thumbnails
+  # Render in a pod of its own instead of inside Völundr's. Attachments are untrusted, and
+  # Chromium's sandbox cannot start under the RuntimeDefault seccomp profile, so HTML and
+  # Markdown need this: the pod runs Völundr's image with no secrets, no service account
+  # token and no outbound network (its NetworkPolicy, which the CNI must enforce).
+  renderer:
+    # -- Run the thumbnail renderer as its own Deployment and send attachments to it
+    enabled: false
+    # -- Number of renderer replicas
+    replicaCount: 1
+    # -- Port the renderer listens on
+    port: 8083
+    # -- Size limit of its /tmp (the attachment being rendered and Chromium's profile)
+    scratchSizeLimit: 2Gi
+    # -- Pod-level security context
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
+      fsGroup: 1000
+      seccompProfile:
+        type: RuntimeDefault
+    # -- Container-level security context
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 1000
+      capabilities:
+        drop:
+          - ALL
+    # -- Renderer resources
+    resources:
+      requests:
+        cpu: 50m
+        memory: 256Mi
+      limits:
+        cpu: "2"
+        memory: 2Gi
+
 scratch:
   # -- Size limit for the /tmp emptyDir (the root filesystem is read-only). It holds
   # temporary files such as a resident workspace migration's archive and read-back
@@ -639,6 +685,11 @@ sleipnir:
 #       max_attempts: 8
 #       default_rate_limit: {max_count: 60, window_seconds: 3600}
 #     images: {allow_private_networks: false, thumbnail_max_side: 320}
+#     attachments: {enabled: true, fetch_timeout_seconds: 60}  # needs presented_files.enabled
+#     # Thumbnails of attachments (LEX-3062): PDF needs pdftoppm and HTML/Markdown a
+#     # Chromium in the image; without them those settle failed (counted on /health).
+#     # attachments: {thumbnails: {enabled: true, render_timeout_seconds: 1.0,
+#     #                             kwargs: {chromium_path: ""}}}  # work_dir: notificationThumbnails
 #     sinks:
 #       - name: ops-webhook
 #         label: Ops webhook
@@ -863,6 +914,7 @@ chronicle:
 # -- MCP servers sessions ask for by name (`mcp_servers` on session create, or a launch
 # spec's `mcpServers: [{name: ...}]`). `program` pins a program no session image carries: the
 # session installs it when it starts, on whatever it runs, and does not start without it.
+# `default: true` gives a server to every session, and `instructions` tells them when to use it.
 # Keys are the Forge config's (snake_case). See docs/operator/session-tools.md.
 mcpServers: []
 #  - name: solidcraft
@@ -1178,6 +1230,9 @@ guild:
   instanceName: ""
   # -- This Forge's instance slug in that Guild (required with url)
   instanceSlug: ""
+  # -- Origin where the owner reads their projects, e.g. https://projects.example.com.
+  # Lexi learns it from GET /api/v1/forge/guild; empty: there is none.
+  projectsUrl: ""
   # -- Requests between the Guild's Forges on behalf of their sessions
   # (docs/operator/forge-peering.md). This changes how Forges authenticate each other.
   peering:
@@ -1678,8 +1733,41 @@ config:
   conversationTurnPageSize: 50
   # -- Durable conversation reads that decode the event log at once; others wait their turn
   conversationRebuildConcurrency: 1
+  # -- Characters of a bookmarked message kept in its list snapshot (LEX-3516); longer
+  # messages are cut and marked excerpt_truncated
+  bookmarkExcerptChars: 280
+  # -- Fewest rows a bookmark list reads per query while skipping sessions the reader lost
+  # (bounds queries per page, never the page)
+  bookmarkListScanBatch: 200
+  # -- One entry per message sent to a session through Forge. A message goes out even when
+  # its entry cannot be written; /health counts those gaps under message_log
+  messageLog:
+    enabled: false
+    # -- Longest a message waits for its entry (seconds)
+    writeTimeoutSeconds: 2.0
+    # -- Database connections the log may hold at once; keep well below the pool's size
+    maxParallelWrites: 4
+    # -- After a time-out, messages go out without an entry for this long (seconds)
+    pauseSeconds: 60.0
+    # -- The owner's devices that may read the log, each "<Tailscale user id>:<stable node id>";
+    # needs the node's Tailscale socket. Empty: no page
+    readerDevices: []
+    # -- Time zone of the page
+    readerTimeZone: UTC
+    # -- Entries on a page
+    pageEntries: 50
+    # -- Longest a search takes (seconds)
+    readTimeoutSeconds: 5.0
   # -- Timeout (seconds) for the runtime-version health probe against a session's runtime
   runtimeHealthTimeoutSeconds: 3.0
+  # -- Session downloads, presented files and uploads relayed by Forge (LEX-3349). Bodies
+  # stream with no total limit; these bound connecting and the silence between chunks
+  # (and the wait for an upload's answer).
+  sessionFileStream:
+    # -- Longest wait to connect to the session's gateway or broker
+    connectTimeoutSeconds: 10.0
+    # -- Longest silence between two chunks of a streamed file
+    readTimeoutSeconds: 60.0
   # -- Log level (debug, info, warning, error)
   logLevel: info
   # -- Log format (json, text)

@@ -19,6 +19,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
+from niuu.domain.conversation_timeline import project_timeline
+from niuu.domain.presented_placement import FRAGMENT_KEY, PLACEMENT_KEY, is_present_file_turn
 from niuu.domain.text_projection import (
     projection_digest,
     projection_revision,
@@ -41,6 +43,51 @@ def read_evidence(path: Path) -> tuple[object, str]:
     if len(data) > MAX_EVIDENCE_BYTES:
         raise ValueError("Evidence exceeds the bounded input budget")
     return json.loads(data), hashlib.sha256(data).hexdigest()
+
+
+def unplace_presented_files(turns: list[dict], seeds: dict[str, dict]) -> list[dict]:
+    """The stored rows behind a cache whose present-file cards were placed.
+
+    A turn served as rows around its cards (``present_file_fragment``) is its ledger seed
+    again, with its placed cards (``present_file_placement``) back before it, as stored.
+    A placed row without its seed cannot be verified, and stops the preview.
+    """
+    result: list[dict] = []
+    group: list[dict] = []
+    source: str | None = None
+
+    def close() -> None:
+        nonlocal group, source
+        if not group:
+            return
+        cards = [row for row in group if is_present_file_turn(row)]
+        if source not in seeds or any(card["id"] not in seeds for card in cards):
+            raise ValueError("A placed present-file row has no authoritative ledger seed")
+        result.extend(seeds[card["id"]] for card in cards)
+        result.append(seeds[source])
+        group, source = [], None
+
+    for turn in turns:
+        row_source = _placed_source(turn)
+        if row_source is None:
+            close()
+            result.append(turn)
+            continue
+        if source is not None and row_source != source:
+            close()
+        source = row_source
+        group.append(turn)
+    close()
+    return result
+
+
+def _placed_source(turn: dict) -> str | None:
+    metadata = turn.get("metadata") if isinstance(turn.get("metadata"), dict) else {}
+    for key in (FRAGMENT_KEY, PLACEMENT_KEY):
+        marker = metadata.get(key)
+        if isinstance(marker, dict) and isinstance(marker.get("source_turn_id"), str):
+            return marker["source_turn_id"]
+    return None
 
 
 def preview(rows: list[dict], history: dict, native_frames: list, native_sha256: str) -> dict:
@@ -79,6 +126,10 @@ def preview(rows: list[dict], history: dict, native_frames: list, native_sha256:
         for block in frame.payload.get("message", {}).get("content", []):
             if isinstance(block, dict) and block.get("type") == "text":
                 native[(block.get("thread_id"), block.get("turn_id"))].append(block)
+    # Markers bind a turn as the ledger stores it. A cache whose cards are placed (LEX-2929)
+    # splits a turn into rows around them: restore the stored rows first, repair those,
+    # and place the cards again only in the history written out.
+    turns = unplace_presented_files(turns, seeds)
     repaired = repair_legacy_turns(turns, frames)
     replacements = []
     checks = []
@@ -128,11 +179,12 @@ def preview(rows: list[dict], history: dict, native_frames: list, native_sha256:
                 "after_digest": projection_digest(candidate),
             }
         )
+    placed = project_timeline(repaired, next(iter(session_ids)))
     return {
         "history": {
             **history,
-            "turns": repaired,
-            "projection_revision": projection_revision(repaired),
+            "turns": placed,
+            "projection_revision": projection_revision(placed),
         },
         "marker": repair_marker(replacements),
         "summary": {
@@ -141,7 +193,7 @@ def preview(rows: list[dict], history: dict, native_frames: list, native_sha256:
             "turns": len(turns),
             "repaired_turns": len(replacements),
             "checks": checks,
-            "projection_revision": projection_revision(repaired),
+            "projection_revision": projection_revision(placed),
             "raw_ledger_unchanged": True,
             "native_private_analysis_exported": False,
         },

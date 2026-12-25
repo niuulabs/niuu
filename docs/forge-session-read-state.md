@@ -65,7 +65,9 @@ final markers; migration/backend code alone cannot upgrade already-loaded writer
 The session row serializes final projection updates with reader mutations. The release integration preserves the existing append/import session-row lock for
 all frames; the final projection adds no second lock. `session_read_state`
 SSE events are refresh hints carrying only session/owner IDs, never private reader
-markers. Hint failure does not fail an already-committed mutation; ordinary relisting
+markers. Since LEX-3516 they reach only the identified reader they name: a Forge
+never sends them to an anonymous subscriber, and the Niuu host drops one that names
+someone other than its subscriber (see `forge-session-bookmarks.md`, "Read-state hints"). Hint failure does not fail an already-committed mutation; ordinary relisting
 recovers missed hints. iOS fetches the affected small projection, not the whole fleet.
 
 ## Validation and remaining gates

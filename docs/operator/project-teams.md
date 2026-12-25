@@ -51,9 +51,11 @@ the home, the version it holds and the last error.
   connections, because Ting reads them there and their tokens are renewed there.
 - For Slack and Linear installs, set `oauth.redirectBaseUrl` on every Forge that is a project's
   home and register `<that URL>/api/v1/forge/integrations/oauth/callback` with the provider.
-- Ting's credential for the Guild (`guild_registry.auth`) must act for the owner it works for.
-  When it does not, team trackers are reported as unavailable rather than taken from another
-  person.
+- Ting's own login (`guild_registry.auth`, `volundr.auth`) acts for one person. Anyone else
+  who wants Ting to work for them in the background (their dispatcher, campaigns, team
+  trackers) stores an access token as the user credential `ting-access-token`
+  (`guild_registry.owner_token_credential`), with the key `token`. Without it Ting reports
+  an error for that person rather than acting with someone else's login.
 
 ## Limits
 

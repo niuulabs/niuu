@@ -17,7 +17,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -68,6 +68,21 @@ class PresentedFileQuotaError(Exception):
         )
 
 
+class PinCopyRequiredError(Exception):
+    """Pinning needs a full copy of the bytes (the filesystem has no hard links).
+
+    A copy takes ``size`` more bytes of the host's store, so the caller admits it under
+    :class:`PresentedFileQuota` first and pins again with ``allow_copy=True``
+    (LEX-3057 r2).
+    """
+
+    def __init__(self, *, sha256: str, size: int) -> None:
+        self.sha256, self.size = sha256, size
+        super().__init__(
+            f"pinning {sha256} needs a {size}-byte copy: this filesystem has no hard links"
+        )
+
+
 class PresentedFileQuota:
     """The host's total budget for durable copies (LEX-1514).
 
@@ -84,21 +99,52 @@ class PresentedFileQuota:
         self.max_total_bytes = max_total_bytes
         self.refusals = 0
 
+        self._refusal_listeners: list[Callable[[PresentedFileQuotaError], None]] = []
+
+    def on_refusal(self, listener: Callable[[PresentedFileQuotaError], None]) -> None:
+        """Call ``listener`` with every refusal (the storage watch, LEX-3065).
+
+        Called synchronously, possibly inside ``store.exclusive()``: a listener
+        must only schedule its work, never await or enter the section.
+        """
+        self._refusal_listeners.append(listener)
+
+    def refuse(self, *, size: int, used: int) -> PresentedFileQuotaError:
+        """Count a refusal, tell the listeners, and return the error to raise."""
+        self.refusals += 1
+        error = PresentedFileQuotaError(size=size, used=used, limit=self.max_total_bytes)
+        for listener in self._refusal_listeners:
+            listener(error)
+        return error
+
     async def admit(
-        self, store: PresentedFileStore, session_id: UUID, file_id: str, size: int
+        self,
+        store: PresentedFileStore,
+        session_id: UUID,
+        file_id: str,
+        size: int,
+        *,
+        report: bool = True,
     ) -> None:
         """Raise :class:`PresentedFileQuotaError` when this new copy does not fit.
 
         Call inside ``store.exclusive()`` and keep it through the write. Re-storing an
-        id that is already stored adds nothing, so it is always admitted.
+        id that is already stored adds nothing, so it is always admitted. ``report=False``
+        (Forge's own background copies, LEX-3065 r2) raises without counting the refusal
+        or telling the listeners: those count refused sends and presents only.
         """
         if await store.get(session_id, file_id) is not None:
             return
         used = await store.total_bytes()
         if used + size <= self.max_total_bytes:
             return
-        self.refusals += 1
-        raise PresentedFileQuotaError(size=size, used=used, limit=self.max_total_bytes)
+        raise self.refusal(size=size, used=used, report=report)
+
+    def refusal(self, *, size: int, used: int, report: bool) -> PresentedFileQuotaError:
+        """The error for a copy that does not fit; counted and told only with ``report``."""
+        if report:
+            return self.refuse(size=size, used=used)
+        return PresentedFileQuotaError(size=size, used=used, limit=self.max_total_bytes)
 
     async def usage(self, store: PresentedFileStore) -> dict[str, int]:
         return {
@@ -123,6 +169,16 @@ class PresentedFile:
     size: int
     sha256: str
     stored_at: datetime
+    #: Who made the copy: empty for a file the session presented, ``notification_url``
+    #: for the copy Forge made of a url attachment (LEX-3057).
+    origin: str = ""
+
+
+#: ``PresentedFile.origin`` of the copy Forge keeps of a url attachment.
+ORIGIN_NOTIFICATION_URL = "notification_url"
+#: ``PresentedFile.origin`` of the copy Forge keeps of a legacy notification image it
+#: mapped to an attachment (LEX-3065). Never swept: a notification references it.
+ORIGIN_NOTIFICATION_BACKFILL = "notification_backfill"
 
 
 @dataclass(frozen=True)
@@ -150,11 +206,19 @@ class PresentedFileStore(ABC):
 
     @abstractmethod
     async def put_spooled(
-        self, session_id: UUID, file_id: str, *, name: str, mime: str, spooled: SpooledCopy
+        self,
+        session_id: UUID,
+        file_id: str,
+        *,
+        name: str,
+        mime: str,
+        spooled: SpooledCopy,
+        origin: str = "",
     ) -> PresentedFile:
         """Keep a spooled copy once, moving it into place. Identical bytes already stored
         return the stored record; different bytes under the same id raise
-        :class:`PresentedFileConflictError`. Call inside :meth:`exclusive`. The caller
+        :class:`PresentedFileConflictError`. ``origin`` is recorded with a new copy. Call
+        inside :meth:`exclusive`. The caller
         always follows with :meth:`discard`, which removes a copy that was not moved."""
 
     @abstractmethod
@@ -162,7 +226,14 @@ class PresentedFileStore(ABC):
         """Remove a spooled copy that was not kept (a no-op once it has been moved)."""
 
     async def put(
-        self, session_id: UUID, file_id: str, *, name: str, mime: str, data: bytes
+        self,
+        session_id: UUID,
+        file_id: str,
+        *,
+        name: str,
+        mime: str,
+        data: bytes,
+        origin: str = "",
     ) -> PresentedFile:
         """Store bytes already in memory (a small file, or a test) through the same path
         as an upload: spool, then :meth:`put_spooled`."""
@@ -173,10 +244,21 @@ class PresentedFileStore(ABC):
         spooled = await self.spool(once())
         try:
             return await self.put_spooled(
-                session_id, file_id, name=name, mime=mime, spooled=spooled
+                session_id, file_id, name=name, mime=mime, spooled=spooled, origin=origin
             )
         finally:
             await self.discard(spooled)
+
+    @abstractmethod
+    async def delete(
+        self, session_id: UUID, file_id: str, *, unused_since: datetime | None = None
+    ) -> bool:
+        """Remove one stored file; ``False`` when it was not stored.
+
+        With ``unused_since``, the file is removed only when it was last stored or
+        pinned before that time, checked at the moment of removal: a file a pin just
+        renewed is kept (LEX-3057 r2).
+        """
 
     @abstractmethod
     async def get(
@@ -193,7 +275,49 @@ class PresentedFileStore(ABC):
 
     @abstractmethod
     async def total_bytes(self) -> int:
-        """Bytes of every copy currently stored (the quota's usage)."""
+        """Bytes of every copy currently stored (the quota's usage), pinned copies
+        included and identical stored bytes counted once."""
+
+    @abstractmethod
+    async def pin(
+        self, session_id: UUID, file_id: str, *, allow_copy: bool = False
+    ) -> PresentedFile:
+        """Keep this file's bytes past its session (LEX-3057): a notification holds it.
+
+        The bytes are kept once per ``sha256``, forever (D2) while a notification
+        references them, and survive :meth:`delete_session`. Raises ``LookupError``
+        when the file is not stored. Pinning renews the time of the pin (see
+        :meth:`pinned_before`) and of the session's copy (see
+        :meth:`files_with_origin`).
+
+        A pin is a second name for the same bytes. Where the filesystem cannot give
+        one, the pin must be a full copy, which takes room in the store: that raises
+        :class:`PinCopyRequiredError` unless ``allow_copy`` says the caller admitted
+        the copy under the quota.
+        """
+
+    @abstractmethod
+    async def get_pinned(self, sha256: str) -> Path | None:
+        """The path of the pinned bytes with this digest, or ``None`` when absent."""
+
+    @abstractmethod
+    async def unpin(self, sha256: str, *, unused_since: datetime | None = None) -> bool:
+        """Drop the pin with this digest (the session copies stay); ``False`` when none.
+
+        Only for pins no notification references: a staged attachment whose send
+        failed or never came. With ``unused_since``, the pin is dropped only when it
+        was last pinned before that time, checked atomically with the removal, so a
+        pin renewed meanwhile is kept (LEX-3057 r2).
+        """
+
+    @abstractmethod
+    async def pinned_before(self, cutoff: datetime) -> list[str]:
+        """Digests of the pins last pinned before ``cutoff``."""
+
+    @abstractmethod
+    async def files_with_origin(self, origin: str, unused_since: datetime) -> list[PresentedFile]:
+        """Every stored file with this ``origin`` last stored or pinned before
+        ``unused_since``."""
 
     @abstractmethod
     def exclusive(self) -> AbstractAsyncContextManager[None]:

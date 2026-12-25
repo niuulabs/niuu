@@ -407,6 +407,13 @@ def build_app(
     from cli.commands.remote import create_remote_commands
 
     app.add_typer(create_remote_commands(settings), name="remote")
+    from cli.commands.grok_build import create_grok_build_commands
+
+    app.add_typer(create_grok_build_commands(), name="grok-build")
+
+    from cli.commands.ledger import create_ledger_commands
+
+    app.add_typer(create_ledger_commands(), name="ledger")
 
     platform_app = create_platform_commands(registry, settings, manager)
     app.add_typer(platform_app, name="platform")

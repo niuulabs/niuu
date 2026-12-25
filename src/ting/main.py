@@ -57,6 +57,7 @@ from ting.adapters.memory_compile_launcher import WorkflowCompileLauncher
 from ting.adapters.memory_gateway_http import HttpMemorySourceGateway
 from ting.adapters.memory_import_worker import MemoryImportWorker
 from ting.adapters.offer_signing import MeshOfferSigner
+from ting.adapters.owner_logins import OwnerTokenMissingError
 from ting.adapters.plain_child_gates import (
     SchemaOnlyChildResultVerifier,
     UndeclaredReviewAttestor,
@@ -697,6 +698,10 @@ def create_app(
             content={"detail": f"{exc} — retry once Guild's instance registry is reachable"},
         )
 
+    @app.exception_handler(OwnerTokenMissingError)
+    async def owner_token_missing(request: Request, exc: OwnerTokenMissingError):
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
     app.state.settings = settings
     app.state.review_widgets = load_review_widgets(
         settings.review_widgets.module_manifest_files,
@@ -794,6 +799,10 @@ def create_app(
                     settings.guild_registry.base_url,
                     timeout=settings.guild_registry.timeout_seconds,
                     auth=_create_http_auth_adapter(settings.guild_registry.auth),
+                    owner_credentials=(
+                        None if settings.auth.allow_anonymous_dev else credential_store
+                    ),
+                    owner_credential_name=settings.guild_registry.owner_token_credential,
                 )
                 app.state.instance_registry = guild_registry_client
                 logger.info(
@@ -805,6 +814,7 @@ def create_app(
                     credential_store,
                     allow_unauthenticated=settings.auth.allow_anonymous_dev,
                     target_auth=_create_http_auth_adapter(settings.volundr.auth),
+                    owner_logins=guild_registry_client.owner_logins,
                 )
             volundr_factory = app.state.volundr_factory
 

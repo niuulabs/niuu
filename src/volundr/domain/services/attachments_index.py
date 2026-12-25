@@ -21,7 +21,8 @@ Pure: no I/O, no ``skuld`` imports — the same boundary as ``transcript_rebuild
 frames is folded page by page in bounded memory, and a refresh re-reads only the frames
 after the last settled turn. It relies on the rebuild's own rule: once an assistant
 ``conversation.turn`` row exists, raw frames BEFORE it are never reduced (the SDK rows
-are authoritative), so everything up to that row is final.
+are authoritative), so everything up to that row is final. A present-file card's row is
+not such a row: it is logged while the agent's turn is still open.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from niuu.domain.conversation_timeline import timeline
+from niuu.domain.presented_placement import is_present_file_turn
 from niuu.domain.transcript_rebuild import HISTORY_IMPORT_KIND, TURN_ROW_KIND, rebuild_turns
 
 if TYPE_CHECKING:
@@ -164,7 +166,13 @@ def _last_boundary(rows: list[SessionLogEntry]) -> int:
         if row.kind != TURN_ROW_KIND or not isinstance(row.payload, dict):
             continue
         turn = row.payload.get("turn")
-        if isinstance(turn, dict) and turn.get("role") == "assistant":
+        # A present-file card settles nothing: it is logged inside the agent's open turn,
+        # which the rebuild still reduces from the frames around it (LEX-2929).
+        if (
+            isinstance(turn, dict)
+            and turn.get("role") == "assistant"
+            and not is_present_file_turn(turn)
+        ):
             return index
     return -1
 

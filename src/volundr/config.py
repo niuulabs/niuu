@@ -17,6 +17,7 @@ import os
 import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import (
@@ -38,6 +39,7 @@ from niuu.config import (
     HttpAuthAdapterConfig,
     InstanceRegistryConfig,
     ProvenanceConfig,
+    SessionFileStreamConfig,
 )
 from niuu.config_models import (
     DatabaseConfig,
@@ -88,6 +90,11 @@ from volundr.domain.notifications import (
 )
 from volundr.domain.presented_files import PresentedFilesAccess, validate_public_base_url
 from volundr.domain.push import PushTokenKind
+from volundr.domain.voice_runner import (
+    allowed_mcp_tool_rules,
+    builtin_tool_rules,
+    workspace_mcp_config_file,
+)
 
 __all__ = ["GitHubInstance", "GitLabInstance"]
 
@@ -554,6 +561,15 @@ class MCPServerEntry(BaseModel):
     credential_key: str = Field(
         default="token", min_length=1, description="Field of `credential` that holds the token."
     )
+    workload_audience: str = Field(
+        default="",
+        description=(
+            "Instead of `credential`: the session signs in to `url` as itself, with its "
+            "workload identity exchanged for a token of this audience alone. The exchange's "
+            "`workload_identity.audiences` must list it. A session without a workload "
+            "identity does not start with this server."
+        ),
+    )
     default_tools_approval_mode: Literal["auto", "prompt", "writes", "approve"] | None = Field(
         default=None,
         description="Codex's approval mode for the server's tools; unset keeps the harness's own.",
@@ -583,6 +599,22 @@ class MCPServerEntry(BaseModel):
             "of them. A name the server does not list fails the server. Others ignore it."
         ),
     )
+    default: bool = Field(
+        default=False,
+        description=(
+            "Give this server to every session of this Forge, also one that does not ask for "
+            "it. Such a session starts without the server when it cannot be reached; one that "
+            "asks for it by name does not start. Not with `credential` or `host_tags`, which "
+            "would keep other sessions from starting."
+        ),
+    )
+    instructions: str = Field(
+        default="",
+        description=(
+            "When and how to use this server, added to the system prompt of every session "
+            "that has it."
+        ),
+    )
 
     @model_validator(mode="after")
     def _program_is_the_command(self) -> "MCPServerEntry":
@@ -606,6 +638,21 @@ class MCPServerEntry(BaseModel):
             raise ValueError(
                 f"mcp_servers entry {self.name!r}: credential is the token sent to a url; "
                 "set url or leave credential out"
+            )
+        if self.workload_audience and (not self.url or self.credential):
+            raise ValueError(
+                f"mcp_servers entry {self.name!r}: workload_audience is for a url, and takes "
+                "the place of credential"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _default_starts_every_session(self) -> "MCPServerEntry":
+        if self.default and (self.credential or self.host_tags or self.program):
+            raise ValueError(
+                f"mcp_servers entry {self.name!r}: default gives the server to every session, "
+                "and credential, host_tags or program would keep some of them from starting; "
+                "leave default out and ask for the server by name"
             )
         return self
 
@@ -1038,7 +1085,37 @@ class PushAlertsConfig(BaseModel):
     )
     rate_limit: NotificationRateLimit | None = Field(
         default_factory=lambda: NotificationRateLimit(max_count=30, window_seconds=3600),
-        description="At most max_count alerts per owner in any window_seconds; null disables.",
+        description=(
+            "At most max_count alerts per owner in any window_seconds, a passive one "
+            "weighing rate_passive_weight; an alert over it is downgraded to silent "
+            "(in the feed, no alert) and counted. null disables."
+        ),
+    )
+    rate_passive_weight: float = Field(
+        default=0.5,
+        gt=0,
+        le=1,
+        description="What a passive alert weighs against rate_limit (an alert weighs 1).",
+    )
+    stream_cap: NotificationRateLimit | None = Field(
+        default_factory=lambda: NotificationRateLimit(max_count=1, window_seconds=1800),
+        description=(
+            "At most max_count sounding alerts per sender-named stream (and owner) in any "
+            "window_seconds; the extras go passive. Critical severity and notifications "
+            "without a named stream are not capped. null disables."
+        ),
+    )
+    speak_hold_seconds: float = Field(
+        default=20.0,
+        ge=0,
+        description=(
+            "An alert whose speak priority is now waits this long after its creation for "
+            "the voice client's spoken report (PUT /notifications/{id}/spoken): spoken, "
+            "it goes out passive; no report, it alerts as usual. Must be below "
+            "max_age_seconds. 0: no hold. Notifications without speak are never held. "
+            "When not set: 20, or half of max_age_seconds when that is 40 or less, so a "
+            "small max_age_seconds set before this knob existed still starts."
+        ),
     )
     quiet_hours: NotificationQuietHours | None = Field(
         default=None,
@@ -1058,7 +1135,39 @@ class PushAlertsConfig(BaseModel):
     )
     session_subtitle: bool = Field(
         default=True,
-        description="Show the session name as the alert's subtitle when the title lacks it.",
+        description=(
+            "Show who sent the alert as its subtitle when the title lacks it: the "
+            "registered agent's first alias (push.gateway.agent_directory), else the "
+            "ticket key in the session name (LEX-3048), else the session name."
+        ),
+    )
+    artifact_category: str = Field(
+        default="FORGE_ARTIFACT",
+        min_length=1,
+        description="The category (aps.category) of an alert that carries documents.",
+    )
+    artifact_deep_link_base: str = Field(
+        default="lexichat://artifact",
+        min_length=1,
+        description=(
+            "The app link a tap on an alert with documents opens; the notification id, "
+            "the primary attachment's index and its session are appended."
+        ),
+    )
+    passive_document_kinds: list[NotificationKind] = Field(
+        default_factory=lambda: [NotificationKind.INFO],
+        description=(
+            "Kinds alerted only when they carry documents, and then passively (no "
+            "sound) under delivery auto; without documents they stay in the feed."
+        ),
+    )
+    ticket_prefixes: list[str] = Field(
+        default_factory=lambda: ["LEX"],
+        description=(
+            "Ticket prefixes whose key in a session name (lex-3048-notify → LEX-3048) "
+            "names an alert's sender when no registered agent runs the session. Empty: "
+            "such a session is named by its session name."
+        ),
     )
     batch_size: int = Field(default=20, ge=1, description="Alerts claimed per round.")
     lease_seconds: float = Field(
@@ -1076,6 +1185,16 @@ class PushAlertsConfig(BaseModel):
     def _ordered_backoff(self) -> "PushAlertsConfig":
         if self.backoff_base_seconds > self.backoff_max_seconds:
             raise ValueError("alerts.backoff_base_seconds must not exceed backoff_max_seconds")
+        if "speak_hold_seconds" not in self.model_fields_set:
+            # LEX-3067 r2: the default must not refuse a config written before it.
+            default = type(self).model_fields["speak_hold_seconds"].default
+            self.speak_hold_seconds = min(default, self.max_age_seconds / 2)
+            return self
+        if self.speak_hold_seconds >= self.max_age_seconds:
+            raise ValueError(
+                "alerts.speak_hold_seconds must be below max_age_seconds: a held alert "
+                "must be decided before the stale cut-off"
+            )
         return self
 
 
@@ -1092,6 +1211,159 @@ class PushLiveActivityStartConfig(BaseModel):
     min_interval_seconds: float = Field(
         default=3600.0, gt=0, description="At most one start per token in this interval."
     )
+
+
+class PushStandbyConfig(BaseModel):
+    """LEX-3052: the StandBy slide show on the full-screen Live Activity.
+
+    One slide = one session message (a notification of an allowed session, its own
+    Markdown), under the session's agent name. The newest new message goes first;
+    with nothing new the show cycles the last ``cycle_slides``, then holds the last
+    slide (no pushes but the heartbeat). Each slide is one priority-5 Live Activity
+    update and dwells ``dwell_seconds``. Attention, decision and error items still go
+    out at once (``live_activity.priority``) and become the next slide.
+
+    Privacy is decided here, before anything leaves the server: nothing shows unless
+    its session's Forge project is in ``projects`` (empty by default); every string
+    is redacted (secrets, e-mail addresses, URL paths, long hex/base64 runs, home
+    directories).
+    """
+
+    enabled: bool = Field(
+        default=False,
+        description="Run the StandBy slide show (adds 'slide' to every Live Activity update).",
+    )
+    projects: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Forge project ids (not names: the feed carries only the id) whose sessions "
+            "may show. Empty: no session shows (the slide show only sends heartbeats)."
+        ),
+    )
+    kinds: list[NotificationKind] = Field(
+        default_factory=lambda: list(NotificationKind),
+        description="Notification kinds that become slides.",
+    )
+    sources: list[NotificationSource] = Field(
+        default_factory=lambda: [NotificationSource.AGENT],
+        description=(
+            "Notification sources that become slides. 'agent' = the session's own "
+            "messages; 'system' adds Forge's items (reply_ready replies, input requests)."
+        ),
+    )
+    exclude_words: list[str] = Field(
+        default_factory=lambda: ["private", "personal", "health", "family", "voice", "call"],
+        description=(
+            "A session never shows when one of these words is a word of its name, or of "
+            "its registered agent's id, names or role (case-insensitive; words are runs "
+            "of letters and digits, so 'call' hides 'call-notes', not 'recall'). 'voice' "
+            "and 'call' keep voice transcripts off StandBy."
+        ),
+    )
+    exclude_session_patterns: list[str] = Field(
+        default_factory=lambda: ["*voice-runner*", "*voice-call*"],
+        description="Session-name glob patterns (case-insensitive) that never show.",
+    )
+    exclude_agents: list[str] = Field(
+        default_factory=list, description="Registered agent ids (handles) that never show."
+    )
+    agent_directory: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "The agent registry, as a dynamic adapter: 'adapter' (a fully qualified "
+            "volundr.domain.push_ports.AgentDirectory class) and its kwargs, e.g. "
+            "{adapter: volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory, "
+            "path: ~/.lexi/config/agents.json}. A session of a registered agent is titled "
+            "by the agent's name. Empty: every slide is titled by its session name. A "
+            "registry that cannot be built is fatal at startup; later changes that cannot "
+            "be read keep the last good registry (logged and counted in the status)."
+        ),
+    )
+    discreet: bool = Field(
+        default=False,
+        description="Slides say who and when, not what: no Markdown, no images.",
+    )
+    images: bool = Field(
+        default=True,
+        description=(
+            "Show a message's image (its StandBy rendition, attached to the message's "
+            "alert so the phone stores it). Needs alerts.enabled and public_api_url."
+        ),
+    )
+    dwell_seconds: float = Field(
+        default=30.0,
+        ge=10,
+        description=(
+            "How long each slide stays up (one push per slide). At least 10 s: each "
+            "slide is a push, and Apple throttles an activity updated more often."
+        ),
+    )
+    cycle_slides: int = Field(
+        default=12,
+        ge=1,
+        description=(
+            "With nothing new, the show cycles this many latest slides once, then holds. "
+            "Unshown messages beyond the newest this many are skipped (counted)."
+        ),
+    )
+    priority: Literal[1, 5] = Field(
+        default=5,
+        description=(
+            "apns-priority of a slide or heartbeat push: 5 (or 1), outside Apple's "
+            "priority-10 budget, which a slide every dwell would exhaust."
+        ),
+    )
+    heartbeat_seconds: float = Field(
+        default=600.0,
+        gt=0,
+        description=(
+            "With no Live Activity push for this long, a heartbeat update (same content) "
+            "advances the stale date, so an outage shows as 'not updated' on the phone."
+        ),
+    )
+    stale_seconds: int = Field(
+        default=1200,
+        ge=1,
+        description="stale-date of a push while the show runs: now plus this many seconds.",
+    )
+    resume_title: str = Field(
+        default="StandBy slideshow resumed",
+        min_length=1,
+        description=(
+            "Title of the quiet alert a push-to-start carries when the show restarts the "
+            "activity iOS ended (live_activity.start must be enabled)."
+        ),
+    )
+    thumbnail_link_margin_seconds: float = Field(
+        default=120.0,
+        ge=30,
+        le=240,
+        description=(
+            "LEX-3052 r2: a node's signed thumbnail link rides an alert only with at least "
+            "this many seconds of life left (APNs latency plus the phone's fetch); with "
+            "less, the slide stays text, logged and counted in standby_links_too_old. At "
+            "most 240, so a link of the shortest notifications.images.standby_link_ttl_seconds "
+            "(300) still has a window."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _no_empty_words(self) -> "PushStandbyConfig":
+        if any(not word.strip() for word in self.exclude_words):
+            raise ValueError("standby.exclude_words must not contain empty words")
+        if self.heartbeat_seconds >= self.stale_seconds:
+            raise ValueError(
+                "standby.heartbeat_seconds must be shorter than standby.stale_seconds, or "
+                "the card goes stale between heartbeats"
+            )
+        directory = self.agent_directory
+        if directory and not (
+            isinstance(directory.get("adapter"), str) and directory["adapter"].strip()
+        ):
+            raise ValueError(
+                "standby.agent_directory needs 'adapter' (a fully qualified class path)"
+            )
+        return self
 
 
 class PushLiveActivityConfig(BaseModel):
@@ -1114,6 +1386,7 @@ class PushLiveActivityConfig(BaseModel):
         ),
     )
     start: PushLiveActivityStartConfig = Field(default_factory=PushLiveActivityStartConfig)
+    standby: PushStandbyConfig = Field(default_factory=PushStandbyConfig)
 
 
 class PushWidgetsConfig(BaseModel):
@@ -1299,6 +1572,20 @@ class PushGatewayConfig(BaseModel):
         default="",
         description="This server's display name, shown on a Live Activity it pushed.",
     )
+    agent_directory: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "The agent registry, as a dynamic adapter: 'adapter' (a fully qualified "
+            "volundr.domain.push_ports.AgentDirectory class) and its kwargs, e.g. "
+            "{adapter: volundr.adapters.outbound.json_agent_directory.JsonAgentDirectory, "
+            "path: ~/.lexi/config/agents.json}. An alert from a registered agent's "
+            "session names the agent (its first alias), and so does its StandBy slide. "
+            "Empty: live_activity.standby.agent_directory is used when the show is on, "
+            "else alerts name the session's ticket or the session. Setting both to "
+            "different registries is refused. A registry that cannot be built is fatal "
+            "at startup."
+        ),
+    )
     alerts: PushAlertsConfig = Field(default_factory=PushAlertsConfig)
     live_activity: PushLiveActivityConfig = Field(default_factory=PushLiveActivityConfig)
     widgets: PushWidgetsConfig = Field(default_factory=PushWidgetsConfig)
@@ -1326,6 +1613,34 @@ class PushGatewayConfig(BaseModel):
             raise ValueError(
                 "push.gateway.reader_auth takes adapter and kwargs only, not "
                 + ", ".join(sorted(unknown))
+            )
+        standby = self.live_activity.standby
+        if self.enabled and standby.enabled and not self.live_activity.enabled:
+            raise ValueError(
+                "push.gateway.live_activity.standby.enabled needs "
+                "push.gateway.live_activity.enabled (each slide is a Live Activity update)"
+            )
+        if self.enabled and standby.enabled and standby.images and not standby.discreet:
+            # LEX-3052: the thumbnail rides the message's alert, fetched from this origin.
+            if not self.alerts.enabled or not self.public_api_url.strip():
+                raise ValueError(
+                    "push.gateway.live_activity.standby.images needs push.gateway.alerts."
+                    "enabled and push.gateway.public_api_url (the phone stores a slide's "
+                    "image from the message's alert); set standby.images: false to show "
+                    "text only"
+                )
+        directory = self.agent_directory
+        if directory and not (
+            isinstance(directory.get("adapter"), str) and directory["adapter"].strip()
+        ):
+            raise ValueError(
+                "push.gateway.agent_directory needs 'adapter' (a fully qualified class path)"
+            )
+        if directory and standby.agent_directory and directory != standby.agent_directory:
+            raise ValueError(
+                "push.gateway.agent_directory and push.gateway.live_activity.standby."
+                "agent_directory name different registries: keep one (alerts and slides "
+                "must name the same agents)"
             )
         return self
 
@@ -1598,6 +1913,63 @@ class NotificationImagesConfig(BaseModel):
     thumbnail_jpeg_quality: int = Field(
         default=85, ge=1, le=95, description="JPEG quality for opaque thumbnails."
     )
+    standby_max_side: int = Field(
+        default=600,
+        ge=1,
+        description=(
+            "LEX-3052: longest side, in pixels, of the StandBy slide's PNG rendition "
+            "(?variant=standby), rendered on request from the stored original. The phone "
+            "keeps it in its app group and draws it on a ~678x466 pt StandBy canvas."
+        ),
+    )
+    standby_max_bytes: int = Field(
+        default=100_000,
+        ge=1,
+        description=(
+            "LEX-3052: the most bytes a StandBy rendition may have; the phone's "
+            "notification service stores it within its memory limit. Over it, the PNG is "
+            "reduced to a 256-colour palette; still over, the request fails (422)."
+        ),
+    )
+    standby_links: bool = Field(
+        default=False,
+        description=(
+            "LEX-3052: serve a signed, expiring standby_url with every stored image in "
+            "the feed, fetchable without a credential (the phone's notification service "
+            "stores a StandBy slide's thumbnail from it). Turn it on on every node whose "
+            "images should show on StandBy; off, they show as text slides."
+        ),
+    )
+    standby_link_key_file: str = Field(
+        default="~/.niuu/forge-standby-image-link.key",
+        min_length=1,
+        description=(
+            "LEX-3052: this node's HMAC key for the signed StandBy image links its feed "
+            "serves (the phone fetches the thumbnail without a credential). Generated "
+            "once with mode 0600 and never overwritten; every replica of one node must "
+            "share it."
+        ),
+    )
+    standby_link_ttl_seconds: int = Field(
+        default=900,
+        ge=300,
+        le=900,
+        description=(
+            "LEX-3052: how long a signed StandBy image link stays valid, from the feed "
+            "read that made it; the phone fetches it when the alert arrives. At least "
+            "300, above the gateway's standby.thumbnail_link_margin_seconds (at most 240)."
+        ),
+    )
+    standby_cache_entries: int = Field(
+        default=32,
+        ge=0,
+        description=(
+            "LEX-3052 r2: how many StandBy renditions (about 50 KB each) this node keeps "
+            "in memory, newest used first, so a signed link fetched again is not "
+            "rendered from the original again; 0 renders every fetch. A rendition left "
+            "out is only rendered again, never refused."
+        ),
+    )
     cache_max_age_seconds: int = Field(
         default=31_536_000,
         ge=0,
@@ -1612,6 +1984,461 @@ class NotificationImagesConfig(BaseModel):
         if self.fetch_timeout_seconds >= self.lease_seconds:
             raise ValueError("images.fetch_timeout_seconds must be shorter than lease_seconds")
         return self
+
+
+#: The renderer Forge uses unless ``notifications.attachments.thumbnails.adapter`` names
+#: another ``AttachmentThumbnailRenderer``.
+DEFAULT_THUMBNAIL_RENDERER = (
+    "volundr.adapters.outbound.subprocess_thumbnails.SubprocessThumbnailRenderer"
+)
+
+#: The default renderer's own kwargs; keys set in ``kwargs`` replace these one by one.
+DEFAULT_THUMBNAIL_RENDERER_KWARGS: dict[str, Any] = {
+    # Its HOME (font caches) and a fresh subdirectory per render (Chromium profile,
+    # output), removed afterwards. Must be writable: the Helm chart puts it on /tmp.
+    "work_dir": "~/.niuu/notification-thumbnails",
+    # Deadline for the one warm-up render at start, which builds the font caches
+    # (the first build takes over a second).
+    "warm_up_timeout_seconds": 30.0,
+    # Chromium for HTML and Markdown. Empty: the newest Playwright
+    # chromium-headless-shell under ~/.cache/ms-playwright, else a system Chromium;
+    # none found -> those thumbnails settle failed with the remedy. A path that does
+    # not exist is fatal at start.
+    "chromium_path": "",
+    # Keep Chromium's own sandbox; off only where it cannot start.
+    "chromium_sandbox": True,
+    # pdftoppm (poppler-utils) for PDF. Empty: the one on PATH.
+    "pdftoppm_path": "",
+    # RLIMIT_AS of an image or PDF render (Pillow and pdftoppm): a 64 Mpx RGBA image
+    # and its scaled copy, with room for the interpreter.
+    "memory_limit_bytes": 2 * 1024 * 1024 * 1024,
+    # The most pixels decoded for one image: a 48 Mpx phone photo fits; more is
+    # refused as a decompression bomb (failed, too_many_pixels).
+    "max_image_pixels": 64_000_000,
+    # Refused page requests listed in the log per render (all are counted), each
+    # cut to max_reported_url_chars (marked).
+    "max_reported_blocked_urls": 10,
+    "max_reported_url_chars": 200,
+}
+
+
+class NotificationThumbnailsConfig(BaseModel):
+    """Attachment thumbnails (posters) rendered at send time (LEX-3062, design §4).
+
+    After a notification is recorded, a background worker renders a thumbnail for
+    each image, PDF, HTML or Markdown attachment (other kinds get none: the app draws
+    a type glyph), stores it next to the attachment and serves it at
+    ``/notifications/{id}/attachments/{i}/thumb``. The send never waits for it.
+
+    The renderer is a dynamic adapter (``adapter`` + ``kwargs``). It is given the
+    fields below that shape a thumbnail (``timeout_seconds`` = render_timeout_seconds,
+    ``startup_timeout_seconds``, ``max_edge``, ``max_bytes``, the JPEG qualities and
+    the viewport) plus ``kwargs``. The default renders each thumbnail in its own
+    process group and kills it when a deadline passes; HTML and Markdown render in
+    headless Chromium with JavaScript off and every request but the document refused.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            "Render attachment thumbnails. Off: new attachments are recorded with "
+            "thumb_state none (thumb_url null, …/thumb 404), renders left pending are "
+            "settled none at start, and thumbnails already rendered stay served."
+        ),
+    )
+    adapter: str = Field(
+        default=DEFAULT_THUMBNAIL_RENDERER,
+        description="Fully-qualified AttachmentThumbnailRenderer class path.",
+    )
+    kwargs: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "The renderer's own constructor kwargs; another adapter gets exactly these. "
+            "For the default renderer, keys set here replace its defaults one by one "
+            "(work_dir, warm_up_timeout_seconds, "
+            "chromium_path, chromium_sandbox, pdftoppm_path, memory_limit_bytes, "
+            "max_image_pixels, max_reported_blocked_urls, max_reported_url_chars)."
+        ),
+    )
+    render_timeout_seconds: float = Field(
+        default=1.0,
+        gt=0,
+        description=(
+            "Hard deadline for one render, counted from the request once the renderer "
+            "has started (design §4: about a second keeps posters current with the "
+            "notification). Past it the render's processes are killed; the thumbnail is "
+            "tried again while attempts are left, else settles failed (timed_out)."
+        ),
+    )
+    startup_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description=(
+            "Hard deadline for the renderer process to load before a render (the "
+            "interpreter and imports; in a compiled binary also unpacking and the CLI), "
+            "kept out of render_timeout_seconds. Past it the process is killed and the "
+            "render counts as timed out."
+        ),
+    )
+    max_attempts: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Claims of one render before it settles failed: a timed-out render is tried "
+            "again at once while attempts are left; one that hits an unexpected error is "
+            "re-claimed after its lease; claimed once more than this, it settles failed "
+            "(attempts_exhausted, counted)."
+        ),
+    )
+    max_concurrent_renders: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Renders at once, and so renders claimed at once (a render is claimed only "
+            "when a slot is free). Each HTML or Markdown render is a Chromium; bounded so "
+            "a burst of attachments cannot take over the host's CPUs."
+        ),
+    )
+    poll_interval_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "How often the worker looks for pending thumbnails when nothing woke it "
+            "(a send wakes it at once; the poll picks up work left by a restart)."
+        ),
+    )
+    lease_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            "How long a claimed render is held before another worker may take it over "
+            "(after a crash). Must exceed startup_timeout_seconds + "
+            "render_timeout_seconds, the longest one render can take."
+        ),
+    )
+    max_edge: int = Field(
+        default=1024,
+        ge=64,
+        description="Longest side of a thumbnail, in pixels (images, PDF page 1 and pages).",
+    )
+    max_bytes: int = Field(
+        default=512 * 1024,
+        ge=1024,
+        description=(
+            "Largest stored thumbnail: what the iOS notification service extension can "
+            "download quickly within its memory limit (design §4). A render that cannot "
+            "fit even at min_jpeg_quality settles none and is logged at error and counted "
+            "(too_large)."
+        ),
+    )
+    jpeg_quality: int = Field(default=85, ge=1, le=95, description="First JPEG quality tried.")
+    min_jpeg_quality: int = Field(
+        default=40,
+        ge=1,
+        le=95,
+        description="Lowest JPEG quality tried before giving up; always tried last.",
+    )
+    jpeg_quality_step: int = Field(
+        default=10, ge=1, description="How much the JPEG quality drops between tries."
+    )
+    viewport_width: int = Field(
+        default=1024, ge=64, description="Width of the HTML/Markdown page screenshot."
+    )
+    viewport_height: int = Field(
+        default=1366,
+        ge=64,
+        description="Height of the HTML/Markdown screenshot: the top of the page is the poster.",
+    )
+    max_error_chars: int = Field(
+        default=1000, ge=1, description="Longest stored thumb_error (the reason readers see)."
+    )
+
+    @model_validator(mode="after")
+    def _check(self):
+        budget = self.startup_timeout_seconds + self.render_timeout_seconds
+        if self.lease_seconds <= budget:
+            raise ValueError(
+                "notifications.attachments.thumbnails.lease_seconds must exceed "
+                f"startup_timeout_seconds + render_timeout_seconds ({budget:g}), the "
+                "longest one render can take"
+            )
+        if self.min_jpeg_quality > self.jpeg_quality:
+            raise ValueError(
+                "notifications.attachments.thumbnails.min_jpeg_quality must not exceed jpeg_quality"
+            )
+        if self.adapter == DEFAULT_THUMBNAIL_RENDERER:
+            self.kwargs = {**DEFAULT_THUMBNAIL_RENDERER_KWARGS, **self.kwargs}
+        return self
+
+
+class NotificationImageBackfillConfig(BaseModel):
+    """Legacy notification images as attachments (LEX-3065, rich notifications S9).
+
+    Every ``forge_notification_images`` row whose notification has no attachments
+    (images sent before attachments existed, and ``image: {url}`` sends, which S1
+    does not map) becomes that notification's ``attachments[0]`` (primary image):
+    its stored bytes are kept and pinned in the presented-file store like any
+    attachment, and its thumbnail is queued for the attachment renderer. A failed
+    image becomes a ``missing`` attachment with its error. The legacy table is
+    read only and kept.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            "Map legacy notification images to attachments at start and every "
+            "interval_seconds. Needs notifications.attachments.enabled and the "
+            "presented-file store; off: old image notifications keep only `image`."
+        ),
+    )
+    interval_seconds: float = Field(
+        default=600.0,
+        gt=0,
+        description=(
+            "How often the mapping runs after the first pass at start. It picks up url "
+            "images settled since, so this is how long one may show without its "
+            "attachment."
+        ),
+    )
+    batch_size: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            "Image rows read per query. Bounded by memory: each row carries its image "
+            "bytes (at most notifications.images.max_bytes). A pass reads pages until "
+            "none is left, so it never caps how many are mapped."
+        ),
+    )
+    max_row_failures: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "Passes in a row one image row may fail (any error but a full store) before "
+            "it is parked: later passes skip it and /health lists it under "
+            "notification_image_backfill.parked, until Forge restarts. Each failure is "
+            "logged at error with the notification id; other rows are never held up. "
+            "Bounded by what a retry can change: a row that failed this often is "
+            "failing for a reason a pass will not fix."
+        ),
+    )
+    adapter: str = Field(
+        default=(
+            "volundr.adapters.outbound.postgres_notifications.PostgresLegacyImageBackfillRepository"
+        ),
+        min_length=1,
+        description=(
+            "Class path of the LegacyImageBackfillRepository: reads the legacy image "
+            "rows and records their attachments. Constructed with pool= and kwargs."
+        ),
+    )
+    kwargs: dict[str, Any] = Field(
+        default_factory=dict, description="Extra constructor arguments for adapter."
+    )
+
+
+class NotificationAttachmentsConfig(BaseModel):
+    """Documents attached to notifications (``attachments`` on notify / submit, LEX-3057).
+
+    Forge keeps every attached file in the durable presented-file store, pinned so it
+    outlives its session, and serves it at ``/notifications/{id}/attachments/{i}``.
+    Needs ``presented_files.enabled``: without the store a send that carries
+    attachments is refused with that remedy (old-shape sends are unaffected).
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            "Accept attachments, details, sensitivity, delivery, stream and supersedes. "
+            "Off: those fields are accepted and ignored, and the feed carries none of them."
+        ),
+    )
+    fetch_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            "Deadline for copying all the url attachments of one send, every hop and "
+            "byte included (bounded by 100 MiB over the slowest link expected); a timeout "
+            "fails the send with nothing kept. The Guild facade's "
+            "guild_notification_attachment_timeout_seconds and the broker's "
+            "forge_mcp.attachments_timeout_s must exceed it."
+        ),
+    )
+    max_redirects: int = Field(
+        default=3, ge=0, description="Redirects followed for a url attachment (each checked)."
+    )
+    allow_private_networks: bool = Field(
+        default=False,
+        description=(
+            "Let url attachments resolve to private, loopback, link-local or shared "
+            "addresses. Off: only public https hosts are fetched."
+        ),
+    )
+    session_staging_bytes_per_hour: int = Field(
+        default=500 * 1024 * 1024,
+        gt=0,
+        description=(
+            "Bytes one session may stage as attachments in any hour (files attached plus "
+            "url copies). Bounds how fast one session can fill the host-wide "
+            "presented_files.max_total_bytes; five full 100 MiB notifications an hour fit. "
+            "A send over it is refused with 429 attachment_rate_limited and counted."
+        ),
+    )
+    unreferenced_grace_seconds: float = Field(
+        default=86400.0,
+        ge=3600.0,
+        description=(
+            "How long a staged attachment may wait for its notification. A pin or url "
+            "copy no notification references after this long is freed by the sweep "
+            "(the send failed or never came); referenced files are never freed. Bounded "
+            "below by the longest a session's log may wait to be projected, so it may "
+            "not be under an hour (a broker's turn can wait that long behind a Forge "
+            "restart)."
+        ),
+    )
+    sweep_interval_seconds: float = Field(
+        default=3600.0,
+        gt=0,
+        description="How often the sweep for unreferenced staged attachments runs.",
+    )
+    thumbnails: NotificationThumbnailsConfig = Field(
+        default_factory=NotificationThumbnailsConfig,
+        description="Thumbnails (posters) of attachments, rendered at send time (LEX-3062).",
+    )
+    image_backfill: NotificationImageBackfillConfig = Field(
+        default_factory=NotificationImageBackfillConfig,
+        description="Legacy notification images mapped to attachments (LEX-3065).",
+    )
+
+
+class NotificationStorageWatchConfig(BaseModel):
+    """The storage watch over the presented-file store (LEX-3065, design §4).
+
+    Once a day Forge measures the store against ``presented_files.max_total_bytes``.
+    At ``threshold_percent`` it sends ``owner_id`` one ``info`` notice per crossing
+    (it re-arms once usage drops below the threshold). A full store, measured or a
+    file refused with 507, sends one ``error`` notice a day at most. Nothing is ever
+    evicted or deleted: freeing space is the owner's call. The watch's state is kept
+    in Postgres (``forge_storage_watch``), so a restart sends nothing twice.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Watch the store (needs presented_files.enabled; off: no notices).",
+    )
+    owner_id: str = Field(
+        default="dev-user",
+        min_length=1,
+        description=(
+            "Who receives the notices: the owner whose feed they land in (dev-user is "
+            "the mini-mode owner). Set it on a multi-user Forge."
+        ),
+    )
+    tenant_id: str | None = Field(
+        default=None, description="Tenant of the notices (null: none, as in mini mode)."
+    )
+    run_hour_utc: int = Field(
+        default=7,
+        ge=0,
+        le=23,
+        description=(
+            "Hour (UTC) of the daily measurement. A Forge that was down then measures at "
+            "start instead."
+        ),
+    )
+    threshold_percent: float = Field(
+        default=80.0,
+        gt=0,
+        lt=100,
+        description="Usage (percent of the quota) that sends the info notice.",
+    )
+    retry_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            "When a run fails (database or store unreadable; logged at error and "
+            "counted), how long until it is tried again."
+        ),
+    )
+    adapter: str = Field(
+        default="volundr.adapters.outbound.postgres_storage_watch.PostgresStorageWatchStateRepository",
+        min_length=1,
+        description=(
+            "Class path of the StorageWatchStateRepository that keeps the watch's state "
+            "across restarts. Constructed with pool= and kwargs."
+        ),
+    )
+    kwargs: dict[str, Any] = Field(
+        default_factory=dict, description="Extra constructor arguments for adapter."
+    )
+
+
+class MessageLogConfig(BaseModel):
+    """One entry per message sent to a session through Forge, and what became of it (P-35).
+
+    A message goes out even when its entry cannot be written. Each such gap is a line in the
+    journal and counted under ``message_log`` in ``/health``.
+    """
+
+    enabled: bool = Field(default=False)
+    write_timeout_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=2.0,
+        description=(
+            "Longest a message waits for its entry, and an answer for its outcome, waiting "
+            "for a connection included. After that the message goes out without an entry."
+        ),
+    )
+    max_parallel_writes: int = Field(
+        default=4,
+        gt=0,
+        le=4,
+        description=(
+            "Database connections the log may hold at once. With one more for reading they "
+            "may be half of database.max_pool_size: sending needs the rest while a table is "
+            "locked."
+        ),
+    )
+    pause_seconds: float = Field(
+        default=60.0,
+        ge=60.0,
+        description=(
+            "After a write ran into write_timeout_seconds, messages go out without an entry "
+            "for this long instead of each waiting; every one is reported as a gap."
+        ),
+    )
+    reader_devices: list[Annotated[str, Field(pattern=r"^[1-9]\d{0,15}:[A-Za-z0-9]{8,64}$")]] = (
+        Field(
+            default_factory=list,
+            description=(
+                "The owner's devices that may read the log at /api/v1/forge/message-log, each as "
+                "<Tailscale user id>:<stable node id>. Without any there is no such page."
+            ),
+        )
+    )
+    reader_time_zone: str = Field(default="UTC", description="In which the page shows times.")
+    page_entries: int = Field(default=50, gt=0, description="Entries on a page; then 'older'.")
+    read_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description="Longest a search takes. After that the page names the days it has searched.",
+    )
+    tailscale_socket: str = Field(
+        default="/var/run/tailscale/tailscaled.sock",
+        description="The local Tailscale daemon, which says whose device is calling.",
+    )
+    tailscale_timeout_seconds: float = Field(
+        default=1.0, gt=0, description="No answer from it by then: nobody may read."
+    )
+
+    @field_validator("reader_time_zone")
+    @classmethod
+    def _time_zone_exists(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError(f"message_log.reader_time_zone: no time zone {value!r}") from exc
+        return value
 
 
 class PresentedFilesConfig(BaseModel):
@@ -1721,6 +2548,21 @@ class PresentedFilesConfig(BaseModel):
         return self
 
 
+class NotificationSpeakConfig(BaseModel):
+    """Spoken reports from voice clients (LEX-3067, ``PUT /notifications/{id}/spoken``)."""
+
+    spoken_max_skew_seconds: float = Field(
+        default=60.0,
+        ge=0,
+        description=(
+            "A reported spoken_at must lie between the notification's creation and now, "
+            "give or take this many seconds (clock skew between the voice client's host "
+            "and Forge's). Outside it the report is refused with 422; a report without "
+            "spoken_at uses the time it arrives."
+        ),
+    )
+
+
 class NotificationsConfig(BaseModel):
     """Forge session notifications: the feed, the projection and external delivery.
 
@@ -1767,6 +2609,17 @@ class NotificationsConfig(BaseModel):
     )
     dispatcher: NotificationDispatcherConfig = Field(default_factory=NotificationDispatcherConfig)
     images: NotificationImagesConfig = Field(default_factory=NotificationImagesConfig)
+    attachments: NotificationAttachmentsConfig = Field(
+        default_factory=NotificationAttachmentsConfig
+    )
+    speak: NotificationSpeakConfig = Field(
+        default_factory=NotificationSpeakConfig,
+        description="Spoken reports from voice clients (LEX-3067).",
+    )
+    storage_watch: NotificationStorageWatchConfig = Field(
+        default_factory=NotificationStorageWatchConfig,
+        description="Daily watch of the presented-file store against its quota (LEX-3065).",
+    )
     sinks: list[dict[str, Any]] = Field(
         default_factory=list,
         description=(
@@ -2025,6 +2878,115 @@ class ToolResultPreviewConfig(BaseModel):
             raise ValueError(
                 "tool_result_preview needs min_edge <= default_edge <= max_edge "
                 f"(got {self.min_edge}, {self.default_edge}, {self.max_edge})"
+            )
+        return self
+
+
+class VoiceRunnerLaunchConfig(BaseModel):
+    """The ``voiceRunner`` launch spec (LEX-3002): Claude on the stream-json
+    transport, limited to its MCP servers; read-only unless ``full_tools`` is on
+    (LEX-3029).
+
+    A session asks for it with ``workload_config.launch_spec: voiceRunner``; see
+    ``volundr.domain.voice_runner``. The request may override
+    ``allowed_mcp_tools`` and ``mcp_config_file``; the rest is set here.
+    """
+
+    transport_adapter: str = Field(
+        default="skuld.transports.persistent_subprocess.PersistentSubprocessTransport",
+        description="The broker transport a voiceRunner session runs on.",
+    )
+    allowed_mcp_tools: list[str] = Field(
+        default_factory=lambda: ["mcp__lexi_runner__*", "mcp__forge__send_message"],
+        description="Claude --allowedTools rules: the only tools the runner may call.",
+    )
+    mcp_config_file: str = Field(
+        default="lexi-runner.mcp.json",
+        description=(
+            "Claude MCP config file in the session workspace holding the runner's own "
+            "MCP server(s); Forge's MCP is added to it. A missing file fails the start."
+        ),
+    )
+    setting_sources: str = Field(
+        default="project,local",
+        description="Claude --setting-sources: drops the user CLAUDE.md, hooks and MCP config.",
+    )
+    fallback_model: str = Field(
+        default="claude-sonnet-5-5",
+        description="Claude --fallback-model when the session model is overloaded.",
+    )
+    replay_user_messages: bool = Field(
+        default=True,
+        description=(
+            "Claude --replay-user-messages: the echo of each message is the turn-start "
+            "signal (user_consumed with the message's request_id)."
+        ),
+    )
+    reasoning_effort: str = Field(
+        default="medium",
+        description="Claude --effort when the request gives no reasoningEffort.",
+    )
+    forge_mcp_grants: list[ForgeMcpGrant] = Field(
+        default_factory=lambda: [ForgeMcpGrant.MESSAGE],
+        description="Forge MCP grants a voiceRunner session's credential carries.",
+    )
+    full_tools: bool = Field(
+        default=False,
+        description=(
+            "Give the runner Claude's built-in tools (LEX-3029): off runs it read-only "
+            "(--tools ''); on drops --tools '' and allows builtin_tools as well as "
+            "allowed_mcp_tools. Strict MCP config, dontAsk and everything else stay."
+        ),
+    )
+    builtin_tools: list[str] = Field(
+        default_factory=lambda: [
+            # Claude Code 2.1.331's work tools; a name the CLI lacks is harmless.
+            "Bash",
+            "Read",
+            "Edit",
+            "Write",
+            "Glob",
+            "Grep",
+            "NotebookEdit",
+            "WebFetch",
+            "WebSearch",
+            "Task",
+            "Agent",
+            "TodoWrite",
+            "Skill",
+        ],
+        description=(
+            "Built-in tools a full_tools runner has: their names (a rule's '(...)' "
+            "suffix removed) become Claude --tools, so no other built-in exists, and the "
+            "rules join allowed_mcp_tools in --allowedTools under dontAsk. Background "
+            "tasks are off in the runner (CLAUDE_CODE_DISABLE_BACKGROUND_TASKS), so "
+            "Monitor/TaskStop are not listed. No mcp__ rules, no commas."
+        ),
+    )
+
+    @field_validator("mcp_config_file")
+    @classmethod
+    def _inside_workspace(cls, value: str) -> str:
+        return workspace_mcp_config_file(value)
+
+    @field_validator("allowed_mcp_tools")
+    @classmethod
+    def _tool_rules(cls, value: list[str]) -> list[str]:
+        return allowed_mcp_tool_rules(value)
+
+    @field_validator("builtin_tools")
+    @classmethod
+    def _builtin_rules(cls, value: list[str]) -> list[str]:
+        if not value:
+            return []  # allowed only with full_tools off; checked below
+        return builtin_tool_rules(value)
+
+    @model_validator(mode="after")
+    def _full_tools_has_builtins(self) -> "VoiceRunnerLaunchConfig":
+        if self.full_tools and not self.builtin_tools:
+            raise ValueError(
+                "voice_runner.full_tools needs voice_runner.builtin_tools (the built-in "
+                "tools the runner has); set it, or turn full_tools off"
             )
         return self
 
@@ -2760,6 +3722,41 @@ def _default_integration_definitions() -> list[IntegrationDefinitionConfig]:
             },
             # The grok CLI reads its session from ~/.grok/auth.json.
             file_mounts={"/home/skuld/.grok/auth.json": "auth.json"},
+        ),
+        IntegrationDefinitionConfig(
+            slug="grok-build-sdk",
+            name="Grok Build (API key)",
+            description=(
+                "A Grok Build API key for Grok Build (SDK) sessions. A user key from "
+                "grok.com/dashboard/api-keys bills that user's plan; a team service-account "
+                "key bills the team. Keep personal and work keys as separate credentials."
+            ),
+            integration_type="ai_provider",
+            model_vendor="grok-build",
+            icon="xai",
+            credential_schema={
+                "required": ["api_key"],
+                "properties": {"api_key": {"label": "API Key", "type": "password"}},
+            },
+            env_from_credentials={"SKULD__GROK_BUILD__API_KEY": "api_key"},
+        ),
+        IntegrationDefinitionConfig(
+            slug="antigravity-host",
+            name="Google Antigravity (host sign-in)",
+            description=(
+                "Your Google account, signed in to the Antigravity CLI on the host that runs "
+                "the session. Give the agy home that holds the login (sign in once with "
+                "HOME=<that folder> agy); no token is stored in Forge. A personal login takes "
+                "messages typed by a person only."
+            ),
+            integration_type="ai_provider",
+            model_vendor="google",
+            icon="google",
+            credential_schema={
+                "required": ["agy_home"],
+                "properties": {"agy_home": {"label": "agy home on the host", "type": "string"}},
+            },
+            env_from_credentials={"SKULD__AGY__HOME": "agy_home"},
         ),
         IntegrationDefinitionConfig(
             slug="deepseek",
@@ -3865,6 +4862,18 @@ class Settings(BaseSettings):
         gt=0,
         description="Delay before retrying a disconnected host in the merged session stream.",
     )
+    guild_notification_attachment_timeout_seconds: float = Field(
+        default=90.0,
+        gt=0,
+        description=(
+            "How long the Guild facade waits for a node to stage a notification's "
+            "attachments (or record a submit that carries them), and for each read of an "
+            "attachment it streams back (LEX-3057). Must exceed "
+            "notifications.attachments.fetch_timeout_seconds, the node's deadline for "
+            "copying url attachments, or a slow but legal send reads as a timeout; and "
+            "stay below the broker's forge_mcp.attachments_timeout_s (120 by default)."
+        ),
+    )
     guild_session_owner_ttl_seconds: float = Field(
         default=3600.0,
         gt=0,
@@ -3923,7 +4932,35 @@ class Settings(BaseSettings):
         ),
     )
     conversation_recent_max_turns: int = Field(default=15, gt=0)
+    bookmark_list_scan_batch: int = Field(
+        default=200,
+        gt=0,
+        description=(
+            "Fewest bookmark rows read per query while a bookmark list skips sessions the "
+            "reader can no longer read (LEX-3516). It bounds the number of queries a page "
+            "costs, never the page: a page is always filled to its limit or the list's end."
+        ),
+    )
+    bookmark_excerpt_chars: int = Field(
+        default=280,
+        gt=0,
+        description=(
+            "Characters of a bookmarked message kept in its snapshot, for bookmark lists "
+            "that render without the transcript (LEX-3516). A longer message is cut and "
+            "marked `excerpt_truncated`; its full text stays in the transcript."
+        ),
+    )
     conversation_recent_max_bytes: int = Field(default=256 * 1024, ge=4096)
+    message_log: MessageLogConfig = Field(default_factory=MessageLogConfig)
+    message_broker_wait_seconds: float = Field(
+        default=8.0,
+        ge=0,
+        description=(
+            "How long a message to a session waits for a broker that is still starting (1 s at "
+            "the median, 5 s at most, measured Dec 2026) before it is refused as not delivered. "
+            "Stay well below the caller's timeouts (forge_mcp request timeout, 20 s)."
+        ),
+    )
     conversation_tail_initial_frames: int = Field(
         default=2000,
         gt=0,
@@ -4003,6 +5040,10 @@ class Settings(BaseSettings):
         le=65535,
         validation_alias=AliasChoices("server_port", "NIUU_SERVER_PORT"),
         description="Port of the shared Niuu host used by local session brokers.",
+    )
+    session_file_stream: SessionFileStreamConfig = Field(
+        default_factory=SessionFileStreamConfig,
+        description="Timeouts for session downloads, presented files and uploads relayed by Forge.",
     )
     tool_result_preview: ToolResultPreviewConfig = Field(
         default_factory=ToolResultPreviewConfig,
@@ -4092,6 +5133,7 @@ class Settings(BaseSettings):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     voice: SessionVoiceConfig = Field(default_factory=SessionVoiceConfig)
     mesh: MeshSettings = Field(default_factory=MeshSettings)
+    voice_runner: VoiceRunnerLaunchConfig = Field(default_factory=VoiceRunnerLaunchConfig)
     identity: IdentityConfig = Field(default_factory=IdentityConfig)
     authorization: AuthorizationConfig = Field(default_factory=AuthorizationConfig)
     auth_mode: str = Field(
@@ -4238,6 +5280,39 @@ class Settings(BaseSettings):
                 "or use public_access: tailnet, or leave public_base_url empty."
             )
         return self
+
+    @model_validator(mode="after")
+    def _message_log_leaves_connections(self) -> "Settings":
+        """Sending needs connections of the same pool while the log waits for a locked table."""
+        writers = self.message_log.max_parallel_writes if self.message_log.enabled else 0
+        readers = 1 if self.message_log.reader_devices else 0
+        if 2 * (writers + readers) <= self.database.max_pool_size:
+            return self
+        raise ValueError(
+            f"message_log can hold {writers + readers} connections (max_parallel_writes, and one "
+            "to read), which is more than half of database.max_pool_size "
+            f"({self.database.max_pool_size}): lower max_parallel_writes, raise the pool, or set "
+            "message_log.enabled: false and no reader_devices"
+        )
+
+    @model_validator(mode="after")
+    def _attachment_timeouts_line_up(self) -> "Settings":
+        """The facade must outwait the node's url-copy deadline (LEX-3057 r1).
+
+        Checked only when attachments are on: a Forge with the feature off copies no
+        url, so its timeouts must not stop it starting (LEX-3057 r2).
+        """
+        if not self.notifications.attachments.enabled:
+            return self
+        fetch = self.notifications.attachments.fetch_timeout_seconds
+        if self.guild_notification_attachment_timeout_seconds > fetch:
+            return self
+        raise ValueError(
+            "guild_notification_attachment_timeout_seconds "
+            f"({self.guild_notification_attachment_timeout_seconds:g}) must exceed "
+            f"notifications.attachments.fetch_timeout_seconds ({fetch:g}): the facade would "
+            "give up on a send the node is still copying"
+        )
 
     @model_validator(mode="after")
     def _merge_built_in_session_definitions(self) -> "Settings":

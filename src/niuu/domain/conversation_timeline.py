@@ -57,13 +57,14 @@ def _user_stamp(turn: dict) -> dict | None:
     return timeline(turn.get("metadata")) if turn.get("role") == "user" else None
 
 
-def _project_run(turns: list[dict], session_id: str) -> list[dict]:
-    boundaries = sorted(stamp["seq"] for t in turns if (stamp := _user_stamp(t)))
-    positioned: list[tuple[int, dict]] = []
-    for turn in turns:
+def _project_run(run: list[tuple[int, dict]], session_id: str) -> list[tuple[int, dict]]:
+    """Project one run of ``(stored index, turn)``; each output row keeps its source index."""
+    boundaries = sorted(stamp["seq"] for _, t in run if (stamp := _user_stamp(t)))
+    positioned: list[tuple[int, int, dict]] = []
+    for source, turn in run:
         user = _user_stamp(turn)
         if user is not None:
-            positioned.append((user["seq"], turn))
+            positioned.append((user["seq"], source, turn))
             continue
         parts = turn["parts"]
         calls = {
@@ -124,20 +125,37 @@ def _project_run(turns: list[dict], session_id: str) -> list[dict]:
             }
             if slot != last_slot:
                 fragment.pop("in_progress", None)
-            positioned.append((anchor["seq"], fragment))
-    return [turn for _, turn in sorted(positioned, key=lambda item: item[0])]
+            positioned.append((anchor["seq"], source, fragment))
+    return [(source, turn) for _, source, turn in sorted(positioned, key=lambda item: item[0])]
 
 
-def project_timeline(turns: list[dict], session_id: str) -> list[dict]:
+def project_timeline(turns: list[dict], session_id: str, *, place_cards: bool = True) -> list[dict]:
     """Stable row IDs across polling, completion and replay; never duplicate items.
 
     Do not cross an unknown/legacy row or split partially timed content. This is
     a derived read/cache projection; native content and the durable event ledger
     are never rewritten.
+
+    Present-file cards and the rows already cut around them (LEX-2929) do not divide a
+    run: they are taken out, the run is projected, and each goes back right after the
+    last row stored before it (so never above a human message it came after). Then,
+    unless ``place_cards`` is False (a caller that still repairs rows and projects
+    again), each card moves to where the agent presented it.
     """
-    result: list[dict] = []
-    run: list[dict] = []
-    for turn in turns:
+    # Imported here: the placement module builds on this one's stamps.
+    from niuu.domain.presented_placement import (
+        is_present_file_turn,
+        is_presented_fragment,
+        place_presented_files,
+    )
+
+    projected: list[tuple[int, dict]] = []
+    held: list[tuple[int, dict]] = []
+    run: list[tuple[int, dict]] = []
+    for source, turn in enumerate(turns):
+        if is_present_file_turn(turn) or is_presented_fragment(turn):
+            held.append((source, turn))
+            continue
         parts = turn.get("parts")
         eligible = _user_stamp(turn) is not None or (
             turn.get("role") == "assistant"
@@ -146,12 +164,32 @@ def project_timeline(turns: list[dict], session_id: str) -> list[dict]:
             and all(isinstance(p, dict) and timeline(p) is not None for p in parts)
         )
         if eligible:
-            run.append(turn)
+            run.append((source, turn))
             continue
-        result.extend(_project_run(run, session_id))
+        projected.extend(_project_run(run, session_id))
         run = []
+        projected.append((source, turn))
+    projected.extend(_project_run(run, session_id))
+    result = _restore_held(projected, held) if held else [turn for _, turn in projected]
+    return place_presented_files(result, session_id) if place_cards else result
+
+
+def _restore_held(projected: list[tuple[int, dict]], held: list[tuple[int, dict]]) -> list[dict]:
+    """Put each held row right after the last projected row stored before it."""
+    # after[p] = held rows that go after projected position p (-1: at the start).
+    after: dict[int, list[dict]] = {}
+    by_source = sorted(range(len(projected)), key=lambda position: projected[position][0])
+    latest = -1
+    cursor = 0
+    for source, turn in held:  # stored order
+        while cursor < len(by_source) and projected[by_source[cursor]][0] < source:
+            latest = max(latest, by_source[cursor])
+            cursor += 1
+        after.setdefault(latest, []).append(turn)
+    result = list(after.get(-1, ()))
+    for position, (_, turn) in enumerate(projected):
         result.append(turn)
-    result.extend(_project_run(run, session_id))
+        result.extend(after.get(position, ()))
     return result
 
 

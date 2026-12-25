@@ -879,3 +879,20 @@ async def test_the_delivery_listing_is_every_enabled_instance_whoever_sees_it() 
     listed = await service.list_for_delivery(kind=InstanceKind.VOLUNDR)
 
     assert [instance.id for instance in listed] == ["a-user", "b-tenant"]
+
+
+@pytest.mark.asyncio
+async def test_get_enabled_forge_needs_no_principal_and_only_finds_enabled_forges() -> None:
+    """LEX-3052 r1: the signed StandBy link route reaches its node with no principal."""
+    repo = InMemoryInstanceRepository(
+        [
+            _instance("forge", tenant_id="tenant-b"),
+            _instance("off", enabled=False),
+            _instance("ting", kind=InstanceKind.TING),
+        ]
+    )
+    service = InstanceService(repo, authorization=AllowAllAuthorizationAdapter())
+    assert (await service.get_enabled_forge("forge")).id == "forge"
+    assert await service.get_enabled_forge("off") is None
+    assert await service.get_enabled_forge("ting") is None
+    assert await service.get_enabled_forge("missing") is None

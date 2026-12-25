@@ -330,6 +330,11 @@ class LocalProcessPodManager(PodManager):
     #: Takes Skuld's ``mesh`` settings and hands them to every session (``mesh_settings``).
     carries_mesh_setting = True
 
+    @property
+    def carries_claude_stream(self) -> bool:
+        """The broker's ``claudeStream`` values reach it as ``SKULD__CLAUDE_STREAM``."""
+        return True
+
     def __init__(
         self,
         *,
@@ -1536,6 +1541,8 @@ class LocalProcessPodManager(PodManager):
                 "effortConfirmSettleSeconds": "effort_confirm_settle_s",
                 "museBin": "muse_bin",
                 "pi": "pi",
+                # Stream-json Claude settings (the voiceRunner launch spec, LEX-3002).
+                "claudeStream": "claude_stream",
             }.items():
                 value = broker.get(key, broker.get(field))
                 if value is not None:

@@ -11,8 +11,14 @@
   private network.
 
 Both paths refuse a response that is not an accepted image type or exceeds
-``MAX_IMAGE_BYTES`` (declared or streamed). Every refusal or transport failure
-raises :class:`NotificationImageError` with a reader-facing reason.
+``MAX_IMAGE_BYTES`` (declared or streamed).
+
+The same https path copies ``url`` attachments of a notification at send time
+(:meth:`HttpNotificationImageFetcher.fetch_document`, LEX-3057): any type, bounded by
+the caller's ``max_bytes``; Forge decides the type from the bytes afterwards.
+
+Every refusal or transport failure raises :class:`NotificationImageError` with a
+reader-facing reason.
 """
 
 from __future__ import annotations
@@ -28,10 +34,14 @@ import httpx
 
 from niuu.domain.notifications import MAX_IMAGE_BYTES, NOTIFICATION_IMAGE_MIME_TYPES
 from volundr.domain.models import Session
-from volundr.domain.notification_ports import NotificationImageFetcher
+from volundr.domain.notification_ports import (
+    NotificationAttachmentUrlFetcher,
+    NotificationImageFetcher,
+)
 from volundr.domain.notifications import (
     FetchedImage,
     NotificationImageError,
+    NotificationImageTooLargeError,
     PendingNotificationImage,
 )
 from volundr.domain.session_broker import (
@@ -71,7 +81,7 @@ def _is_public(address: str) -> bool:
     return ipaddress.ip_address(address.split("%", 1)[0]).is_global
 
 
-class HttpNotificationImageFetcher(NotificationImageFetcher):
+class HttpNotificationImageFetcher(NotificationImageFetcher, NotificationAttachmentUrlFetcher):
     """Fetches notification images over HTTP (see the module docstring)."""
 
     def __init__(
@@ -86,6 +96,7 @@ class HttpNotificationImageFetcher(NotificationImageFetcher):
         max_bytes: int = MAX_IMAGE_BYTES,
         resolver: HostResolver = resolve_host,
         transport: httpx.AsyncBaseTransport | None = None,
+        setting_prefix: str = "notifications.images",
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
@@ -100,6 +111,8 @@ class HttpNotificationImageFetcher(NotificationImageFetcher):
         self._max_bytes = max_bytes
         self._resolver = resolver
         self._transport = transport
+        # The config section these knobs come from, named in refusals.
+        self._setting_prefix = setting_prefix
 
     async def fetch(self, pending: PendingNotificationImage) -> FetchedImage:
         ref = pending.ref
@@ -107,9 +120,16 @@ class HttpNotificationImageFetcher(NotificationImageFetcher):
             return await self._fetch_presented(pending.session_id, ref.file_id)
         return await self._fetch_url(str(ref.url))
 
-    def _client(self, *, follow_redirects: bool) -> httpx.AsyncClient:
+    async def fetch_document(self, url: str, *, max_bytes: int) -> FetchedImage:
+        """Copy an attachment URL: any type, at most ``max_bytes`` (LEX-3057)."""
+        return await self._fetch_url(url, accept_any=True, max_bytes=max_bytes, what="file")
+
+    def _client(self, *, follow_redirects: bool, trust_env: bool = True) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            timeout=self._timeout, follow_redirects=follow_redirects, transport=self._transport
+            timeout=self._timeout,
+            follow_redirects=follow_redirects,
+            transport=self._transport,
+            trust_env=trust_env,
         )
 
     # -- file_id: the session broker ------------------------------------------
@@ -154,69 +174,119 @@ class HttpNotificationImageFetcher(NotificationImageFetcher):
 
     # -- url: public https ----------------------------------------------------
 
-    async def _fetch_url(self, url: str) -> FetchedImage:
+    async def _fetch_url(
+        self,
+        url: str,
+        *,
+        accept_any: bool = False,
+        max_bytes: int | None = None,
+        what: str = "image",
+    ) -> FetchedImage:
+        """GET a public https URL. ``fetch_timeout_seconds`` bounds the whole fetch
+        (every hop and the whole body), not each read; no proxy from the environment
+        is used, so the address checked is the one connected to."""
+        try:
+            async with asyncio.timeout(self._timeout):
+                return await self._fetch_url_hops(
+                    url, accept_any=accept_any, max_bytes=max_bytes, what=what
+                )
+        except TimeoutError as exc:
+            raise NotificationImageError(
+                f"the {what} did not arrive within {self._timeout:g} s "
+                f"({self._setting_prefix}.fetch_timeout_seconds)"
+            ) from exc
+
+    async def _fetch_url_hops(
+        self,
+        url: str,
+        *,
+        accept_any: bool,
+        max_bytes: int | None,
+        what: str,
+    ) -> FetchedImage:
         current = url
         try:
-            async with self._client(follow_redirects=False) as client:
+            async with self._client(follow_redirects=False, trust_env=False) as client:
                 for _ in range(self._max_redirects + 1):
-                    host = await self._checked_host(current)
+                    host = await self._checked_host(current, what=what)
                     async with client.stream("GET", current) as response:
                         if not response.is_redirect:
-                            return await self._read(response, source=host)
+                            return await self._read(
+                                response,
+                                source=host,
+                                accept_any=accept_any,
+                                max_bytes=max_bytes,
+                                what=what,
+                            )
                         location = response.headers.get("location")
                         if not location:
                             raise NotificationImageError(f"{host} redirected without a Location")
                         current = urljoin(current, location)
         except httpx.HTTPError as exc:
             raise NotificationImageError(
-                f"could not fetch the image ({type(exc).__name__})"
+                f"could not fetch the {what} ({type(exc).__name__})"
             ) from exc
         raise NotificationImageError(
-            f"the image URL redirected more than {self._max_redirects} times"
+            f"the {what} URL redirected more than {self._max_redirects} times"
         )
 
-    async def _checked_host(self, url: str) -> str:
-        """The URL's host after checking scheme and (by default) that it is public."""
+    async def _checked_host(self, url: str, *, what: str = "image") -> str:
+        """The URL's host after checking scheme, credentials and (by default) that it
+        is public. Every hop is checked, redirects included."""
         parsed = urlsplit(url)
         if parsed.scheme != _HTTPS or not parsed.hostname:
-            raise NotificationImageError("image URLs must be https:// (including redirects)")
+            raise NotificationImageError(f"{what} URLs must be https:// (including redirects)")
+        if parsed.username is not None or parsed.password is not None:
+            raise NotificationImageError(
+                f"{what} URLs must not carry credentials (including redirects)"
+            )
         host = parsed.hostname
         if self._allow_private_networks:
             return host
         try:
             port = parsed.port or _HTTPS_PORT
         except ValueError as exc:
-            raise NotificationImageError(f"invalid port in image URL for {host}") from exc
+            raise NotificationImageError(f"invalid port in {what} URL for {host}") from exc
         addresses = await self._resolver(host, port)
         if not addresses or not all(_is_public(address) for address in addresses):
             raise NotificationImageError(
                 f"refusing {host}: it resolves to a non-public address "
-                "(notifications.images.allow_private_networks permits that)"
+                f"({self._setting_prefix}.allow_private_networks permits that)"
             )
         return host
 
     # -- both -----------------------------------------------------------------
 
-    async def _read(self, response: httpx.Response, *, source: str) -> FetchedImage:
+    async def _read(
+        self,
+        response: httpx.Response,
+        *,
+        source: str,
+        accept_any: bool = False,
+        max_bytes: int | None = None,
+        what: str = "image",
+    ) -> FetchedImage:
+        limit = self._max_bytes if max_bytes is None else max_bytes
         if response.status_code != httpx.codes.OK:
             raise NotificationImageError(f"{source} answered HTTP {response.status_code}")
         content_type = _media_type(response.headers.get("content-type"))
-        if content_type not in NOTIFICATION_IMAGE_MIME_TYPES:
+        if not accept_any and content_type not in NOTIFICATION_IMAGE_MIME_TYPES:
             raise NotificationImageError(
                 f"{source} sent {content_type or 'no content type'}, "
                 f"not an accepted image type ({_ACCEPTED_TYPES})"
             )
         declared = response.headers.get("content-length", "")
-        if declared.isdigit() and int(declared) > self._max_bytes:
-            raise NotificationImageError(self._too_large(source))
+        if declared.isdigit() and int(declared) > limit:
+            raise NotificationImageTooLargeError(self._too_large(source, limit, what))
         chunks: list[bytes] = []
         size = 0
         async for chunk in response.aiter_bytes():
             size += len(chunk)
-            if size > self._max_bytes:
-                raise NotificationImageError(self._too_large(source))
+            if size > limit:
+                raise NotificationImageTooLargeError(self._too_large(source, limit, what))
             chunks.append(chunk)
         return FetchedImage(content=b"".join(chunks), content_type=content_type)
 
-    def _too_large(self, source: str) -> str:
-        return f"the image from {source} is larger than {self._max_bytes} bytes"
+    @staticmethod
+    def _too_large(source: str, limit: int, what: str) -> str:
+        return f"the {what} from {source} is larger than {limit} bytes"

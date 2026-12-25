@@ -1,12 +1,15 @@
 """FastAPI composition and HTTP route handlers for the Skuld broker."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import mimetypes
 import os
 import re
+import secrets
 import shutil
+import socket
 import time
 import uuid
 from collections import deque
@@ -16,11 +19,13 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
+import anyio
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from niuu.adapters.identity_headers import parse_roles_header
@@ -31,6 +36,7 @@ from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
 from niuu.domain.message_author import MessageAuthor
+from niuu.domain.notifications import IDEMPOTENCY_KEY_PATTERN, MAX_ATTACHMENTS
 from niuu.domain.presented_files import (
     PRESENTED_ARTIFACT_KEY_FIELD,
     PRESENTED_ARTIFACT_KEY_PATTERN,
@@ -41,25 +47,39 @@ from niuu.domain.presented_files import (
     presented_file_safety_headers,
     presented_version_label,
 )
+from niuu.domain.presented_placement import ANCHOR_KEY, NAMES_KEY, presenting_call_anchor
 from niuu.domain.text_projection import projection_revision
+from niuu.forge_mcp.models import ForgeApiError
 from niuu.room_access import (
     ROOM_CALLER_SESSION_HEADER,
     ROOM_ROLE_HEADER,
     ROOM_ROLE_RANK,
     required_role_for_route,
 )
-from skuld.control_errors import NativeControlsUnsupportedError
+from skuld.control_errors import NativeControlDismissError, NativeControlsUnsupportedError
 from skuld.conversation_models import ConversationTurn, turn_record
 from skuld.conversation_read import conversation_rows, wait_history_quiet
 from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, is_elided_input
 from skuld.conversation_snapshot import ConversationSnapshotTooLargeError, prepare_history_page
 from skuld.event_log import FORGE_SESSIONS_PATH
 from skuld.file_routes import register_file_routes
+from skuld.forge_mcp.host import BrokerForgeMcpHost, keyed_attachment_file_id
 from skuld.forge_mcp.routes import register_forge_mcp_routes
 from skuld.harness_control import HarnessControl, HarnessControlError
+from skuld.host_path_links import (
+    LINK_CAPABILITIES,
+    LinkPathError,
+    LinkRoots,
+    ResolvedLink,
+    display_path,
+    link_file_id,
+    open_link,
+    resolve_link,
+)
 from skuld.mcp_reconnect import McpReconnectError, McpReconnector
 from skuld.memory_mcp.routes import register_memory_mcp_routes
 from skuld.native_question_index import NativeTranscriptUnavailableError
+from skuld.open_url import OpenUrlBook, register_open_url_routes
 from skuld.path_security import (
     UnsafePathError,
     resolve_contained_path,
@@ -68,6 +88,8 @@ from skuld.path_security import (
 from skuld.presented_durable import (
     SIDECARS,
     PresentedFileQuotaRefusedError,
+    durable_record,
+    is_refused,
     pending_record,
     pending_uploads,
     presented_versions,
@@ -427,6 +449,8 @@ async def health() -> dict:
         # Questions closed without an answer, per stage and reason, and the reconcile's
         # own failures, since this broker started (LEX-1979 f).
         "question_counts": dict(sorted(broker.question_reconcile_counts.items())),
+        # Transport cap hits, e.g. interrupt_watchdog_hits (LEX-3002).
+        "transport_counters": broker.transport_counters(),
     }
 
 
@@ -843,6 +867,7 @@ async def get_capabilities() -> dict:
         raise HTTPException(status_code=503, detail="Transport not initialized")
     payload = asdict(broker._transport.capabilities)
     payload["room_prompt_resend"] = broker._room_bridge is not None
+    payload.update(LINK_CAPABILITIES)
     return payload
 
 
@@ -946,6 +971,23 @@ async def send_slash_command(body: _SlashCommandRequest) -> dict[str, str]:
     return {"status": "sent", "command": name}
 
 
+@app.post("/api/agy/hooks", dependencies=_LOOPBACK_GUARD)
+async def receive_agy_hook(body: dict[str, Any]) -> dict[str, Any]:
+    """Answer one Antigravity CLI command hook (posted by the agy hook bridge).
+
+    The returned JSON is what agy reads from the hook's stdout, e.g. a PreToolUse
+    decision, so it is the transport's answer and nothing else.
+    """
+    event = body.get("event")
+    payload = body.get("payload")
+    if not isinstance(event, str) or not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="expected {event: str, payload: object}")
+    try:
+        return await broker.handle_agy_hook(event, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 class _McpReconnectRequest(BaseModel):
     servers: list[str] | None = Field(
         default=None, description="Servers to reconnect by name; every server when absent."
@@ -1004,6 +1046,21 @@ register_forge_mcp_routes(app, lambda: broker, dependencies=_LOOPBACK_GUARD)
 register_memory_mcp_routes(app, lambda: broker, dependencies=_LOOPBACK_GUARD)
 # The session voice channel at /voice: owner-only, answered 404 while it is off.
 register_voice_routes(app, lambda: broker._voice_channel)
+
+# open-url (LEX-3033): the shim's create/status routes hold the loopback token; the app's
+# result arrives through Forge's proxy and is owner-gated by the room-role middleware. A
+# result carrying the session's own loopback token is refused: the session's tools hold
+# it, and the record must be the user's act, not the agent's.
+open_url_book = OpenUrlBook(lambda: broker)
+register_open_url_routes(
+    app,
+    open_url_book,
+    dependencies=_LOOPBACK_GUARD,
+    server_wait_seconds=lambda: broker._settings.open_url.server_wait_seconds,
+    holds_session_token=lambda request: broker._session_runtime.accepts(
+        request.headers.get("authorization")
+    ),
+)
 
 # --------------------------------------------------------------------------- present-file
 #
@@ -1122,23 +1179,151 @@ def _resume_presented_uploads() -> int:
     return len(pending)
 
 
+def _staging_refusal(card: bool, status: int, code: str, message: str) -> HTTPException:
+    """A present-file refusal: plain text as it always was, coded for ``card: false``.
+
+    The ``forge-notify`` shim (the only ``card: false`` caller) reports ``code`` so a
+    script can tell a full store from a file that is too large (LEX-3058).
+    """
+    if card:
+        return HTTPException(status, message)
+    return HTTPException(status, {"code": code, "message": message})
+
+
+def _keyed_stage_request(body: dict, card: bool) -> tuple[str, int] | None:
+    """``(idempotency_key, index)`` when a ``card: false`` stage names them, else ``None``."""
+    key = body.get("idempotency_key")
+    if key is None:
+        return None
+    if card:
+        raise HTTPException(400, "idempotency_key goes with card: false only")
+    if not isinstance(key, str) or not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, key):
+        raise _staging_refusal(
+            card,
+            400,
+            "invalid_idempotency_key",
+            f"idempotency_key must match {IDEMPOTENCY_KEY_PATTERN}",
+        )
+    index = body.get("index")
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < MAX_ATTACHMENTS:
+        raise _staging_refusal(
+            card,
+            400,
+            "invalid_index",
+            f"index (the attachment's position) must be 0-{MAX_ATTACHMENTS - 1} "
+            "with an idempotency_key",
+        )
+    return key, index
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+async def _keyed_notification(key: str) -> dict | None:
+    """What Forge has for a forge-notify key (duplicate or pending), or ``None``."""
+    if not broker._settings.forge_mcp.enabled:
+        return None
+    host = broker._forge_mcp_toolbox().host
+    if not isinstance(host, BrokerForgeMcpHost):
+        return None
+    try:
+        return await host.keyed_send(key)
+    except ForgeApiError as exc:
+        raise _staging_refusal(
+            False, exc.status or 503, exc.code or "forge_unreachable", str(exc.detail)
+        ) from None
+
+
+async def _reuse_keyed_stage(
+    file_id: str, source: Path, key: str, index: int, *, name: str, mime: str
+) -> dict | None:
+    """The copy an earlier stage of this key and index left, when it holds these bytes.
+
+    ``None`` when nothing usable was staged under ``file_id`` yet (never staged, or
+    Forge refused the copy, which is then staged again), so the caller stages it. A
+    copy is reused as it stands otherwise, durable or not (its upload keeps retrying,
+    and notify waits for it). Different bytes answer ``{"duplicate": result}`` when Forge
+    already has the key's notification, and are refused otherwise: one key is one
+    notification, and its attachment ``index`` is already that copy.
+    """
+    dest_dir = _presented_staging_dir() / file_id
+    staged = dest_dir / "content"
+    if staged.is_symlink() or not staged.is_file():
+        return None
+    if is_refused(staged):
+        # Forge refused this copy once (quota, a rotated token): it is not on Forge,
+        # so stage it again under the same id instead of reusing a dead copy.
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        _presented_registry.pop(file_id, None)
+        return None
+    same = await anyio.to_thread.run_sync(lambda: _file_sha256(staged) == _file_sha256(source))
+    if not same:
+        earlier = await _keyed_notification(key)
+        if earlier is not None:
+            # Forge already has this key's notification: a re-run with rebuilt bytes is
+            # a duplicate, never a reason for a second notification.
+            return {"duplicate": earlier}
+        raise _staging_refusal(
+            False,
+            409,
+            "idempotency_key_conflict",
+            f"attachment {index} of this idempotency_key was already staged with other "
+            "content (as " + file_id + "); one key is one notification, so send a "
+            "different one with a new key",
+        )
+    _presented_registry[file_id] = str(staged)
+    recorded = pending_record(staged) or {"name": name, "mime": mime}
+    receipt = durable_record(staged)
+    result: dict = {
+        "file_id": file_id,
+        "name": recorded["name"],
+        "size": staged.stat().st_size,
+        "mime": recorded["mime"],
+    }
+    if receipt and receipt.get("url"):
+        result["url"] = receipt["url"]
+    result["durable"] = receipt is not None
+    result["reused"] = True
+    logger.info("present-file: reused %s for a keyed retry, no card", file_id)
+    return result
+
+
 @app.post("/api/present-file", dependencies=_LOOPBACK_GUARD)
 async def present_file(body: dict) -> dict:
     """Stage a host file, emit a durable present_file turn, and return its id/metadata.
 
     Loopback, in-session agent only (the `present-file` shim curls this). Body:
     ``{ "path": "<absolute host path>", "caption"?: str, "title"?: str,
-    "artifact_key"?: str }``. With an ``artifact_key`` the file is the next version of
-    that artifact (see :func:`present_host_file`).
+    "artifact_key"?: str, "card"?: bool }``. With an ``artifact_key`` the file is the next
+    version of that artifact (see :func:`present_host_file`).
+
+    ``card: false`` (the ``forge-notify --attach`` shim, LEX-3058) stages the file and
+    hands Forge its durable copy exactly the same way, but emits no transcript card:
+    the notification that attaches the ``file_id`` is what the user sees.
+
+    ``card: false`` may name the notification's ``idempotency_key`` and the attachment's
+    ``index``: the file then gets the id that key and index always get, and a retry
+    that stages the same bytes again reuses the copy already staged (``reused: true``)
+    instead of making another one. Other bytes under the same key and index answer
+    ``{"duplicate": <notify result>}`` when Forge already has that key's notification, and
+    are refused otherwise (409 ``idempotency_key_conflict``).
     """
+    card = (body or {}).get("card", True)
+    if not isinstance(card, bool):
+        raise HTTPException(400, "card must be true or false")
+    keyed = _keyed_stage_request(body or {}, card)
     raw_path = str((body or {}).get("path") or "").strip()
     if not raw_path:
-        raise HTTPException(400, "path is required")
+        raise _staging_refusal(card, 400, "path_required", "path is required")
     return await present_host_file(
         raw_path,
         caption=str((body or {}).get("caption") or "").strip() or None,
         title=str((body or {}).get("title") or "").strip() or None,
         artifact_key=_artifact_key((body or {}).get(PRESENTED_ARTIFACT_KEY_FIELD)),
+        card=card,
+        keyed=keyed,
     )
 
 
@@ -1188,13 +1373,17 @@ async def present_host_file(
     title: str | None,
     artifact_key: str | None,
     allow_home: bool = True,
+    card: bool = True,
+    keyed: tuple[str, int] | None = None,
 ) -> dict:
     """Stage ``raw_path`` (under the workspace, or home when ``allow_home``), make it
     durable, append its turn.
 
     A keyed file is the next version of that artifact: Forge records it under the
     session-scoped key with the file's id as the revision, and this broker labels it
-    ``v<n>`` from the copies it has staged under the key. Raises ``HTTPException``."""
+    ``v<n>`` from the copies it has staged under the key. ``card=False`` (forge-notify)
+    stages without a transcript card, under the id ``keyed`` gives when set. Raises
+    ``HTTPException``."""
     workspace_root = os.path.realpath(os.path.abspath(broker.workspace_dir))
     home_root = os.path.realpath(os.path.abspath(broker._settings.home_path))
     candidate_source = os.path.realpath(os.path.abspath(os.path.expanduser(raw_path)))
@@ -1216,27 +1405,35 @@ async def present_host_file(
         )
     else:
         # LEX-1515: say which roots are allowed and how to get a scratch file in.
-        raise HTTPException(
+        raise _staging_refusal(
+            card,
             400,
+            "path_outside_roots",
             "path is outside the session roots: present-file accepts files under the "
             f"session workspace ({workspace_root}) or home ({home_root}). Copy scratch "
             "files there first, e.g. mkdir -p ~/tmp && cp /tmp/report.pdf ~/tmp/ "
             "(/tmp is outside both, on macOS and Linux).",
         )
     if not safe_source.exists():
-        raise HTTPException(404, "no such file")
+        raise _staging_refusal(card, 404, "file_not_found", "no such file")
     if not safe_source.is_file():
-        raise HTTPException(400, "not a regular file")
+        raise _staging_refusal(card, 400, "not_a_file", "not a regular file")
     size = safe_source.stat().st_size
     cap = broker._settings.max_presented_file_bytes
     if cap > 0 and size > cap:
-        raise HTTPException(413, "file exceeds max_presented_file_bytes")
+        raise _staging_refusal(card, 413, "file_too_large", "file exceeds max_presented_file_bytes")
 
-    file_id = "pf_" + uuid.uuid4().hex
     name = title or safe_source.name
     source_path = _session_path(safe_source, workspace_root, home_root)
     mime = mimetypes.guess_type(safe_source.name)[0] or "application/octet-stream"
     version_label: str | None = None
+    if keyed is None:
+        file_id = "pf_" + uuid.uuid4().hex
+    else:
+        file_id = keyed_attachment_file_id(str(broker.session_id), *keyed)
+        reused = await _reuse_keyed_stage(file_id, safe_source, *keyed, name=name, mime=mime)
+        if reused is not None:
+            return reused
 
     # Stage a COPY so a later /tmp GC or edit cannot change/lose what the user tapped.
     try:
@@ -1257,7 +1454,7 @@ async def present_host_file(
         os.replace(partial, dest)
     except (OSError, UnsafePathError) as exc:
         logger.error("present-file: staging copy failed: %s", exc)
-        raise HTTPException(500, f"could not stage file: {exc}") from None
+        raise _staging_refusal(card, 500, "stage_failed", f"could not stage file: {exc}") from None
     _presented_registry[file_id] = str(dest)
 
     # F2: hand Forge a durable copy so the file outlives this broker; its URL goes in
@@ -1277,11 +1474,21 @@ async def present_host_file(
         # that disappears when the session stops.
         _presented_registry.pop(file_id, None)
         shutil.rmtree(dest_dir, ignore_errors=True)
-        raise HTTPException(PRESENTED_FILES_QUOTA_STATUS, str(exc)) from None
+        raise _staging_refusal(
+            card, PRESENTED_FILES_QUOTA_STATUS, "storage_full", str(exc)
+        ) from None
     if receipt is None and broker.volundr_api_url:
         _schedule_presented_retry(file_id, dest, name=name, mime=mime)
     url = (receipt or {}).get("url") or None
+    result: dict = {"file_id": file_id, "name": name, "size": size, "mime": mime}
+    if url:
+        result["url"] = url
+    result["durable"] = receipt is not None
+    if not card:
+        logger.info("present-file: staged %s (%d bytes) as %s, no card", repr(name), size, file_id)
+        return result
 
+    files = list(dict.fromkeys([os.path.basename(os.path.expanduser(raw_path)), safe_source.name]))
     turn = _build_present_file_turn(
         file_id,
         name,
@@ -1289,6 +1496,9 @@ async def present_host_file(
         size,
         caption,
         url=url,
+        names={"files": [item for item in files if item], "title": title},
+        # A flock member's call is not in this broker's open turn: nothing to anchor to.
+        anchor=_present_file_anchor(files, title) if allow_home else None,
         artifact_key=artifact_key,
         version_label=version_label,
         source_path=source_path,
@@ -1304,10 +1514,6 @@ async def present_host_file(
         size,
         file_id,
     )
-    result: dict = {"file_id": file_id, "name": name, "size": size, "mime": mime}
-    if url:
-        result["url"] = url
-    result["durable"] = receipt is not None
     if artifact_key is not None:
         # What a reviewer names this version by: Forge's artifact and revision ids.
         result[PRESENTED_ARTIFACT_KEY_FIELD] = artifact_key
@@ -1336,6 +1542,22 @@ def _session_path(source: Path, workspace_root: str, home_root: str) -> str:
     raise ValueError(f"presented file {resolved!r} is outside the session roots")
 
 
+def _present_file_anchor(files: list[str], title: str | None) -> dict | None:
+    """Where in the agent's open turn this card is presented (LEX-2929), or ``None``.
+
+    The card is recorded now, before the agent's turn ends and is recorded; the anchor
+    (the open tool call that presented it, and the log seq the card's row is about to
+    take) lets every read place the card after that call instead of above the whole turn.
+    """
+    durable = broker._settings.event_log_enabled and bool(broker.volundr_api_url)
+    return presenting_call_anchor(
+        broker._pending_assistant_parts,
+        files=[item for item in files if item],
+        title=title,
+        seq=broker._event_log_seq + 1 if durable else None,
+    )
+
+
 def _build_present_file_turn(
     file_id: str,
     name: str,
@@ -1347,6 +1569,8 @@ def _build_present_file_turn(
     artifact_key: str | None = None,
     version_label: str | None = None,
     source_path: str | None = None,
+    names: dict | None = None,
+    anchor: dict | None = None,
 ) -> ConversationTurn:
     """Build a turn shared by live memory, durable log, and broadcast paths."""
     tool_input: dict = {"file_id": file_id, "name": name, "mime": mime, "size": size}
@@ -1365,16 +1589,178 @@ def _build_present_file_turn(
         role="assistant",
         parts=[part],
         content=caption or name,
-        metadata={"cost": None, "model": None, "usage": {}, "present_file": True},
+        metadata={
+            "cost": None,
+            "model": None,
+            "usage": {},
+            "present_file": True,
+            **({NAMES_KEY: names} if names else {}),
+            **({ANCHOR_KEY: anchor} if anchor else {}),
+        },
     )
 
 
+# --- Host-path links (LEX-2110) ---
+#
+# A link in a session's text names a host file as written (``~/agent/x.md``, an absolute
+# path, a workspace-relative one). ``POST /api/files/resolve`` decodes it on this host and
+# answers with a presented-file-shaped record. The file is served DIRECTLY from its place
+# by the presented-file route: nothing is staged, no turn is emitted and nothing is
+# uploaded to Forge, so opening a link never adds it to the session's documents.
+
+#: Keys link file ids, so an id cannot be computed from a path. Per broker process:
+#: ids die with the broker, like the in-memory map below.
+_LINK_ID_KEY = secrets.token_bytes(hashlib.sha256().digest_size)
+#: file_id -> the link it was minted for, and path -> its current id. One entry per
+#: resolved path: a newer version of a file replaces the old id, so the map is bounded
+#: by the files a session's owner opened. After a broker restart the app resolves the
+#: link again (it resolves on every tap).
+_linked_registry: dict[str, ResolvedLink] = {}
+_linked_ids_by_path: dict[str, str] = {}
+
+
+def _link_roots() -> LinkRoots:
+    return LinkRoots(
+        home=broker._settings.home_path,
+        workspace=broker.workspace_dir,
+        host=socket.gethostname(),
+        max_bytes=broker._settings.max_presented_file_bytes,
+    )
+
+
+def _clear_link_registry() -> None:
+    _linked_registry.clear()
+    _linked_ids_by_path.clear()
+
+
+def _forget_link(file_id: str) -> None:
+    link = _linked_registry.pop(file_id, None)
+    if link is not None and _linked_ids_by_path.get(str(link.path)) == file_id:
+        _linked_ids_by_path.pop(str(link.path), None)
+
+
+class _ResolveLinkRequest(BaseModel):
+    """Body of ``POST /api/files/resolve``: the path exactly as the session wrote it."""
+
+    path: str
+
+
+@app.post("/api/files/resolve")
+async def resolve_file_link(body: _ResolveLinkRequest) -> dict:
+    """Resolve a host path a session wrote into a record ``GET /api/files/presented`` serves.
+
+    200 ``{file_id, name, size, mime, path, display_path, host, source: "link"}``; 403 outside
+    the session roots or secret-shaped; 404 no such file; 413 over the size cap; 422 not
+    decodable. Owner-only: ``room_access`` lists it for no lower role.
+    """
+    roots = _link_roots()
+    try:
+        link = resolve_link(body.path, roots)
+    except LinkPathError as exc:
+        raise HTTPException(exc.status, exc.detail) from None
+    file_id = link_file_id(_LINK_ID_KEY, str(broker.session_id or ""), link)
+    previous = _linked_ids_by_path.get(str(link.path))
+    if previous is not None and previous != file_id:
+        _linked_registry.pop(previous, None)
+    _linked_registry[file_id] = link
+    _linked_ids_by_path[str(link.path)] = file_id
+    name = link.path.name
+    return {
+        "file_id": file_id,
+        "name": name,
+        "size": link.size,
+        "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
+        "path": str(link.path),
+        "display_path": display_path(link.path, roots.home),
+        "host": roots.host,
+        "source": "link",
+    }
+
+
+class LinkedFileShrankError(RuntimeError):
+    """The linked file got shorter while it was being sent (content-length was promised)."""
+
+
+async def _read_descriptor(fd: int, size: int):
+    """Yield at most *size* bytes of an open file. The read runs in a worker thread that a
+    cancellation waits for, so the descriptor is never closed under a running read."""
+    remaining = size
+    while remaining > 0:
+        chunk = await anyio.to_thread.run_sync(os.read, fd, min(shutil.COPY_BUFSIZE, remaining))
+        if not chunk:
+            raise LinkedFileShrankError(
+                f"linked file shrank while being served: {remaining} of {size} bytes missing"
+            )
+        remaining -= len(chunk)
+        yield chunk
+
+
+class _DescriptorResponse(StreamingResponse):
+    """Stream an open file and close it when the response ends, however it ends: sent,
+    failed, or the client gone before the first chunk (the body generator may never run)."""
+
+    def __init__(self, fd: int, size: int, **kwargs: Any) -> None:
+        self._fd: int | None = fd
+        super().__init__(_read_descriptor(fd, size), **kwargs)
+
+    def close_descriptor(self) -> None:
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        os.close(fd)
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.close_descriptor()
+
+
+async def _serve_linked_file(request: Request, file_id: str, link: ResolvedLink) -> Response:
+    """Serve a resolved link to the session owner, from the descriptor that was checked.
+
+    Viewers may open presented files but never links: a link reads the owner's host.
+    The file is opened once and judged through that descriptor (``open_link``), so a
+    file swapped after the check is never what is sent."""
+    if await _room_role_from_state(request) != "owner":
+        raise HTTPException(403, "linked files open only for the session owner")
+    try:
+        fd = open_link(link, _link_roots())
+    except LinkPathError as exc:
+        if exc.status == 410:
+            _forget_link(file_id)
+        raise HTTPException(exc.status, exc.detail) from None
+    name = link.path.name
+    media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return _DescriptorResponse(
+        fd,
+        link.size,
+        media_type=media_type,
+        headers={
+            "content-length": str(link.size),
+            "content-disposition": _inline_disposition(name),
+            "cache-control": PRESENTED_FILE_LIVE_CACHE,
+            **presented_file_safety_headers(media_type),
+        },
+    )
+
+
+def _inline_disposition(name: str) -> str:
+    """``inline`` with the file name, as FileResponse would write it."""
+    quoted = quote(name)
+    if quoted != name:
+        return f"inline; filename*=utf-8''{quoted}"
+    return f'inline; filename="{name}"'
+
+
 @app.get("/api/files/presented/{file_id}")
-async def download_presented_file(file_id: str) -> FileResponse:
+async def download_presented_file(file_id: str, request: Request) -> Response:
     """Serve a staged presented file by OPAQUE id (never a client path → traversal-safe)."""
     if not _PRESENTED_ID_RE.fullmatch(file_id):
         raise HTTPException(400, "invalid file_id")
     path = _presented_registry.get(file_id)
+    if path is None and file_id in _linked_registry:
+        return await _serve_linked_file(request, file_id, _linked_registry[file_id])
     if path is None:
         _rebuild_presented_registry()
         path = _presented_registry.get(file_id)
@@ -1940,7 +2326,7 @@ async def dismiss_native_control(
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
-    except NativeControlsUnsupportedError as exc:
+    except (NativeControlsUnsupportedError, NativeControlDismissError) as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"status": "dismissed", "control": control}
 

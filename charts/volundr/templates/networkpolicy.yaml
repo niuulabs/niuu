@@ -64,6 +64,16 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "volundr.databasePort" . }}
+    {{- if .Values.notificationThumbnails.renderer.enabled }}
+    # Attachments go to the thumbnail renderer
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "volundr.thumbnails.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.notificationThumbnails.renderer.port }}
+    {{- end }}
     {{- with .Values.networkPolicy.extraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

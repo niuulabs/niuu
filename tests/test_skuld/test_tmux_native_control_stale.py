@@ -253,7 +253,6 @@ async def test_the_periodic_sweep_clears_the_card_without_any_delivery(tmp_path)
 
 async def test_a_failed_sweep_is_logged_counted_and_the_loop_continues(tmp_path, caplog):
     async with Session(tmp_path, native_control_sweep_interval_s=0.02) as s:
-        await s.person_only_prompt()
         calls = 0
         original = s.transport.sweep_native_controls
 
@@ -264,8 +263,13 @@ async def test_a_failed_sweep_is_logged_counted_and_the_loop_continues(tmp_path,
                 raise RuntimeError("tmux capture exploded")
             return await original()
 
-        s.transport.sweep_native_controls = flaky
+        # Installed before the card opens: an unpatched sweep already in flight when
+        # it is swapped in could otherwise settle the card first (LEX-3081: a sweep
+        # with no card now reads the screen, so one is more often in flight).
         caplog.set_level(logging.ERROR)
+        s.transport.sweep_native_controls = flaky
+        await _wait_until(lambda: calls >= 1, timeout=3.0)
+        await s.person_only_prompt()
         s.cli_times_out_and_denies()
         await _wait_until(lambda: bool(s.dismissals()), timeout=3.0)
         assert s.transport.list_native_controls()["counts"]["sweep_failures"] == 1
@@ -676,7 +680,10 @@ async def test_dismissing_a_card_whose_menu_is_live_still_types_nothing(tmp_path
         await s.transport.dismiss_native_control(rid, dismissed_by="dfagnou")
         with pytest.raises(NativeControlPendingError) as refused:
             await s.transport.send_message("steer")
-        assert refused.value.control_request_id == ""
+        # LEX-3081: the menu left on screen gets a card built from it.
+        generic = refused.value.control_request_id
+        assert generic and generic != rid
+        assert s.transport._pending_tty_prompts[generic]["generic"] is True
         assert refused.value.menu_state == MENU_LIVE
         assert s.typed() == [] and _keys(s.transport) == []
 

@@ -330,6 +330,13 @@ broker:
   # -- Claude prompt suggestions in Forge-launched CLIs (each one is a forked model query
   # per turn); false sets CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=0 for the CLI only (LEX-2026)
   tmuxPromptSuggestions: false
+  # -- Claude Code's bashEditDiff in Forge-launched CLIs: a diff of the files each Bash
+  # command changed, kept in the CLI's session log, so a moved secret file's text too.
+  # false turns it off for the CLI only (LEX-3019)
+  tmuxBashEditDiff: false
+  # -- Refuse an agent's reads of secret-store files (.lexi/secrets/): Read, Edit, Write,
+  # Grep and Bash reads such as cat; mv, cp and passing the path stay allowed (LEX-3019)
+  tmuxSecretFileGuard: true
   # -- Claude Code's own auto-deny timeout for a person-only safety prompt (stated in the
   # attention notification; not enforced by Skuld)
   tmuxPersonOnlyPromptTimeoutSeconds: 120.0
@@ -347,6 +354,7 @@ broker:
   #   "skuld.transports.sdk.SDKTransport"                       # Claude Code (default)
   #   "skuld.transports.codex.CodexSubprocessTransport"         # OpenAI Codex
   #   "skuld.transports.grok.GrokACPTransport"                  # xAI Grok Build (ACP / Scaldy)
+  #   "skuld.transports.grok_build.GrokBuildSDKTransport"       # Grok Build SDK (key: SKULD__GROK_BUILD__API_KEY)
   #   "skuld.transports.muse.MuseMSPTransport"                  # Meta Muse Code (MSP / Scaldy)
   transportAdapter: "skuld.transports.sdk.SDKTransport"
   # -- CLI executable used by subprocess-based transports.
@@ -375,10 +383,10 @@ forgeMcp:
   # -- Tool grants of the credential (message, lifecycle). Null keeps the token's own.
   grants: null
   # -- Seconds the engine allows one stdio-server -> broker tool call (forge_mcp.broker_request_timeout_s).
-  # Null keeps the broker default (60). Must exceed secretRequests.waitMaxS.
+  # Null keeps the broker default (150). Must exceed secretRequests.waitMaxS.
   brokerRequestTimeoutS: null
   # -- Seconds the engine allows one MCP tool call (forge_mcp.tool_timeout_s). Null keeps the broker
-  # default (120). Set as Codex's tool_timeout_sec and as Claude Code's per-server timeout for the
+  # default (180). Set as Codex's tool_timeout_sec and as Claude Code's per-server timeout for the
   # Forge server, so both engines are bounded by it. Must exceed secretRequests.waitMaxS and ask.waitMaxS.
   toolTimeoutS: null
 
@@ -416,7 +424,7 @@ secretRequests:
   pollIntervalS: 2
   # -- Longest one request_secret call waits for the user, in seconds (secret_requests.wait_max_s).
   # Bounded by the engine's MCP call timeouts: it must stay below forgeMcp.brokerRequestTimeoutS
-  # (default 60) and forgeMcp.toolTimeoutS (default 120), or the broker refuses to start. When it
+  # (default 150) and forgeMcp.toolTimeoutS (default 180), or the broker refuses to start. When it
   # passes, the call fails and the request stays open in the chat; the agent calls it again.
   waitMaxS: 50
 
@@ -427,7 +435,7 @@ ask:
   pollIntervalS: 2
   # -- Longest one ask call waits, and the ceiling for the deadline_s a caller passes (ask.wait_max_s).
   # Bounded by the engine's MCP call timeouts like secretRequests.waitMaxS: it must stay below
-  # forgeMcp.brokerRequestTimeoutS (default 60) and forgeMcp.toolTimeoutS (default 120), or the
+  # forgeMcp.brokerRequestTimeoutS (default 150) and forgeMcp.toolTimeoutS (default 180), or the
   # broker refuses to start. When it passes, the call returns deadline and the agent calls it again.
   waitMaxS: 50
 

@@ -71,6 +71,7 @@ class GuildMembershipResponse(BaseModel):
     instance_id: str
     instance_name: str
     instance_slug: str
+    projects_url: str | None = None
 
 
 def create_guild_router(

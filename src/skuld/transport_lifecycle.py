@@ -12,7 +12,11 @@ from niuu.domain.session_program import ProgramError
 from niuu.ports.cli import CLITransport
 from niuu.utils import import_class, resolve_secret_kwargs
 from personas.domain.persona_document import PersonaDocumentError, PortablePersonaDefinition
-from skuld.broker_api import _rebuild_presented_registry, _resume_presented_uploads
+from skuld.broker_api import (
+    _rebuild_presented_registry,
+    _resume_presented_uploads,
+    open_url_book,
+)
 from skuld.channels import TelegramChannelError
 from skuld.chronicle_watcher import ChronicleWatcher
 from skuld.codex_auth import CodexAuthProviderPort
@@ -22,6 +26,7 @@ from skuld.personas.registry import projector_for
 from skuld.session_artifacts import _capture_git_workspace_checkpoint
 from skuld.session_programs import ProgramInstaller
 from skuld.session_runtime import write_private_file
+from skuld.workload_servers import WorkloadServers
 
 logger = logging.getLogger("skuld.broker")
 
@@ -101,6 +106,8 @@ class TransportLifecycleMixin:
             "pi_command_timeout_s": self._settings.pi.command_timeout_s,
             "pi_turn_timeout_s": self._settings.pi.turn_timeout_s,
             "pi_shutdown_timeout_s": self._settings.pi.shutdown_timeout_s,
+            "agy": self._settings.agy.model_dump(),
+            "grok_build": self._settings.grok_build.model_dump(),
             "question_transcript_max_bytes": self._settings.tmux_question_transcript_max_bytes,
             "workspace_trust_stable_s": self._settings.tmux_workspace_trust_stable_s,
             "workspace_trust_settle_s": self._settings.tmux_workspace_trust_settle_s,
@@ -113,6 +120,8 @@ class TransportLifecycleMixin:
             ),
             "native_control_absent_checks": self._settings.tmux_native_control_absent_checks,
             "prompt_suggestions": self._settings.tmux_prompt_suggestions,
+            "bash_edit_diff": self._settings.tmux_bash_edit_diff,
+            "secret_file_guard": self._settings.tmux_secret_file_guard,
             "person_only_prompt_timeout_s": self._settings.tmux_person_only_prompt_timeout_s,
             "codex_receive_max_bytes": self._settings.codex_receive_max_bytes,
             "claude_sdk_max_message_bytes": self._settings.claude_sdk_max_message_bytes,
@@ -128,6 +137,22 @@ class TransportLifecycleMixin:
             "tmux_remote_control": self._settings.tmux_remote_control,
             "model_gateway_url": self._settings.model_gateway.url,
             "model_gateway_token": self._settings.model_gateway.token,
+            # Stream-json Claude (PersistentSubprocess). The read-only MCP boundary is
+            # also understood by the SDK, subprocess and Codex transports; its default
+            # (off) leaves them as they were.
+            "read_only_mcp_only": self._settings.claude_stream.read_only_mcp_only,
+            "allowed_mcp_tools": list(self._settings.claude_stream.allowed_mcp_tools),
+            "full_tools": self._settings.claude_stream.full_tools,
+            "allowed_builtin_tools": list(self._settings.claude_stream.allowed_builtin_tools),
+            "setting_sources": self._settings.claude_stream.setting_sources,
+            "fallback_model": self._settings.claude_stream.fallback_model,
+            "replay_user_messages": self._settings.claude_stream.replay_user_messages,
+            "control_timeout_s": self._settings.claude_stream.control_timeout_s,
+            "interrupt_result_timeout_s": self._settings.claude_stream.interrupt_result_timeout_s,
+            # The broker bounds every delivery attempt (delivery.attempt_timeout_seconds)
+            # and retries it: a send must return once the message is accepted, never
+            # at the end of its turn (LEX-3002).
+            "queued_delivery": True,
         }
 
     def _create_codex_auth_provider(self) -> CodexAuthProviderPort:
@@ -168,24 +193,46 @@ class TransportLifecycleMixin:
         kwargs = self._build_transport_kwargs()
         if "codex_auth_provider" in sig.parameters:
             kwargs["codex_auth_provider"] = self._create_codex_auth_provider()
+        if kwargs["full_tools"] and "full_tools" not in sig.parameters:
+            # A transport that cannot run Claude as a full-tools runner would start
+            # an ordinary session with the node's MCP servers and permission mode.
+            raise ValueError(
+                f"claude_stream.full_tools is set but transport adapter {adapter_path!r} "
+                "cannot run it; use skuld.transports.persistent_subprocess."
+                "PersistentSubprocessTransport or turn full_tools off"
+            )
         self._project_persona(cls, adapter_path, kwargs)
         filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
         logger.info("Using %s (adapter: %s)", cls.__name__, adapter_path)
         if "claude_permission_mode" in sig.parameters:
             self._log_claude_permission_mode()
-        return cls(**filtered)
+        transport = cls(**filtered)
+        if self._settings.workflow_steps.enabled and (
+            getattr(transport, "human_input_only", False) is True
+        ):
+            # A step's instructions are not typed by a person, so its login may not take them.
+            raise ValueError(
+                f"workflow_steps.enabled is set but {adapter_path!r} accepts messages typed by a "
+                "person only (agy.human_input_only); run workflow steps on another harness"
+            )
+        return transport
 
     async def _install_session_programs(self) -> None:
-        """Install the programs the session's MCP servers run. Raises ProgramError."""
+        """Install what the session's MCP servers run and get the tokens they take.
+
+        Raises ProgramError.
+        """
         programs = self._settings.programs
         installer = ProgramInstaller(
             Path(self._settings.programs_path),
             connect_timeout_s=programs.connect_timeout_seconds,
             read_timeout_s=programs.read_timeout_seconds,
         )
-        self._installed_mcp_servers = await asyncio.to_thread(
-            installer.resolve, list(self._settings.mcp_servers)
+        installed = await asyncio.to_thread(installer.resolve, list(self._settings.mcp_servers))
+        self._workload_servers = WorkloadServers(
+            self._session_runtime.root, self._exchange_workload_token
         )
+        self._installed_mcp_servers = await self._workload_servers.resolve(installed)
 
     def _require_mcp_support(self, cls: type, sig: inspect.Signature) -> None:
         """Refuse a harness that would silently drop a server the session asked for."""
@@ -351,6 +398,8 @@ class TransportLifecycleMixin:
         self._load_control_state()
         self._load_conversation_history()
         await self._hydrate_conversation_history()
+        # open-url (LEX-3033): pending cards stay pending, overdue ones expire once.
+        await open_url_book.rebuild(self._conversation_turns)
 
         # Show participants whose heartbeats lapse as away (room mode only)
         if self._room_bridge is not None:
@@ -553,6 +602,8 @@ class TransportLifecycleMixin:
         # Drain and stop the durable event-log worker so the last turn persists
         await self._stop_event_log()
 
+        if self._workload_servers is not None:
+            await self._workload_servers.stop()
         if self._activity_heartbeat_task is not None:
             self._activity_heartbeat_task.cancel()
             await asyncio.gather(self._activity_heartbeat_task, return_exceptions=True)

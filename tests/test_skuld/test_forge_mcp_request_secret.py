@@ -78,6 +78,15 @@ class FakeSecretClient(ForgeClient):
         return _request("cancelled")
 
     # The rest of the port is not exercised here; a call is a test bug.
+    async def set_icon(self, session_id, data):
+        raise AssertionError("not exercised")
+
+    async def clear_icon(self, session_id):
+        raise AssertionError("not exercised")
+
+    async def stage_notification_attachments(self, session_id, attachments, *, timeout_s):
+        raise AssertionError("not exercised")
+
     async def list_notifications(self, params):
         raise AssertionError("not exercised")
 
@@ -417,8 +426,8 @@ class TestConfig:
     @pytest.mark.parametrize(
         ("forge_mcp", "knob"),
         [
-            ({"broker_request_timeout_s": 60.0, "tool_timeout_s": 600.0}, "broker_request"),
-            ({"broker_request_timeout_s": 600.0, "tool_timeout_s": 120.0}, "tool_timeout"),
+            ({"broker_request_timeout_s": 200.0, "tool_timeout_s": 600.0}, "broker_request"),
+            ({"broker_request_timeout_s": 200.0, "tool_timeout_s": 250.0}, "tool_timeout"),
         ],
     )
     def test_a_wait_the_engine_would_cut_off_is_a_startup_error(self, forge_mcp, knob) -> None:

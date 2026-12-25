@@ -31,6 +31,7 @@ from volundr.domain.services.session import (
 from volundr.domain.services.session_mcp_servers import MCP_SERVERS_KEY
 from volundr.domain.session_broker import broker_base_url
 from volundr.domain.session_connections import without_resolved_connections
+from volundr.domain.session_icons import SessionIconImages
 from volundr.domain.session_launch_spec import without_launch_spec
 from volundr.domain.session_resize import ResizeRequest, ResizeResult
 from volundr.domain.workflow_session import (
@@ -136,6 +137,14 @@ class HostedUnitInUseError(SessionStateError):
             f"session {unit_id} is the unit of {member_count} member session(s): "
             "delete the members first",
         )
+
+
+class NoActiveEndpointError(ValueError):
+    """The session exists, but nothing is running that could be spoken to."""
+
+    def __init__(self, session_id: UUID, session: Session) -> None:
+        super().__init__(f"Session {session_id} has no active endpoint")
+        self.session = session
 
 
 class ForgeService:
@@ -248,6 +257,7 @@ class ForgeService:
         # Refuse an unknown spec or an escalating create before a dispatch claim or
         # session row exists.
         self._session_service.require_launch_spec(data.launch_spec)
+        self._session_service.validate_launch_spec(data.workload_config, data.launch_spec)
         coordination = getattr(data, "coordination", None)
         forge_mcp = getattr(data, "forge_mcp", None)
         self._session_service.check_forge_mcp_grants(
@@ -255,6 +265,7 @@ class ForgeService:
             tuple(forge_mcp.grants) if forge_mcp is not None else (),
             launch_spec=data.launch_spec,
             role=coordination.role if coordination is not None else None,
+            workload_config=data.workload_config,
         )
         mcp_servers = getattr(data, "mcp_servers", None)
         placement = getattr(data, "workload_config", None) or {}
@@ -450,7 +461,9 @@ class ForgeService:
                     "workload_type": launch.workload_type,
                     "updated_at": datetime.now(UTC),
                 }
-            )
+            ),
+            # The row had no launch record yet: this one carries the member's requested grants.
+            opens_launch=True,
         )
         await self._publish_updated(held)
         return held
@@ -558,7 +571,8 @@ class ForgeService:
                 "updated_at": datetime.now(UTC),
             }
         )
-        return await self._session_service._repository.update(prepared)
+        # A new launch, so the row's launch record is replaced (see SessionRepository.update).
+        return await self._session_service._repository.update(prepared, opens_launch=True)
 
     async def _start_unit(
         self,
@@ -608,7 +622,7 @@ class ForgeService:
                 )
             except BaseException:
                 for original in members:
-                    await repository.update(original)
+                    await repository.update(original, opens_launch=True)
                 raise
         for member in prepared:
             await self._publish_updated(member)
@@ -641,7 +655,7 @@ class ForgeService:
             await self._session_service.restart_hosted_member(prepared, principal)
         except BaseException:
             # The member did not restart: it is as it was, not recorded under a new launch.
-            await self._session_service._repository.update(member)
+            await self._session_service._repository.update(member, opens_launch=True)
             raise
         await self._publish_updated(prepared)
         return self._member_in(prepared, unit)
@@ -771,6 +785,10 @@ class ForgeService:
             pass
         await self._session_participant_service.check_room_access(session, principal, "read_room")
 
+    async def get_many_sessions(self, session_ids: list[UUID]) -> dict[UUID, Session]:
+        """Batch-fetch sessions by id; only the ones that exist are returned."""
+        return await self._session_service.get_many_sessions(session_ids)
+
     async def get_session(self, session_id: UUID) -> Session | None:
         session = await self._session_service.reconcile_session_if_active(session_id)
         if session is None:
@@ -827,6 +845,20 @@ class ForgeService:
     ) -> Session:
         return await self._session_service.update_description(session_id, patch, principal)
 
+    async def set_icon(
+        self,
+        session_id: UUID,
+        icon: SessionIconImages | None,
+        *,
+        principal: Principal | None = None,
+    ) -> Session:
+        return await self._session_service.set_icon(session_id, icon, principal)
+
+    async def get_icon(
+        self, session_id: UUID, size: int, *, principal: Principal | None = None
+    ) -> tuple[str, bytes] | None:
+        return await self._session_service.get_icon(session_id, size, principal)
+
     async def worked_seconds_24h(self, session_ids: list[UUID]) -> dict[UUID, int] | None:
         return await self._session_service.worked_seconds_24h(session_ids)
 
@@ -837,6 +869,21 @@ class ForgeService:
         self, session_id: UUID, grants, *, principal: Principal | None = None
     ):
         return await self._session_service.set_forge_mcp_grants(session_id, grants, principal)
+
+    async def issue_forge_session_credential(
+        self,
+        session_id: UUID,
+        *,
+        principal: Principal | None = None,
+        launch_id: str,
+        broker_accepts_token: bool,
+    ):
+        return await self._session_service.issue_forge_session_credential(
+            session_id,
+            principal,
+            launch_id=launch_id,
+            broker_accepts_token=broker_accepts_token,
+        )
 
     async def delete_session(
         self,
@@ -1119,7 +1166,7 @@ class ForgeService:
         if session is None:
             raise LookupError(f"Session not found: {session_id}")
         if not session.chat_endpoint:
-            raise ValueError(f"Session {session_id} has no active endpoint")
+            raise NoActiveEndpointError(session_id, session)
         return session, broker_base_url(session.chat_endpoint)
 
     async def get_broker_target(self, session: Session) -> SessionProxyTarget | None:

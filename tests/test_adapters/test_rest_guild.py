@@ -53,7 +53,20 @@ class TestGuildRoute:
         response = client.get(f"{PREFIX}/guild", headers=HEADERS)
 
         assert response.status_code == 200
-        assert response.json() == {"guild_url": GUILD_URL, **INSTANCE_FIELDS}
+        assert response.json() == {
+            "guild_url": GUILD_URL,
+            **INSTANCE_FIELDS,
+            "projects_url": None,
+        }
+
+    def test_it_says_where_the_projects_are(self):
+        membership = GuildMembership(
+            guild_url=GUILD_URL, instance=VALHALLA, projects_url="https://projects.example"
+        )
+
+        response = _guild_client(membership).get(f"{PREFIX}/guild", headers=HEADERS)
+
+        assert response.json()["projects_url"] == "https://projects.example"
 
     def test_unjoined_node_answers_404(self):
         response = _guild_client(None).get(f"{PREFIX}/guild", headers=HEADERS)
@@ -94,6 +107,26 @@ class TestNodeMembershipConfig:
         assert settings.guild.membership() == GuildMembership(
             guild_url=GUILD_URL, instance=VALHALLA
         )
+
+    def test_the_projects_origin_is_read_without_its_slash(self):
+        membership = Settings(
+            guild={"url": GUILD_URL, "projects_url": " https://projects.example/ "}
+        ).guild.membership()
+
+        assert membership is not None
+        assert membership.projects_url == "https://projects.example"
+
+    @pytest.mark.parametrize(
+        "section",
+        [
+            {"url": GUILD_URL, "projects_url": "projects.example"},
+            {"url": GUILD_URL, "projects_url": "https://projects.example/api"},
+            {"projects_url": "https://projects.example"},
+        ],
+    )
+    def test_a_projects_origin_that_cannot_be_served_is_refused(self, section):
+        with pytest.raises(ValueError, match="projects_url"):
+            GuildMembershipConfig(**section)
 
     def test_no_guild_url_means_no_membership(self):
         assert Settings().guild.membership() is None

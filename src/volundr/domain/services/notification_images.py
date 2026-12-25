@@ -33,12 +33,14 @@ from volundr.domain.models import EventType, RealtimeEvent
 from volundr.domain.notification_ports import (
     NotificationImageFetcher,
     NotificationImageProcessor,
+    NotificationImageRenderer,
     NotificationImageRepository,
     NotificationImageScheduler,
     NotificationRepository,
 )
 from volundr.domain.notifications import (
     Notification,
+    NotificationImageContent,
     NotificationImageError,
     PendingNotificationImage,
 )
@@ -48,7 +50,7 @@ logger = logging.getLogger(__name__)
 
 
 def notification_event(
-    notification: Notification, instance_fields: Mapping[str, str]
+    notification: Notification, instance_fields: Mapping[str, str], *, rich: bool = True
 ) -> RealtimeEvent:
     """The ``session_notification`` live event for a recorded notification.
 
@@ -57,7 +59,7 @@ def notification_event(
     """
     return RealtimeEvent(
         type=EventType.SESSION_NOTIFICATION,
-        data={**notification.wire(), **instance_fields},
+        data={**notification.wire(rich=rich), **instance_fields},
         timestamp=notification.created_at,
     )
 
@@ -83,8 +85,12 @@ class ImageWorkerStats:
     loop_errors: int = 0
 
 
-class NotificationImageWorker(NotificationImageScheduler):
-    """Makes the pending image copies and announces each notification once it settles."""
+class NotificationImageWorker(NotificationImageScheduler, NotificationImageRenderer):
+    """Makes the pending image copies and announces each notification once it settles.
+
+    It also renders a stored image's on-request variants (the StandBy rendition) with
+    the same processor, off the event loop.
+    """
 
     def __init__(
         self,
@@ -96,8 +102,10 @@ class NotificationImageWorker(NotificationImageScheduler):
         *,
         broadcaster: EventBroadcaster | None,
         guild_instance: GuildInstance | None = None,
+        rich: bool = True,
     ) -> None:
         self._images = images
+        self._rich = rich
         self._notifications = notifications
         self._fetcher = fetcher
         self._processor = processor
@@ -181,6 +189,9 @@ class NotificationImageWorker(NotificationImageScheduler):
         await asyncio.gather(*(self._process(pending, slots) for pending in batch))
         return len(batch)
 
+    async def standby(self, original: bytes) -> NotificationImageContent:
+        return await asyncio.to_thread(self._processor.standby, original)
+
     async def _process(self, pending: PendingNotificationImage, slots: asyncio.Semaphore) -> None:
         try:
             async with slots:
@@ -240,4 +251,6 @@ class NotificationImageWorker(NotificationImageScheduler):
         notification = await self._notifications.get(notification_id)
         if notification is None:
             return
-        await self._broadcaster.publish(notification_event(notification, self._instance_fields))
+        await self._broadcaster.publish(
+            notification_event(notification, self._instance_fields, rich=self._rich)
+        )

@@ -120,6 +120,28 @@ class TestFeedItem:
         assert GuildNotification.from_feed_item(original.stored()) == original
         assert GuildNotification.from_feed_item(notification().stored()) == notification()
 
+    def test_the_project_and_the_image_shape_are_kept_for_standby(self):
+        original = notification(
+            project_id="ec956870-f116-4730-85be-ae5c97c0e89c",
+            image={
+                "url": "/img",
+                "thumbnail_url": "/img?variant=thumb",
+                "mime": "image/png",
+                "width": 1600,
+                "height": 900,
+                "alt": "chart.png",
+            },
+        )
+        assert original.project_id == "ec956870-f116-4730-85be-ae5c97c0e89c"
+        assert (original.image_width, original.image_height) == (1600, 900)
+        assert original.image_alt == "chart.png"
+        assert GuildNotification.from_feed_item(original.stored()) == original
+
+    @pytest.mark.parametrize("size", [0, -1, "900", 1.5, True, None])
+    def test_a_malformed_image_size_is_no_size(self, size):
+        parsed = notification(image={"url": "/img", "width": size, "height": size})
+        assert parsed.image_width is None and parsed.image_height is None
+
     @pytest.mark.parametrize("field", ["id", "instance_id", "owner_id", "seq", "kind", "title"])
     def test_an_item_missing_an_essential_field_is_refused(self, field):
         with pytest.raises(ValueError):

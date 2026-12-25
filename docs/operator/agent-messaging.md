@@ -715,7 +715,7 @@ real bound is how long the engine lets one MCP tool call run, because the wait h
 that call (Skuld's stdio server also waits on the broker for `forge_mcp.broker_request_timeout_s`):
 
 - Codex `tool_timeout_sec` defaults to 60 s (OpenAI Codex MCP configuration); Skuld sets it
-  explicitly from `forge_mcp.tool_timeout_s` (default 120 s).
+  explicitly from `forge_mcp.tool_timeout_s` (default 180 s).
 - Claude Code's wall-clock `MCP_TOOL_TIMEOUT` defaults to about 28 hours and does not extend on
   progress; its idle timeout for a stdio server is 30 minutes without a response or progress
   (Claude Code MCP documentation). A server entry's own `timeout` (milliseconds) replaces
@@ -726,7 +726,7 @@ that call (Skuld's stdio server also waits on the broker for `forge_mcp.broker_r
   every other MCP server.
 
 So `ask.wait_max_s` (default 50 s) must stay below both `forge_mcp.broker_request_timeout_s`
-(default 60 s) and `forge_mcp.tool_timeout_s` (default 120 s); a configuration that does not
+(default 150 s) and `forge_mcp.tool_timeout_s` (default 180 s); a configuration that does not
 fit fails at startup. A slow recipient is waited for by calling `ask` again, not by a longer
 call.
 

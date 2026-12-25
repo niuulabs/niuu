@@ -1,0 +1,14 @@
+←  ☐ Colour  ☐ Size  ✔ Submit  →
+
+Which colour for the bike?
+
+  1. Red
+     Red bike
+  2. Blue
+     Blue bike
+❯ 3. A custom colour answer that is long enough to wrap past the right edge of the pane, which is one hundred and
+     twenty columns
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · ctrl+g to edit in Vim · Esc to cancel

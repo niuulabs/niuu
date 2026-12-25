@@ -44,6 +44,34 @@ def load_or_create_rsa_key_pem(path: str | Path, *, key_size: int) -> str:
     return _read(key_path)
 
 
+def load_or_create_secret(path: str | Path, *, size_bytes: int) -> bytes:
+    """Return the random secret at ``path`` (hex), creating it (0600) when absent.
+
+    For an HMAC key that a node both signs and verifies with (LEX-3052's StandBy
+    image links): the same private-file rules as the RSA key apply.
+    """
+    if size_bytes < 16:
+        raise ValueError("A secret needs at least 16 bytes")
+    key_path = Path(path).expanduser()
+    if not key_path.exists():
+        write_private_file_once(
+            key_path, os.urandom(size_bytes).hex().encode("ascii"), what="secret"
+        )
+    try:
+        secret = bytes.fromhex(read_private_file(key_path, what="secret").decode("ascii").strip())
+    except ValueError as exc:
+        raise SigningKeyFileError(
+            f"the secret {key_path} is not readable hex; delete it to have a new one "
+            "generated (links it signed stop working)"
+        ) from exc
+    if len(secret) < size_bytes:
+        raise SigningKeyFileError(
+            f"the secret {key_path} is shorter than {size_bytes} bytes; delete it to have a "
+            "new one generated"
+        )
+    return secret
+
+
 def _create(key_path: Path, *, key_size: int) -> None:
     key = rsa.generate_private_key(public_exponent=RSA_PUBLIC_EXPONENT, key_size=key_size)
     write_private_file_once(

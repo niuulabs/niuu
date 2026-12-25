@@ -17,6 +17,7 @@ from volundr.adapters.outbound.postgres_notifications import (
     FEED_ORDER_LOCK_SQL,
     INSERT_DELIVERY_SQL,
     INSERT_NOTIFICATION_SQL,
+    SELECT_ATTACHMENTS_SQL,
     SELECT_IMAGE_STATES_SQL,
     SELECT_RULES_FOR_OWNERS_SQL,
     PostgresNotificationDeliveryRepository,
@@ -57,12 +58,15 @@ def _pool():
     return pool, conn
 
 
-def _fetch_by_sql(pool, notification_rows, image_rows=()):
-    """Answer the feed query with ``notification_rows`` and the image-state query apart."""
+def _fetch_by_sql(pool, notification_rows, image_rows=(), attachment_rows=()):
+    """Answer the feed query with ``notification_rows``; the image-state and attachment
+    queries apart."""
 
     async def fetch(sql, *args):
         if sql == SELECT_IMAGE_STATES_SQL:
             return list(image_rows)
+        if sql == SELECT_ATTACHMENTS_SQL:
+            return list(attachment_rows)
         return notification_rows
 
     pool.fetch = AsyncMock(side_effect=fetch)

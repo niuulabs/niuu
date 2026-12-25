@@ -1,0 +1,12 @@
+←  ☒ Colour  ☒ Size  ✔ Submit  →
+
+Review your answers
+
+ ● Which colour for the bike?
+   → A custom colour answer that is long enough to wrap past the right edge of the pane, which is one hundred and twenty
+   columns
+ ● Which size of frame?
+   → Large
+
+❯ 1. Submit answers
+  2. Cancel

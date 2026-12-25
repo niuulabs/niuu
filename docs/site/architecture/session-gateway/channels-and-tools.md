@@ -133,7 +133,7 @@ A quota refusal is logged as an error.
 | `forge_mcp.enabled` | `true` | Offer the `forge` MCP server | Session gateway config |
 | `forge_mcp.grants` | unset (token's grants) | Narrow the grants | Session create / launch spec |
 | `forge_mcp.token_file` | empty | Path of the session credential | Pod manager |
-| `forge_mcp.tool_timeout_s` | `120` | Engine-side tool call timeout (Codex) | Session gateway config |
+| `forge_mcp.tool_timeout_s` | `180` | Engine-side tool call timeout (Codex) | Session gateway config |
 | `forge_mcp.output_max_chars` | `24000` | Largest tool result text | Session gateway config |
 | `ask.wait_max_s` / `secret_requests.wait_max_s` | `50` | How long one call waits for an answer; must be below the tool timeouts (checked at start) | Session gateway config |
 | `room.enabled` / `room.routed` | `false` / `false` | Host a room; host it with no runtime | Forge, per session kind |

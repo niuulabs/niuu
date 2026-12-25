@@ -15,9 +15,8 @@ from tests.test_skuld.test_muse_transport import _FakeHost
 async def test_failed_spawn_clears_starting_state(tmp_path, engine, failure):
     cls = GrokACPTransport if engine == "grok" else MuseMSPTransport
     transport = cls(str(tmp_path))
-    if engine == "grok":
-        transport._preflight_auth = AsyncMock()
-    with patch(f"skuld.transports.{engine}.asyncio.create_subprocess_exec", side_effect=failure):
+    module = "acp_stdio" if engine == "grok" else engine
+    with patch(f"skuld.transports.{module}.asyncio.create_subprocess_exec", side_effect=failure):
         with pytest.raises(type(failure)):
             await transport.start()
     assert transport._starting is False

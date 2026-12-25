@@ -41,13 +41,34 @@ def _unavailable(response: httpx.Response) -> tuple[str, ...]:
     return tuple(f"instance_id {item}" for item in ids.split(",") if item)
 
 
+def _code(response: httpx.Response) -> str | None:
+    """The ``code`` of a coded refusal (``{"detail": {"code", "message"}}``), else ``None``."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict) and isinstance(detail.get("code"), str):
+        return detail["code"]
+    return None
+
+
+def _error(response: httpx.Response) -> ForgeApiError:
+    return ForgeApiError(_detail(response), status=response.status_code, code=_code(response))
+
+
 def _detail(response: httpx.Response) -> str:
     try:
         body = response.json()
     except ValueError:
         return response.text[:_ERROR_DETAIL_CHARS]
-    if isinstance(body, dict) and body.get("detail") is not None:
-        return str(body["detail"])[:_ERROR_DETAIL_CHARS]
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict) and detail.get("message"):
+        # Coded refusals (e.g. storage_full): the message names the remedy.
+        code = f"{detail['code']}: " if detail.get("code") else ""
+        return f"{code}{detail['message']}"[:_ERROR_DETAIL_CHARS]
+    if detail is not None:
+        return str(detail)[:_ERROR_DETAIL_CHARS]
     return response.text[:_ERROR_DETAIL_CHARS]
 
 
@@ -106,7 +127,7 @@ class RestForgeClient(ForgeClient):
         except httpx.RequestError as exc:
             raise ForgeApiError(f"{type(exc).__name__}: {exc}") from exc
         if response.status_code >= 400:
-            raise ForgeApiError(_detail(response), status=response.status_code)
+            raise _error(response)
         return response
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -121,6 +142,29 @@ class RestForgeClient(ForgeClient):
             raise ForgeApiError(
                 f"non-JSON response from {path}", status=response.status_code
             ) from exc
+
+    async def _raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        content: bytes | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> httpx.Response:
+        client = await self._http_client()
+        try:
+            response = await client.request(
+                method,
+                f"{FORGE_API_PREFIX}{path}",
+                content=content,
+                headers={**self._headers, **(headers or {})} or None,
+                timeout=self._timeout_s,
+            )
+        except httpx.RequestError as exc:
+            raise ForgeApiError(f"{type(exc).__name__}: {exc}") from exc
+        if response.status_code >= 400:
+            raise _error(response)
+        return response
 
     async def _object(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         body = await self._request(method, path, **kwargs)
@@ -285,6 +329,16 @@ class RestForgeClient(ForgeClient):
             json=body,
         )
 
+    async def stage_notification_attachments(
+        self, session_id: str, attachments: list[dict[str, Any]], *, timeout_s: float
+    ) -> dict[str, Any]:
+        return await self._object(
+            "POST",
+            f"/sessions/{quote(session_id)}/notifications/attachments",
+            json={"attachments": attachments},
+            timeout_s=timeout_s,
+        )
+
     async def update_description(
         self, session_id: str, changes: dict[str, str | None]
     ) -> dict[str, Any]:
@@ -311,3 +365,21 @@ class RestForgeClient(ForgeClient):
         return await self._object(
             "POST", f"/sessions/{quote(session_id)}/secret-requests/{quote(request_id)}/cancel"
         )
+
+    async def set_icon(self, session_id: str, data: bytes) -> dict[str, Any]:
+        response = await self._raw(
+            "PUT",
+            f"/sessions/{quote(session_id)}/icon",
+            content=data,
+            headers={"content-type": "application/octet-stream"},
+        )
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise ForgeApiError("non-JSON response from the icon route") from exc
+        if not isinstance(body, dict):
+            raise ForgeApiError("unexpected response shape from the icon route")
+        return body
+
+    async def clear_icon(self, session_id: str) -> None:
+        await self._raw("DELETE", f"/sessions/{quote(session_id)}/icon")

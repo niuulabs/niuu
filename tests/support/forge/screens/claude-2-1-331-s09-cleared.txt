@@ -1,0 +1,13 @@
+←  ☐ Colour  ☒ Size  ✔ Submit  →
+
+Which colour for the bike?
+
+  1. Red
+     Red bike
+  2. Blue
+     Blue bike
+❯ 3. Type something.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · ctrl+g to edit in Vim · Esc to cancel

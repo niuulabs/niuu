@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { getStorageKey, useSkuldChat } from './useSkuldChat';
+import { getStorageKey, presentedFragmentSource, useSkuldChat } from './useSkuldChat';
 
 vi.mock('@niuulabs/query', () => ({
   getAccessToken: () => null,
@@ -130,6 +130,44 @@ describe('identified text across browser live/history handoff', () => {
     expect(result.current.messages).toHaveLength(1);
     expect(result.current.messages[0]?.parts?.map((part) => part.id)).toEqual(['tool', 'a']);
     expect(result.current.messages[0]?.content).toBe('Done');
+  });
+
+  it('keeps the running native turn open when a present-file card split it (LEX-2929)', async () => {
+    const { result } = renderHook(() => useSkuldChat(url, { historyMode: 'none' }));
+    const fragment = { source_turn_id: 'in-progress' };
+    emit({
+      type: 'conversation_history',
+      projection_revision: 'text-items-1:0;presented-1',
+      turns: [
+        {
+          ...turn('before-card', 'Before'),
+          metadata: { present_file_fragment: { ...fragment, call_id: 'call' } },
+        },
+        {
+          id: 'card',
+          role: 'assistant',
+          content: 'report.pdf',
+          parts: [{ type: 'tool_use', id: 'pf_1', name: 'present_file', input: {} }],
+          created_at: '2026-09-08T00:00:01Z',
+          metadata: { present_file: true },
+        },
+        {
+          id: 'in-progress',
+          role: 'assistant',
+          content: '',
+          in_progress: true,
+          parts: [],
+          created_at: '2026-09-08T00:00:02Z',
+          metadata: { present_file_fragment: { ...fragment, rest: true } },
+        },
+      ],
+    });
+    complete('b', 'After the card', 'final_answer');
+    const texts = [
+      ...result.current.messages.flatMap((message) => message.parts ?? []),
+      ...(result.current.streamingParts ?? []),
+    ].map((part) => part.text);
+    expect(texts).toContain('After the card');
   });
 
   it('socket-only native history seeds the stream and accepts same-item completion in place', async () => {
@@ -467,4 +505,24 @@ it('inserts an entirely missing text item at the authoritative position between 
   );
   expect(result.current.messages[0]?.content).toBe('Before\n\nMissing\n\nNewer final');
   expect(result.current.messages).toHaveLength(1);
+});
+
+describe('presentedFragmentSource', () => {
+  const row = (metadata?: Record<string, unknown>) => ({
+    id: 'r',
+    role: 'assistant',
+    content: '',
+    created_at: '2026-09-08T00:00:00Z',
+    metadata,
+  });
+  it('reads the source row of a present-file fragment and nothing else', () => {
+    expect(presentedFragmentSource(row({ present_file_fragment: { source_turn_id: 't' } }))).toBe(
+      't',
+    );
+    expect(presentedFragmentSource(row())).toBeUndefined();
+    expect(presentedFragmentSource(row({ present_file_fragment: 'x' }))).toBeUndefined();
+    expect(presentedFragmentSource(row({ present_file_fragment: { source_turn_id: 1 } }))).toBe(
+      undefined,
+    );
+  });
 });

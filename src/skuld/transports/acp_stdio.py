@@ -22,6 +22,8 @@ Hooks (a subclass MAY override; the defaults are engine-neutral)
     ``_tool_meta(update)``     engine extension descriptor on a ``tool_call`` update
     ``_describe_prompt_error(error)``  user-visible text of a prompt answered with an error
     ``_client_capabilities()`` what ``initialize`` promises the agent the client does
+    ``_on_initialized(result)``  what to do with the ``initialize`` result, before
+                               ``session/new`` (ACP ``authenticate``)
     ``_new_session_params()``  the ``session/new`` params
     ``_on_session_created(result)``  what to do with the ``session/new`` result (the
                                default reads ACP ``thought_level`` effort options and
@@ -275,6 +277,12 @@ class AcpStdioTransport(CLITransport):
             # on the engine's own session management. For now we create fresh.
             params["_meta"] = {"resumeHint": self._requested_session_id}
         return params
+
+    async def _on_initialized(self, result: dict) -> None:
+        """Act on the ``initialize`` result before ``session/new`` (default: nothing).
+
+        An engine whose ACP connection must authenticate first does it here.
+        """
 
     async def _on_session_created(self, result: dict) -> None:
         """Act on the ``session/new`` result: ACP ``thought_level`` effort handling.
@@ -702,6 +710,7 @@ class AcpStdioTransport(CLITransport):
         capabilities = (result or {}).get("agentCapabilities")
         mcp = capabilities.get("mcpCapabilities") if isinstance(capabilities, dict) else None
         self._mcp_capabilities = mcp if isinstance(mcp, dict) else {}
+        await self._on_initialized(result or {})
 
     async def _acp_new_session(self) -> None:
         result = await self._acp_send("session/new", self._new_session_params())

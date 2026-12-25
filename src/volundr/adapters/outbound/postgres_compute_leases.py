@@ -45,8 +45,16 @@ def _lock_key(kind: str, key: str) -> int:
 
 
 class PostgresComputeLeaseRepository(ComputeLeaseRepository):
-    def __init__(self, pool: asyncpg.Pool):
+    def __init__(self, pool: asyncpg.Pool, operation_pool: asyncpg.Pool | None = None):
+        """``operation_pool`` holds the per-allocation operation locks.
+
+        An operation keeps its connection while the guest runtime starts, and a
+        guest's start can call back into Forge (a VM broker fetching its session
+        credential), which reads the session through ``pool``. Separate pools keep
+        those callbacks from waiting for the very starts that wait for them.
+        """
         self._pool = pool
+        self._operation_pool = operation_pool or pool
         self._operation: ContextVar[tuple | None] = ContextVar("compute_operation", default=None)
 
     def _reader(self):
@@ -278,13 +286,28 @@ class PostgresComputeLeaseRepository(ComputeLeaseRepository):
             binding=ComputeSlot.model_validate_json(row["slot"]),
         )
 
+    async def runtime_launch_mark(self, slot_id: UUID) -> str | None:
+        return await self._reader().fetchval(
+            "SELECT runtime_launch_mark FROM compute_slots WHERE id = $1", slot_id
+        )
+
+    async def set_runtime_launch_mark(self, binding: ComputeSlot, mark: str | None) -> None:
+        operation = self._operation.get()
+        if operation is None or operation[0] != binding.allocation_id:
+            raise RuntimeError("Compute updates require ownership of the allocation operation")
+        result = await operation[1].execute(
+            "UPDATE compute_slots SET runtime_launch_mark = $2 WHERE id = $1", binding.id, mark
+        )
+        if result != "UPDATE 1":
+            raise LookupError("Compute slot disappeared during an operation")
+
     @asynccontextmanager
     async def operation(self, lease_id: UUID):
         if self._operation.get() is not None:
             raise RuntimeError("Compute operations cannot be nested")
         # ponytail: one connection per in-flight operation; the DB pool bounds concurrency.
         # No transaction is held over network calls; connection death releases the lock.
-        async with self._pool.acquire() as conn:
+        async with self._operation_pool.acquire() as conn:
             key = _lock_key("lease", str(lease_id))
             locked = await conn.fetchval("SELECT pg_try_advisory_lock($1)", key)
             if not locked:

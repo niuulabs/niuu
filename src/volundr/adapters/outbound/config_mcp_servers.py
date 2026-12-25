@@ -24,12 +24,15 @@ class ConfigMCPServerProvider(MCPServerProvider):
                 env=dict(cfg.env) or None,
                 credential=cfg.credential,
                 credential_key=cfg.credential_key,
+                workload_audience=cfg.workload_audience,
                 default_tools_approval_mode=cfg.default_tools_approval_mode,
                 startup_timeout_sec=cfg.startup_timeout_sec,
                 tool_timeout_sec=cfg.tool_timeout_sec,
                 always_load=cfg.always_load,
                 tools_when_capped=tuple(cfg.tools_when_capped),
                 host_tags=tuple(cfg.host_tags),
+                default=cfg.default,
+                instructions=cfg.instructions.strip(),
             )
 
     def list(self) -> list[MCPServerConfig]:

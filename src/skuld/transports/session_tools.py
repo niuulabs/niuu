@@ -27,7 +27,13 @@ from skuld.session_runtime import write_private_file
 from skuld.transports.mcp_config import build_claude_mcp_payload
 
 PRESENT_FILE_URL_ENV = "FORGE_PRESENT_FILE_URL"
+OPEN_URL_URL_ENV = "FORGE_OPEN_URL_URL"
 FORGE_DESCRIBE_URL_ENV = "FORGE_DESCRIBE_URL"
+FORGE_ICON_URL_ENV = "FORGE_ICON_URL"
+FORGE_NOTIFY_URL_ENV = "FORGE_NOTIFY_URL"
+#: The per-call HTTP timeout of forge-notify / present-file --notify:
+#: ``forge_mcp.broker_request_timeout_s``, which exceeds notify's slowest legal send.
+FORGE_NOTIFY_TIMEOUT_ENV = "FORGE_NOTIFY_TIMEOUT_S"
 FORGE_REQUEST_SECRET_URL_ENV = "FORGE_REQUEST_SECRET_URL"
 BROKER_TOKEN_FILE_ENV = "FORGE_BROKER_TOKEN_FILE"
 CLAUDE_MCP_CONFIG_FILE = "claude-mcp.json"
@@ -42,6 +48,15 @@ routine tool output or intermediate files. A document you will revise (a plan, a
 report) gets `--key <name>` (e.g. `--key plan`): each later present with the same key is its \
 next version, so a reviewer sees v1, v2… of one document instead of unrelated files."""
 
+OPEN_URL_INSTRUCTION = """\
+OPEN A LINK: when the user must see or act on a web page themselves (a login or OAuth consent, a \
+dashboard, a review page), run `open-url <https-url> --reason "…"`. It asks their iPhone or Mac to \
+open it: a card they open with one tap. Add `--wait` when your next step depends on it (a login): \
+it blocks until they open (exit 0) or decline (3) it, or it expires (4); the default wait is 90 s. \
+It prints the request id on stderr at once: for longer waits, poll `open-url --status <id>` rather \
+than outlast your tool's timeout. Never for pages you can fetch yourself, and never put secrets in \
+the URL or the reason."""
+
 FORGE_NOTIFY_INSTRUCTION = """\
 NOTIFICATIONS: the `{server}` MCP server's `notify` tool sends the user a notification about this \
 session (inline in the chat, in the Forge Activities feed and, through their rules, on their \
@@ -52,7 +67,10 @@ both are questions, sent with question=true and an ask, see below), and when a f
 work (kind=error). Never notify for turn \
 ends, chat replies, plans or progress; if in doubt, don't. Title: the outcome or the ask in one \
 plain line; body: at most one short sentence of new context. Link artifacts (PRs, presented \
-files). The same server's `environment` tool describes where this session runs.
+files). When the outcome IS a file, make it the notification in one line: \
+`present-file <path> --notify "title" [--summary "…"]` (presents it and notifies with it \
+attached); `forge-notify --kind … --title … [--attach <path> …]` sends one from a script. \
+The same server's `environment` tool describes where this session runs.
 
 QUESTIONS: """ + QUESTION_STANDARD.replace("{", "{{").replace("}", "}}")
 
@@ -94,16 +112,24 @@ def memory_context_instruction(text: str) -> str:
     return f"{MEMORY_CONTEXT_HEADING}\n\n{MEMORY_CONTEXT_PREAMBLE}\n\n{text.strip()}"
 
 
+SESSION_ICON_INSTRUCTION = """\
+SESSION ICON: if this session has a clear identity (a project, a person, a product), register its \
+icon once when it starts with `forge-icon <path>` (a square PNG, JPEG or HEIC, 64-2048 px, at most \
+2 MiB; `forge-icon --clear` removes it). The `{server}` MCP server's `set_session_icon` tool does \
+the same. Never generate a new icon every turn."""
+
+
 def capability_instructions(*, forge_mcp_server: str | None, memory_context: str = "") -> str:
     """The capability text for a session.
 
-    present-file always; notify, descriptions and secret requests when the MCP is on;
-    the memory context pack (already fetched) when memory is on.
+    present-file and open-url always; notify, descriptions, the session icon and secret
+    requests when the MCP is on; the memory context pack (already fetched) when memory is on.
     """
-    parts = [PRESENT_FILE_INSTRUCTION]
+    parts = [PRESENT_FILE_INSTRUCTION, OPEN_URL_INSTRUCTION]
     if forge_mcp_server:
         parts.append(FORGE_NOTIFY_INSTRUCTION.format(server=forge_mcp_server))
         parts.append(SESSION_DESCRIPTION_INSTRUCTION.format(server=forge_mcp_server))
+        parts.append(SESSION_ICON_INSTRUCTION.format(server=forge_mcp_server))
         parts.append(SECRETS_INSTRUCTION.format(server=forge_mcp_server))
     if pack := memory_context_instruction(memory_context):
         parts.append(pack)

@@ -24,7 +24,7 @@ present-file <path> [--caption "short note"] [--title "Display Name.ext"]
 - `--title` — override the display name (defaults to the file's basename).
 
 On success it prints `{"file_id": "...", "name": "...", "size": ..., "mime": "..."}`. On failure it
-prints the error and exits non-zero: missing file → exit 4, outside the workspace and home → 400
+prints the error and exits 1: missing file → 404, outside the workspace and home → 400
 (the message names both roots and the remedy), too large → 413, and the host's presented-file quota
 full → 507 (`presented_files.max_total_bytes`).
 
@@ -35,6 +35,35 @@ present-file ~/tmp/report.pdf --caption "The Q3 analysis you asked for."
 present-file apps/chat/build-screenshots/build-42/dashboard.png --title "Build 42 — Dashboard"
 mkdir -p ~/tmp && cp /tmp/diagram.svg ~/tmp/ && present-file ~/tmp/diagram.svg
 ```
+
+## The document is the notification: `--notify`
+
+When the file IS the outcome the user should hear about (a digest, a report, a finished
+analysis), add `--notify "title"`: the file is presented as above (same card), then one
+`milestone` notification is sent with that file as its primary attachment, so one tap on the
+phone opens it. This needs the session's Forge MCP (exit 3 otherwise, and nothing is presented).
+
+```bash
+present-file out/digest-1400.md --notify "Afternoon digest: 3 things need you" \
+  --summary "Pricing call moved to Thu; 2 PRs shipped." --stream digest --passive
+```
+
+- `--summary` — the notification body (one short sentence).
+- `--private` — `sensitivity=private`, only when the content itself is sensitive.
+- `--passive` — `delivery=passive`, for routine reports and digests.
+- `--stream <s>` — grouping key (`[a-z0-9-]`, up to 40), e.g. `digest`.
+- `--correlation-id <id>` / `--supersedes <id>` — name this one, and replace an earlier one.
+
+It prints the present-file result with a `notification` key (`{notification_id, state,
+attachments}`). If the notification is refused, the card stays in the conversation, the
+command exits 1 and says so, with the command that sends only the notification with the
+copy already presented (`forge-notify … --attach-file-id pf_…`); do not present the file
+again. A bad `--stream`, a title that is too long or a file over the attachment limit is
+refused before anything is presented (exit 2).
+
+Same etiquette as the notify tool: notify for milestones, decisions, blockers and failures,
+never for progress. For several files, or a notification without a card, use
+`forge-notify --kind milestone --title "..." --attach a.pdf --attach b.png` (`forge-notify --help`).
 
 ## When to use it
 

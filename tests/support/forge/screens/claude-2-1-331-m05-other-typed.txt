@@ -1,0 +1,17 @@
+←  ☒ Fruit  ✔ Submit  →
+
+Which fruits should go in the salad?
+
+  1. [ ] Apple
+         Crisp
+  2. [✔] Banana
+         Soft
+  3. [ ] Cherry
+         Sweet
+❯ 4. [✔] A custom fruit answer that is long enough to wrap past the right edge of this pane, which is one hundred and
+         twenty columns wide
+     Submit
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  5. Chat about this
+
+Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel

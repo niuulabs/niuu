@@ -52,7 +52,13 @@ class InMemoryDeliveries(MessageDeliveryRepository):
         row.update(status=status, error=error)
         return MessageDelivery(request_id, status, error=error)
 
-    async def get(self, session_id, request_id):
+    async def refuse(self, session_id, request_id, payload_hash, error):
+        raise AssertionError("a broker never refuses a message on Forge's behalf")
+
+    async def reopen(self, session_id, request_id, payload_hash):
+        raise AssertionError("a broker never lifts Forge's refusal")
+
+    async def get(self, session_id, request_id, payload_hash=None):
         row = self.rows.get(request_id)
         if row is None:
             return None
@@ -512,3 +518,29 @@ def _refused(status: int) -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError(
         str(status), request=request, response=httpx.Response(status, request=request)
     )
+
+
+@pytest.mark.parametrize("sender", [None, {"kind": "agent", "sub_kind": "automation"}])
+async def test_a_person_only_harness_is_not_handed_an_agents_first_message(forge, sender):
+    """agy.human_input_only: only a first message a person wrote reaches the model."""
+    transport = harness()
+    transport.human_input_only = True
+    broker = await forge.boot(transport)
+    broker._settings.session.initial_prompt_sender = sender
+
+    await broker._auto_start_transport()
+
+    assert sent(transport) == []
+    [failure] = frames(broker, "user_delivery_failed")
+    assert "typed by a person only" in failure["error"]
+
+
+async def test_a_person_only_harness_takes_the_users_first_message(forge):
+    transport = harness()
+    transport.human_input_only = True
+    broker = await forge.boot(transport)
+    broker._settings.session.initial_prompt_sender = {"kind": "user"}
+
+    await broker._auto_start_transport()
+
+    assert sent(transport) == [PROMPT]

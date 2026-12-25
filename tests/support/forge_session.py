@@ -58,6 +58,10 @@ class DeliveringPodManager(MockPodManager):
     def delivers_forge_session_token(self) -> bool:
         return True
 
+    @property
+    def carries_claude_stream(self) -> bool:
+        return True
+
 
 class InMemoryUsers:
     def __init__(self) -> None:
@@ -169,11 +173,15 @@ def build_forge_app(
     project_members: Any = None,
     no_notifications: bool = False,
     router_kwargs: dict[str, Any] | None = None,
+    pod_manager: Any = None,
+    message_log: Any = None,
     **service_kwargs: Any,
 ):
     """The Forge app slice. ``tokens=None`` builds one; pass ``False`` for none."""
     sessions = InMemorySessionRepository()
-    pod_manager = DeliveringPodManager()
+    pod_manager = pod_manager if pod_manager is not None else DeliveringPodManager()
+    if hasattr(pod_manager, "set_session_repository"):
+        pod_manager.set_session_repository(sessions)  # as volundr.main composes it
     minted = token_service() if tokens is None else tokens or None
     session_service = SessionService(
         sessions,
@@ -219,6 +227,7 @@ def build_forge_app(
             members=members,
             users=InMemoryUsers(),
         )
+    app.state.project_service = project_service
     participants = make_session_participant_service(
         session_service, project_members=project_members
     )
@@ -229,9 +238,11 @@ def build_forge_app(
             session_participant_service=participants,
             presented_file_store=presented_file_store,
             project_service=project_service,
+            message_log=message_log,
             **(router_kwargs or {}),
         )
     )
+    app.state.message_log = message_log  # as volundr.main composes it
     if presented_file_store is not None:
         from volundr.adapters.inbound.rest_presented_files import create_presented_files_router
         from volundr.domain.presented_files import PresentedFileQuota

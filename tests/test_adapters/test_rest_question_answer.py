@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from niuu.domain.models import Principal
@@ -20,8 +20,10 @@ from tests.conftest import (
     InMemoryStatsRepository,
     make_session_participant_service,
 )
+from tests.support.message_deliveries import InMemoryMessageDeliveries
 from tests.test_domain.test_question_state import ASK
 from tests.test_domain.test_question_state import _service as question_service
+from volundr.adapters.inbound import rest
 from volundr.adapters.inbound.rest import create_router
 from volundr.config import LocalMountsConfig
 from volundr.domain.models import GitSource, Session, SessionStatus
@@ -89,6 +91,7 @@ def world(repository: InMemorySessionRepository, pod_manager):
             stats,
             pricing_provider=InMemoryPricingProvider(),
             session_participant_service=make_session_participant_service(sessions),
+            message_deliveries=InMemoryMessageDeliveries(),
         )
     )
 
@@ -239,6 +242,37 @@ def test_an_undelivered_answer_stays_recorded_and_says_to_retry(world):
     assert "retry with the same request_id" in detail["message"]
     assert detail["question"]["state"] == "answered"
     assert len(questions.events) == 1
+
+
+def test_an_answer_a_broker_may_have_does_not_say_to_retry(world):
+    """This broker keeps no delivery record and gave no sign: sending again could answer twice."""
+    client, _, _, questions, question = world
+
+    response, _ = _answer(client, question, _Socket(ack=None))
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail["code"] == "answer_unconfirmed"
+    assert "check the conversation" in detail["message"] and "retry" not in detail["message"]
+    assert detail["question"]["state"] == "answered"
+    assert len(questions.events) == 1
+
+
+def test_an_answer_forge_could_not_record_is_unconfirmed_and_safe_to_retry(world):
+    client, _, _, _, question = world
+    unrecorded = HTTPException(
+        503,
+        "Delivery is unconfirmed; retry with the same request_id.",
+        headers={"x-forge-error-code": "message_claim_unavailable"},
+    )
+
+    with patch.object(rest, "exchange_message", AsyncMock(side_effect=unrecorded)):
+        response, _ = _answer(client, question, _Socket())
+
+    detail = response.json()["detail"]
+    assert (response.status_code, detail["code"]) == (503, "answer_unconfirmed")
+    assert "retry with the same request_id" in detail["message"]
+    assert "not delivered" not in detail["message"]
 
 
 def test_a_session_credential_cannot_answer(world):
