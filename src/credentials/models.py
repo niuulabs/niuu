@@ -23,6 +23,8 @@ class MCPServerConfig:
     #: The session owner's stored credential whose ``credential_key`` is sent to ``url``.
     credential: str = ""
     credential_key: str = "token"
+    #: The audience of the session's own workload token, sent to ``url`` instead.
+    workload_audience: str = ""
     default_tools_approval_mode: str | None = None
     startup_timeout_sec: float | None = None
     tool_timeout_sec: float | None = None

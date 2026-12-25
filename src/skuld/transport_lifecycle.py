@@ -26,6 +26,7 @@ from skuld.personas.registry import projector_for
 from skuld.session_artifacts import _capture_git_workspace_checkpoint
 from skuld.session_programs import ProgramInstaller
 from skuld.session_runtime import write_private_file
+from skuld.workload_servers import WorkloadServers
 
 logger = logging.getLogger("skuld.broker")
 
@@ -217,16 +218,21 @@ class TransportLifecycleMixin:
         return transport
 
     async def _install_session_programs(self) -> None:
-        """Install the programs the session's MCP servers run. Raises ProgramError."""
+        """Install what the session's MCP servers run and get the tokens they take.
+
+        Raises ProgramError.
+        """
         programs = self._settings.programs
         installer = ProgramInstaller(
             Path(self._settings.programs_path),
             connect_timeout_s=programs.connect_timeout_seconds,
             read_timeout_s=programs.read_timeout_seconds,
         )
-        self._installed_mcp_servers = await asyncio.to_thread(
-            installer.resolve, list(self._settings.mcp_servers)
+        installed = await asyncio.to_thread(installer.resolve, list(self._settings.mcp_servers))
+        self._workload_servers = WorkloadServers(
+            self._session_runtime.root, self._exchange_workload_token
         )
+        self._installed_mcp_servers = await self._workload_servers.resolve(installed)
 
     def _require_mcp_support(self, cls: type, sig: inspect.Signature) -> None:
         """Refuse a harness that would silently drop a server the session asked for."""
@@ -596,6 +602,8 @@ class TransportLifecycleMixin:
         # Drain and stop the durable event-log worker so the last turn persists
         await self._stop_event_log()
 
+        if self._workload_servers is not None:
+            await self._workload_servers.stop()
         if self._activity_heartbeat_task is not None:
             self._activity_heartbeat_task.cancel()
             await asyncio.gather(self._activity_heartbeat_task, return_exceptions=True)

@@ -561,6 +561,15 @@ class MCPServerEntry(BaseModel):
     credential_key: str = Field(
         default="token", min_length=1, description="Field of `credential` that holds the token."
     )
+    workload_audience: str = Field(
+        default="",
+        description=(
+            "Instead of `credential`: the session signs in to `url` as itself, with its "
+            "workload identity exchanged for a token of this audience alone. The exchange's "
+            "`workload_identity.audiences` must list it. A session without a workload "
+            "identity does not start with this server."
+        ),
+    )
     default_tools_approval_mode: Literal["auto", "prompt", "writes", "approve"] | None = Field(
         default=None,
         description="Codex's approval mode for the server's tools; unset keeps the harness's own.",
@@ -613,6 +622,11 @@ class MCPServerEntry(BaseModel):
             raise ValueError(
                 f"mcp_servers entry {self.name!r}: credential is the token sent to a url; "
                 "set url or leave credential out"
+            )
+        if self.workload_audience and (not self.url or self.credential):
+            raise ValueError(
+                f"mcp_servers entry {self.name!r}: workload_audience is for a url, and takes "
+                "the place of credential"
             )
         return self
 

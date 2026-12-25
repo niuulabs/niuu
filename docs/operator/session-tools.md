@@ -36,6 +36,12 @@ mcpServers:
   Settings → Credentials; its field `token` (or `credential_key`) is sent to `url` as a bearer
   token. The token stays in the credential store: the config only names it. A launch spec
   cannot attach such a server, and a session on OpenShell cannot have one.
+- `workload_audience` (with `url`, instead of `credential`) signs the session in to the server
+  as itself, for a server that knows the cluster's identities. Its workload identity is
+  exchanged for a token of that audience alone, so the server cannot use it anywhere else; it is
+  renewed while the session runs. List the audience in `workloadIdentity.audiences` of the
+  Forge that answers the exchange. A session without a workload identity does not start with
+  such a server. A launch spec may attach it, by name.
 - A `url` server is sent the session's id and name with every request, in the headers
   `X-Niuu-Session-Id` and `X-Niuu-Session-Name` (both percent-encoded UTF-8), so that it can
   attribute work to the niuu session. They are the session's as it starts; a rename reaches
