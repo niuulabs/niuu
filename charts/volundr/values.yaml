@@ -222,6 +222,43 @@ previewCache:
 notificationThumbnails:
   # -- Writable directory for the thumbnail renderer (on the /tmp scratch volume)
   workDir: /tmp/notification-thumbnails
+  # Render in a pod of its own instead of inside Völundr's. Attachments are untrusted, and
+  # Chromium's sandbox cannot start under the RuntimeDefault seccomp profile, so HTML and
+  # Markdown need this: the pod runs Völundr's image with no secrets, no service account
+  # token and no outbound network (its NetworkPolicy, which the CNI must enforce).
+  renderer:
+    # -- Run the thumbnail renderer as its own Deployment and send attachments to it
+    enabled: false
+    # -- Number of renderer replicas
+    replicaCount: 1
+    # -- Port the renderer listens on
+    port: 8083
+    # -- Size limit of its /tmp (the attachment being rendered and Chromium's profile)
+    scratchSizeLimit: 2Gi
+    # -- Pod-level security context
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
+      fsGroup: 1000
+      seccompProfile:
+        type: RuntimeDefault
+    # -- Container-level security context
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 1000
+      capabilities:
+        drop:
+          - ALL
+    # -- Renderer resources
+    resources:
+      requests:
+        cpu: 50m
+        memory: 256Mi
+      limits:
+        cpu: "2"
+        memory: 2Gi
 
 scratch:
   # -- Size limit for the /tmp emptyDir (the root filesystem is read-only). It holds

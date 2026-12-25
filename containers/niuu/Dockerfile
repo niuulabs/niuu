@@ -155,9 +155,13 @@ ARG OS_PACKAGES_REFRESH=
 # sshd as a sidecar; registered hosts behind NAT log in as niuu-connect, which has no
 # password and no shell ('*' rather than a locked '!', which sshd would refuse). No sshd
 # runs otherwise, and the image carries no host keys: the endpoint mounts its own.
+# chromium-headless-shell, poppler-utils and the fonts: attachment thumbnails (HTML,
+# Markdown and PDF), rendered by volundr.thumbnail_service in a pod of its own.
 RUN apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         git openssh-client openssh-server libnss-wrapper ca-certificates curl \
+        chromium-headless-shell poppler-utils \
+        fonts-dejavu-core fonts-liberation fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
     && useradd --system --no-create-home --home-dir /nonexistent \
         --shell /usr/sbin/nologin niuu-connect \
@@ -212,6 +216,8 @@ RUN --network=none --mount=type=bind,source=tests/container/switchyard_runtime.p
     test -f /tmp/switchyard-tests-passed && python /tmp/verify_switchyard.py
 RUN --network=none --mount=type=bind,source=tests/container/observability_runtime.py,target=/tmp/verify_observability.py \
     python /tmp/verify_observability.py
+RUN --network=none --mount=type=bind,source=tests/container/thumbnail_runtime.py,target=/tmp/verify_thumbnails.py \
+    python /tmp/verify_thumbnails.py
 
 EXPOSE 8082
 
