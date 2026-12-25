@@ -7,13 +7,11 @@ import type {
   ClusterResourceInfo,
   IntegrationConnection,
   VolundrModel,
-  VolundrLaunchSpec,
   VolundrTarget,
   VolundrWorkspace,
 } from '../models/volundr.model';
 import {
   aggregateResourceCapacity,
-  buildPresetComparisonPayload,
   buildPresetPayload,
   buildPresetRuntimePayload,
   buildResourceConfig,
@@ -31,7 +29,6 @@ import {
   getDefinitionRune,
   getResourceErrors,
   getTargetTagOptions,
-  hasPresetBackedRuntime,
   isModelCompatibleWithDefinition,
   getMatchingTargets,
   normalizeDefinitionKey,
@@ -413,25 +410,13 @@ describe('LaunchWizard helpers', () => {
     });
   });
 
-  it('normalizes environment variables and detects preset-backed runtime features', () => {
+  it('normalizes environment variables and builds preset payloads', () => {
     expect(
       normalizeEnvVars([
         { key: ' LOG_LEVEL ', value: 'debug' },
         { key: '', value: 'ignored' },
       ]),
     ).toEqual({ LOG_LEVEL: 'debug' });
-    expect(hasPresetBackedRuntime(makeForm())).toBe(false);
-    expect(
-      hasPresetBackedRuntime(
-        makeForm({ mcpServers: [{ name: 'filesystem', type: 'stdio', command: 'uvx' }] }),
-      ),
-    ).toBe(true);
-    expect(hasPresetBackedRuntime(makeForm({ envVars: [{ key: 'A', value: '1' }] }))).toBe(true);
-    expect(hasPresetBackedRuntime(makeForm({ setupScripts: ['echo hi'] }))).toBe(true);
-    expect(hasPresetBackedRuntime(makeForm({ personaName: 'reviewer' }))).toBe(true);
-    expect(
-      hasPresetBackedRuntime(makeForm({ workloadConfig: { a2aCardUrl: 'https://agent.test' } })),
-    ).toBe(true);
     expect(
       buildWorkloadConfig(
         makeForm({ workloadConfig: { persona: 'old', a2aCardUrl: 'https://agent.test' } }),
@@ -503,42 +488,6 @@ describe('LaunchWizard helpers', () => {
     expect(
       buildPresetPayload(makeForm({ personaName: 'reviewer' }), 'persona-spec').workloadConfig,
     ).toEqual({ persona: 'reviewer' });
-  });
-
-  it('copies existing preset state into comparison payloads', () => {
-    const preset: VolundrLaunchSpec = {
-      id: 'preset-1',
-      scope: 'user',
-      name: 'Saved preset',
-      description: 'desc',
-      isDefault: false,
-      sessionDefinition: null,
-      repos: [],
-      workspaceLayout: {},
-      cliTool: 'claude',
-      workloadType: 'skuld-claude',
-      model: 'sonnet-primary',
-      systemPrompt: 'system',
-      resourceConfig: { cpu: '2' },
-      mcpServers: [],
-      terminalSidecar: { enabled: true, allowedCommands: [] },
-      skills: [],
-      rules: [],
-      envVars: { LOG_LEVEL: 'debug' },
-      envSecretRefs: ['GITHUB_TOKEN'],
-      source: { type: 'git', repo: 'github.com/niuulabs/volundr', branch: 'main' },
-      integrationIds: ['int-1'],
-      setupScripts: ['echo hi'],
-      workloadConfig: {},
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    expect(buildPresetComparisonPayload(preset)).toMatchObject({
-      name: 'Saved preset',
-      envVars: { LOG_LEVEL: 'debug' },
-      source: { type: 'git', repo: 'github.com/niuulabs/volundr', branch: 'main' },
-    });
   });
 });
 
