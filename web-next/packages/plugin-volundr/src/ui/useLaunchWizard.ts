@@ -23,9 +23,7 @@ import { errorText } from './errorText';
 import { useRunsAs } from './hooks/useRunsAs';
 import { offeredTools, useSessionTools } from './hooks/useSessionTools';
 import {
-  buildPresetComparisonPayload,
   buildPresetPayload,
-  buildPresetRuntimePayload,
   buildResourceConfig,
   buildSessionSource,
   buildWorkloadConfig,
@@ -36,7 +34,6 @@ import {
   getMatchingTargets,
   getResourceErrors,
   getTargetTagOptions,
-  hasPresetBackedRuntime,
   launchSpecRef,
   normalizeDefinitionKey,
   pickDefaultModelForDefinition,
@@ -506,33 +503,12 @@ export function useLaunchWizard({ open, initialLaunchSpecRef, initialForm }: Lau
     setLaunching(true);
 
     try {
-      let launchSpec: string | undefined;
-      let launchSpecId: string | undefined;
+      // Launching never writes a launch spec: the Forge reads none that a person saved,
+      // and saving one is what the "save as launch spec" button is for.
       const selectedPreset = presets.find((preset) => launchSpecRef(preset) === form.presetId);
-      const currentPresetPayload = buildPresetRuntimePayload(
-        form,
-        selectedPreset?.name ?? `${effectiveSessionName}-runtime`,
-      );
-
-      if (
-        hasPresetBackedRuntime(form) &&
-        (!selectedPreset ||
-          JSON.stringify(buildPresetComparisonPayload(selectedPreset)) !==
-            JSON.stringify(currentPresetPayload))
-      ) {
-        const savedPreset = await volundr.saveLaunchSpec(currentPresetPayload);
-        launchSpecId = savedPreset.id ?? undefined;
-        launchSpec = undefined;
-        setPresets((current) => {
-          const next = current.filter((preset) => preset.id !== savedPreset.id);
-          return [...next, savedPreset];
-        });
-        setForm((current) => ({ ...current, presetId: launchSpecRef(savedPreset) }));
-      } else if (selectedPreset?.scope === 'system') {
-        launchSpec = selectedPreset.name;
-      } else if (selectedPreset?.id) {
-        launchSpecId = selectedPreset.id;
-      }
+      const launchSpec = selectedPreset?.scope === 'system' ? selectedPreset.name : undefined;
+      const launchSpecId =
+        selectedPreset?.scope === 'user' ? (selectedPreset.id ?? undefined) : undefined;
 
       const session = await volundr.startSession({
         name: effectiveSessionName,

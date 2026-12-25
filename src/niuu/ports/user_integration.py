@@ -28,3 +28,14 @@ class UserIntegrationPort(ABC):
         user_id: str,
     ) -> GitProvider | None:
         """Return the first git provider that supports *repo_url* for *user_id*."""
+
+    @abstractmethod
+    async def find_own_git_provider_for(
+        self,
+        repo_url: str,
+        user_id: str,
+    ) -> GitProvider | None:
+        """Like :meth:`find_git_provider_for`, but only the user's own connections.
+
+        Never returns a provider that holds the platform's shared credentials.
+        """

@@ -403,7 +403,7 @@ describe('LaunchWizard', () => {
     );
   });
 
-  it('serializes advanced runtime settings into a preset before launch when needed', async () => {
+  it('launches with runtime settings without saving a launch spec', async () => {
     const service = createMockVolundrService();
     const saveLaunchSpec = vi.spyOn(service, 'saveLaunchSpec');
     const startSession = vi.spyOn(service, 'startSession');
@@ -423,12 +423,42 @@ describe('LaunchWizard', () => {
     await waitFor(() => expect(screen.getByTestId('wizard-next')).toBeEnabled());
     fireEvent.click(screen.getByTestId('wizard-next'));
 
-    await waitFor(() => expect(saveLaunchSpec).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(startSession).toHaveBeenCalled());
     expect(startSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        launchSpecId: expect.stringMatching(/^spec-/),
-      }),
+      expect.objectContaining({ launchSpec: undefined, launchSpecId: undefined }),
     );
+    expect(saveLaunchSpec).not.toHaveBeenCalled();
+  });
+
+  it('launches a saved launch spec by id without writing it again', async () => {
+    const service = createMockVolundrService();
+    const [template] = await service.getLaunchSpecs();
+    const saved = await service.saveLaunchSpec({
+      ...template!,
+      id: undefined,
+      name: 'my-saved-spec',
+      description: 'Saved with a description',
+      envVars: { LOG_LEVEL: 'debug' },
+    });
+    const saveLaunchSpec = vi.spyOn(service, 'saveLaunchSpec');
+    const startSession = vi.spyOn(service, 'startSession');
+    wrap(true, vi.fn(), service);
+
+    await advanceToRuntime();
+    const presetField = screen.getByText('Load launch spec').closest('.niuu-field');
+    const presetSelect = presetField?.querySelector('select') as HTMLSelectElement;
+    await within(presetSelect).findByRole('option', { name: /my-saved-spec/ });
+    fireEvent.change(presetSelect, { target: { value: saved.id } });
+    fireEvent.click(screen.getByTestId('wizard-next'));
+    await screen.findByTestId('step-confirm-content');
+    await waitFor(() => expect(screen.getByTestId('wizard-next')).toBeEnabled());
+    fireEvent.click(screen.getByTestId('wizard-next'));
+
+    await waitFor(() => expect(startSession).toHaveBeenCalled());
+    expect(startSession).toHaveBeenCalledWith(
+      expect.objectContaining({ launchSpec: undefined, launchSpecId: saved.id }),
+    );
+    expect(saveLaunchSpec).not.toHaveBeenCalled();
   });
 
   it('can switch advanced runtime settings into yaml mode', async () => {
