@@ -16,15 +16,25 @@ from niuu.domain.models import (
     RegisteredInstance,
 )
 from niuu.domain.project_team import TeamMemberships
-from niuu.domain.services.token_scope import scoped_credential_claims
+from niuu.ports.credentials import CredentialStorePort
 from niuu.ports.http_auth import HttpAuthPort
-from ting.adapters.inbound.auth import current_bearer_token
+from ting.adapters.owner_logins import OwnerLogins, own_request_token, request_token
 
 logger = logging.getLogger(__name__)
 
 
+#: Which projects the login it is asked with is on, and whose login that is.
+MEMBERSHIPS_PATH = "/api/v1/forge/projects/memberships"
+
+
 class GuildInstanceRegistryClient:
-    """Discover registered runtime instances from Guild's shared registry API."""
+    """Discover registered runtime instances from Guild's shared registry API.
+
+    With ``owner_credentials``, the Guild is asked with a login that acts for the person
+    being asked about (see :class:`OwnerLogins`); ``owner_logins`` is that rule, for the
+    other places that act for them. Without it, the request's own token or else Ting's
+    login is presented, whoever is asked about.
+    """
 
     def __init__(
         self,
@@ -32,10 +42,18 @@ class GuildInstanceRegistryClient:
         *,
         timeout: float = 30.0,
         auth: HttpAuthPort | None = None,
+        owner_credentials: CredentialStorePort | None = None,
+        owner_credential_name: str = "",
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._client = httpx.AsyncClient(base_url=self._base_url, timeout=timeout)
         self._auth = auth
+        self._login_user_id: str | None = None
+        self.owner_logins: OwnerLogins | None = None
+        if owner_credentials is not None:
+            self.owner_logins = OwnerLogins(
+                owner_credentials, owner_credential_name, self.login_user_id
+            )
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -44,10 +62,7 @@ class GuildInstanceRegistryClient:
         response = await self._client.get(
             "/api/v1/niuu/instances",
             params={"kind": InstanceKind.VOLUNDR.value, "enabledOnly": "true"},
-            headers=_principal_headers(
-                principal,
-                auth_headers=self._auth.headers() if self._auth else None,
-            ),
+            headers=await self._headers(principal),
         )
         response.raise_for_status()
         payload = response.json()
@@ -71,20 +86,46 @@ class GuildInstanceRegistryClient:
             user_id=owner_id, email="", tenant_id="default", roles=["volundr:developer"]
         )
         response = await self._client.post(
-            "/api/v1/forge/projects/memberships",
+            MEMBERSHIPS_PATH,
             json={"project_ids": project_ids},
-            headers=_principal_headers(
-                principal, auth_headers=self._auth.headers() if self._auth else None
-            ),
+            headers=await self._headers(principal),
         )
         response.raise_for_status()
         known = TeamMemberships.model_validate(response.json())
         if known.user_id != owner_id:
             raise PermissionError(
-                f"the Guild answered for {known.user_id!r}, not {owner_id!r}: Ting's credential "
-                "for the Guild (guild_registry.auth) does not act for this owner"
+                f"the Guild answered for {known.user_id!r}, not {owner_id!r}: the login Ting "
+                "presented (guild_registry.auth, or the owner's stored token) does not act "
+                "for this owner"
             )
         return known
+
+    async def login_user_id(self) -> str | None:
+        """Who Ting's own login to the Guild acts for; ``None`` when Ting has no login."""
+        if self._login_user_id is not None:
+            return self._login_user_id
+        headers = dict(self._auth.headers()) if self._auth else {}
+        if not headers:
+            return None
+        response = await self._client.post(
+            MEMBERSHIPS_PATH, json={"project_ids": []}, headers=headers
+        )
+        response.raise_for_status()
+        self._login_user_id = TeamMemberships.model_validate(response.json()).user_id
+        return self._login_user_id
+
+    async def _headers(self, principal: Principal) -> dict[str, str]:
+        if self.owner_logins is None:
+            token = request_token()
+        else:
+            token = own_request_token(principal.user_id) or await self.owner_logins.token_for(
+                principal.user_id
+            )
+        return _principal_headers(
+            principal,
+            auth_headers=self._auth.headers() if self._auth else None,
+            token=token,
+        )
 
     async def get_volundr_target(
         self,
@@ -101,6 +142,7 @@ def _principal_headers(
     principal: Principal,
     *,
     auth_headers: Mapping[str, str] | None = None,
+    token: str | None = None,
 ) -> dict[str, str]:
     headers = dict(auth_headers or {})
     principal_headers = {
@@ -109,13 +151,7 @@ def _principal_headers(
         "x-auth-tenant": principal.tenant_id,
         "x-auth-roles": ",".join(principal.roles),
     }
-    token = current_bearer_token()
-    # A scoped credential (a resident's build token, a developer child token)
-    # is admitted only on its own entry points; Guild's instance registry is
-    # not one, so forwarding it turned every scoped A2A launch into a 403 on
-    # the target lookup. Use Ting's own credential for those, as the Forge
-    # path already does (a2a._downstream_auth_token).
-    if token and scoped_credential_claims(token) is None:
+    if token:
         headers = {key: value for key, value in headers.items() if key.lower() != "authorization"}
         headers["authorization"] = f"Bearer {token}"
     headers.update(principal_headers)

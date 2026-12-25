@@ -165,6 +165,15 @@ class GuildRegistryConfig(BaseModel):
     base_url: str = Field(default="")
     timeout_seconds: float = Field(default=30.0)
     auth: HttpAuthAdapterConfig = Field(default_factory=HttpAuthAdapterConfig)
+    owner_token_credential: str = Field(
+        default="ting-access-token",
+        min_length=1,
+        description=(
+            "The user credential (key 'token') holding a person's access token. Ting's own "
+            "login to the Guild and the Forges acts for one person; for anyone else it "
+            "presents the token they stored here, and does nothing for them without it."
+        ),
+    )
 
 
 class ReviewConfig(BaseModel):

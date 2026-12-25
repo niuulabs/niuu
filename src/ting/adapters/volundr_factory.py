@@ -10,6 +10,7 @@ from niuu.domain.models import Principal, RegisteredInstance
 from niuu.ports.credentials import CredentialStorePort
 from niuu.ports.http_auth import HttpAuthPort
 from ting.adapters.guild_instances import GuildInstanceRegistryClient
+from ting.adapters.owner_logins import OwnerLogins, OwnerTokenMissingError
 from ting.adapters.volundr_http import VolundrHTTPAdapter
 from ting.ports.volundr import VolundrPort
 
@@ -142,11 +143,13 @@ class VolundrAdapterFactory:
         *,
         allow_unauthenticated: bool = False,
         target_auth: HttpAuthPort | None = None,
+        owner_logins: OwnerLogins | None = None,
     ) -> None:
         self._registry = registry
         self._credential_store = credential_store
         self._allow_unauthenticated = allow_unauthenticated
         self._target_auth = target_auth
+        self._owner_logins = owner_logins
 
     async def for_owner(self, owner_id: str) -> list[VolundrPort]:
         """Return all authenticated VolundrHTTPAdapter instances for *owner_id*.
@@ -252,10 +255,15 @@ class VolundrAdapterFactory:
         unresolved = 0
         try:
             instances = await self._registry.list_volundr_targets(principal)
+        except OwnerTokenMissingError:
+            raise
         except Exception as exc:
             raise GuildRegistryUnavailableError(
                 f"Failed to load Volundr targets from Guild for owner {owner_id}: {exc}"
             ) from exc
+
+        # A Forge with no credential of its own gets the owner's login, never another's.
+        owner_token = await self._owner_logins.token_for(owner_id) if self._owner_logins else None
 
         for instance in sorted(
             instances,
@@ -285,7 +293,7 @@ class VolundrAdapterFactory:
                 adapters.append(
                     VolundrHTTPAdapter(
                         base_url=instance.base_url,
-                        api_key=token,
+                        api_key=token if credential_name else owner_token,
                         name=instance.name,
                         target_id=instance.id,
                         tags=instance.tags,
