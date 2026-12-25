@@ -156,6 +156,7 @@ def loopback() -> Iterator[FakeLoopback]:
         yield fake
     finally:
         fake.server.shutdown()
+        fake.server.server_close()
 
 
 @pytest.fixture

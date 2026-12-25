@@ -70,10 +70,11 @@ def inspect_junit(path: Path, *, strict_skips: bool = False) -> dict:
     return result
 
 
-# A test still running after this long is stuck (the whole unit lane takes ~6 min): pytest's
-# faulthandler then prints every thread's stack, so a hang that runs into --timeout names its
-# test in the log. It only reports; the run's own --timeout still decides the failure.
-STALL_REPORT_S = 300
+# A test still running after this long is stuck: pytest's faulthandler then prints every thread's
+# stack, so a hang that runs into --timeout names its test in the log. It only reports; the run's
+# own --timeout still decides the failure. The unit lane takes ~10 of its 15 min, so a hang in its
+# last tests has to be reported well within the other five.
+STALL_REPORT_S = 120
 
 
 def command_for(lane: str, report: Path, *, coverage: bool = False) -> list[str]:

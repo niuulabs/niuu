@@ -811,13 +811,26 @@ class TestRenderProgram:
 
 
 class TestDevToolsPipe:
+    @pytest.fixture(autouse=True)
+    def _closed_after(self) -> Iterator[None]:
+        self._opened: list[thumbnail_render.DevToolsPipe] = []
+        self._drains: list[int] = []
+        yield
+        for pipe in self._opened:
+            pipe._write.close()
+            pipe._read.close()
+        for drain in self._drains:
+            os.close(drain)
+
     def _pipe(self, *messages: dict) -> thumbnail_render.DevToolsPipe:
         commands_read, commands_write = os.pipe()
         answers_read, answers_write = os.pipe()
         os.write(answers_write, b"".join(json.dumps(m).encode() + b"\0" for m in messages))
         os.close(answers_write)
         self._drain = commands_read
-        return thumbnail_render.DevToolsPipe(commands_write, answers_read)
+        self._drains.append(commands_read)
+        self._opened.append(thumbnail_render.DevToolsPipe(commands_write, answers_read))
+        return self._opened[-1]
 
     def test_call_keeps_events_that_arrive_before_its_answer(self):
         pipe = self._pipe(

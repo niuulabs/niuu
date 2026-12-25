@@ -322,8 +322,8 @@ class GrokBuildSDKTransport(CLITransport):
             timeout=self._bridge_start_timeout_s,
             allow_api_key_env_fallback=False,
         )
-        me = await self._cursor.me(client=self._client, api_key=self._api_key)
-        logger.info("Grok Build SDK signed in with API key %r", me.api_key_name)
+        await self._cursor.me(client=self._client, api_key=self._api_key)
+        logger.info("Grok Build SDK signed in")
         models = await self._cursor.models.list(client=self._client, api_key=self._api_key)
         self._catalogue = {model.id: model for model in models}
         self._require_model(self._model)

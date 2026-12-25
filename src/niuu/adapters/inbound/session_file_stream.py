@@ -221,7 +221,7 @@ class UpstreamStreamResponse(StreamingResponse):
             expected = self._upstream.headers.get("content-length", "unknown")
             logger.warning(
                 "Streamed %s broke after %d of %s bytes: %s; the caller sees a truncated transfer",
-                self._label,
+                self._label.replace("\n", "\\n").replace("\r", "\\r"),
                 relayed,
                 expected,
                 type(exc).__name__,

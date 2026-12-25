@@ -106,7 +106,7 @@ class TestKeyFile:
     def test_a_readable_key_is_refused(self, tmp_path):
         path = tmp_path / "link.key"
         load_or_create_secret(path, size_bytes=32)
-        os.chmod(path, 0o644)
+        os.chmod(path, 0o640)
         with pytest.raises(SigningKeyFileError, match="readable by other users"):
             load_or_create_secret(path, size_bytes=32)
 

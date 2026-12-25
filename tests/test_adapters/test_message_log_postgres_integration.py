@@ -115,6 +115,8 @@ async def test_what_postgres_cannot_store_is_cleaned_not_refused(pool, store) ->
 
 async def test_a_text_is_in_no_statement_and_in_no_error(pool, store) -> None:
     """PostgreSQL logs statements, their values and the rows it refuses."""
+    if not os.environ.get("PGLOG"):
+        pytest.skip("Set PGLOG to the PostgreSQL server's log file")
     log = Path(os.environ["PGLOG"])
     await pool.execute(
         f"""ALTER DATABASE "{await pool.fetchval("SELECT current_database()")}"

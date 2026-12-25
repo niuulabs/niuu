@@ -4661,7 +4661,9 @@ def create_router(
         except SessionIconError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
         session = await _store_icon(session_id, icon, principal)
-        logger.info("session icon set: session=%s etag=%s", session_id, session.icon_etag)
+        logger.info(
+            "session icon set: session=%s etag=%s", _sanitize_log(session_id), session.icon_etag
+        )
         return SessionIconResponse(icon_etag=icon.etag, size=ICON_SIZE)
 
     @router.delete(
@@ -4679,7 +4681,7 @@ def create_router(
         _require_bound_workload_session(request, session_id)
         principal = await _authorized_for_icon(request, session_id)
         await _store_icon(session_id, None, principal)
-        logger.info("session icon cleared: session=%s", session_id)
+        logger.info("session icon cleared: session=%s", _sanitize_log(session_id))
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @router.get(
@@ -6839,7 +6841,12 @@ def create_router(
             record = await _refused(detail)
             if record is not None:
                 return _recorded(record)
-            logger.warning("Message %s to session %s not delivered (%s)", req_id, session_id, code)
+            logger.warning(
+                "Message %s to session %s not delivered (%s)",
+                _sanitize_log(req_id),
+                _sanitize_log(session_id),
+                code,
+            )
             raise _refusal(status.HTTP_409_CONFLICT, code, detail)
 
         first = True

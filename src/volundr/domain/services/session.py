@@ -2730,7 +2730,7 @@ class SessionService:
             logger.info(
                 "Session %s gets no Forge credential of its own: "
                 "forge_mcp.session_tokens.enabled is false",
-                session_id,
+                _sanitize_log(session_id),
             )
             return None
         if launch_grants_of(session.workload_config) is None:
@@ -2746,8 +2746,8 @@ class SessionService:
             logger.info(
                 "Session %s: launch %s was started without a Forge credential of its "
                 "own; a new start applies the current setting",
-                session_id,
-                current,
+                _sanitize_log(session_id),
+                _sanitize_log(current),
             )
             return None
         if not broker_accepts_token:
@@ -2755,15 +2755,15 @@ class SessionService:
                 "Session %s: its broker cannot keep a session credential from its agents, "
                 "so it runs on its own credential and its Forge MCP grants do not apply; "
                 "upgrade Skuld on the node to apply grants",
-                session_id,
+                _sanitize_log(session_id),
             )
             return None
         issued = self._mint_forge_session(session)
         if issued is not None:
             logger.info(
                 "Issued session %s its Forge credential for launch %s (grants: %s)",
-                session_id,
-                issued.launch_id,
+                _sanitize_log(session_id),
+                _sanitize_log(issued.launch_id),
                 ",".join(grant.value for grant in issued.grants) or "none",
             )
         return issued

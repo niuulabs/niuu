@@ -47,6 +47,11 @@ jobs:
             -o Dir::Etc::sourceparts=- \
             -o APT::Get::List-Cleanup=0
           sudo apt-get install -y tmux
+      - name: Let Chromium use its sandbox
+        if: matrix.lane == 'unit'
+        # Ubuntu 24.04 refuses unprivileged user namespaces to programs without an AppArmor
+        # profile; the thumbnail tests run Chromium with its sandbox on, as Forge does.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run required gate
         env:
           REPEATS: ${{ github.event_name == 'schedule' && matrix.lane == 'tmux' && '10' || '1' }}
@@ -92,7 +97,12 @@ jobs:
           TEST_DATABASE_PASSWORD: volundr_test
           TEST_DATABASE_NAME: volundr_test
           FORGE_HISTORY_TEST_DATABASE_URL: postgresql://volundr_test:volundr_test@localhost:5432/volundr_test
-        run: uv run --frozen python scripts/verify_forge.py database
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          PGLOG: ${{ runner.temp }}/postgres.log
+        # One test reads what the server logs, to prove a message's text is never in it.
+        run: |
+          docker logs --follow "$POSTGRES_CONTAINER" > "$PGLOG" 2>&1 &
+          uv run --frozen python scripts/verify_forge.py database
       - name: Retain execution evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
