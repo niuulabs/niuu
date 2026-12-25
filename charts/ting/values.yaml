@@ -650,6 +650,9 @@ volundr:
 guildRegistry:
   baseUrl: ""
   timeoutSeconds: 30.0
+  # The user credential (key "token") where each person stores an access token for Ting.
+  # Ting's own login acts for one person; it works for others only with their token.
+  ownerTokenCredential: "ting-access-token"
   auth:
     adapter: "niuu.adapters.outbound.http_auth.NoAuthHeaderAdapter"
     kwargs: {}

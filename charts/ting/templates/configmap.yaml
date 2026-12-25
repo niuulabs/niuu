@@ -84,6 +84,7 @@ data:
     guild_registry:
       base_url: {{ .Values.guildRegistry.baseUrl | quote }}
       timeout_seconds: {{ .Values.guildRegistry.timeoutSeconds | default 30.0 }}
+      owner_token_credential: {{ .Values.guildRegistry.ownerTokenCredential | quote }}
       auth:
         adapter: {{ .Values.guildRegistry.auth.adapter | quote }}
         kwargs: {{ .Values.guildRegistry.auth.kwargs | default dict | toJson }}
