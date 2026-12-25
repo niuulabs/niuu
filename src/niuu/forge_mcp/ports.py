@@ -161,6 +161,13 @@ class ForgeClient(ABC):
         """``POST /sessions/{id}/notifications``: a feed-only direct submit."""
 
     @abstractmethod
+    async def stage_notification_attachments(
+        self, session_id: str, attachments: list[dict[str, Any]], *, timeout_s: float
+    ) -> dict[str, Any]:
+        """``POST /sessions/{id}/notifications/attachments`` (LEX-3057): Forge checks,
+        copies and pins them; returns ``{enabled, attachments: [...]}``."""
+
+    @abstractmethod
     async def update_description(
         self, session_id: str, changes: dict[str, str | None]
     ) -> dict[str, Any]:
@@ -185,6 +192,14 @@ class ForgeClient(ABC):
     async def cancel_secret_request(self, session_id: str, request_id: str) -> dict[str, Any]:
         """``POST .../{request_id}/cancel``: withdraw a pending or fulfilled request."""
 
+    @abstractmethod
+    async def set_icon(self, session_id: str, data: bytes) -> dict[str, Any]:
+        """``PUT /sessions/{id}/icon`` with the image bytes; returns ``{icon_etag, size}``."""
+
+    @abstractmethod
+    async def clear_icon(self, session_id: str) -> None:
+        """``DELETE /sessions/{id}/icon``."""
+
 
 class ForgeMcpHost(ABC):
     """The caller's own context: who is asking, and how its notifications are recorded."""
@@ -199,8 +214,47 @@ class ForgeMcpHost(ABC):
         """Describe the caller's runtime. Must never include credentials."""
 
     @abstractmethod
-    async def notify(self, draft: NotificationDraft) -> dict[str, Any]:
-        """Record a notification; return ``{notification_id, turn_id, session_seq, state}``."""
+    async def notify(
+        self, draft: NotificationDraft, *, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """Record a notification; return ``{notification_id, turn_id, session_seq, state}``.
+
+        With ``idempotency_key``, a retry with the same key returns the notification
+        already recorded for it instead of recording a second one.
+        """
+
+    async def notify_storage_full(
+        self, draft: NotificationDraft, *, detail: str, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """Record ``draft`` text-only because its files were refused for a full store.
+
+        Only a session's own broker stages files before ``notify`` (the shell shims), so
+        only it can get here; other hosts refuse."""
+        raise ForgeApiError(
+            "a text-only storage-full send comes from the session's own shell commands "
+            "(forge-notify --attach, present-file --notify); call notify instead",
+            status=501,
+        )
+
+    async def read_icon_file(self, path: str) -> bytes:
+        """Read an image file from the caller's own workspace or home.
+
+        Only a session's own broker can see those files; other hosts refuse."""
+        raise ForgeApiError(
+            "set_session_icon with a path needs the session's own Forge MCP (it reads that "
+            "session's files); call it from the session, or use `forge-icon <path>` there",
+            status=501,
+        )
+
+    async def read_presented_file(self, file_id: str) -> bytes:
+        """Read a file the caller's own session staged with present-file.
+
+        Only a session's own broker holds those copies; other hosts refuse."""
+        raise ForgeApiError(
+            "set_session_icon with a file_id needs the session's own Forge MCP (it reads "
+            "that session's presented files); call it from the session",
+            status=501,
+        )
 
     async def report_artifact(self, report: ArtifactReport) -> dict[str, Any]:
         """Record an explicit artifact report in the caller's durable log.

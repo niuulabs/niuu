@@ -214,6 +214,15 @@ previewCache:
   # max_edge 1600. Example: {default_edge: 400, min_edge: 320, max_edge: 2048}
   edges: {}
 
+# Attachment thumbnails (LEX-3062): the default renderer's workspace (its HOME with
+# the font caches, and one directory per render, removed afterwards). The root
+# filesystem is read-only, so it lives on the /tmp scratch volume. Rendered into
+# config.yaml's notifications.attachments.thumbnails.kwargs.work_dir unless that is
+# set, or another renderer adapter is configured.
+notificationThumbnails:
+  # -- Writable directory for the thumbnail renderer (on the /tmp scratch volume)
+  workDir: /tmp/notification-thumbnails
+
 scratch:
   # -- Size limit for the /tmp emptyDir (the root filesystem is read-only). It holds
   # temporary files such as a resident workspace migration's archive and read-back
@@ -639,6 +648,11 @@ sleipnir:
 #       max_attempts: 8
 #       default_rate_limit: {max_count: 60, window_seconds: 3600}
 #     images: {allow_private_networks: false, thumbnail_max_side: 320}
+#     attachments: {enabled: true, fetch_timeout_seconds: 60}  # needs presented_files.enabled
+#     # Thumbnails of attachments (LEX-3062): PDF needs pdftoppm and HTML/Markdown a
+#     # Chromium in the image; without them those settle failed (counted on /health).
+#     # attachments: {thumbnails: {enabled: true, render_timeout_seconds: 1.0,
+#     #                             kwargs: {chromium_path: ""}}}  # work_dir: notificationThumbnails
 #     sinks:
 #       - name: ops-webhook
 #         label: Ops webhook
@@ -1678,8 +1692,41 @@ config:
   conversationTurnPageSize: 50
   # -- Durable conversation reads that decode the event log at once; others wait their turn
   conversationRebuildConcurrency: 1
+  # -- Characters of a bookmarked message kept in its list snapshot (LEX-3516); longer
+  # messages are cut and marked excerpt_truncated
+  bookmarkExcerptChars: 280
+  # -- Fewest rows a bookmark list reads per query while skipping sessions the reader lost
+  # (bounds queries per page, never the page)
+  bookmarkListScanBatch: 200
+  # -- One entry per message sent to a session through Forge. A message goes out even when
+  # its entry cannot be written; /health counts those gaps under message_log
+  messageLog:
+    enabled: false
+    # -- Longest a message waits for its entry (seconds)
+    writeTimeoutSeconds: 2.0
+    # -- Database connections the log may hold at once; keep well below the pool's size
+    maxParallelWrites: 4
+    # -- After a time-out, messages go out without an entry for this long (seconds)
+    pauseSeconds: 60.0
+    # -- The owner's devices that may read the log, each "<Tailscale user id>:<stable node id>";
+    # needs the node's Tailscale socket. Empty: no page
+    readerDevices: []
+    # -- Time zone of the page
+    readerTimeZone: UTC
+    # -- Entries on a page
+    pageEntries: 50
+    # -- Longest a search takes (seconds)
+    readTimeoutSeconds: 5.0
   # -- Timeout (seconds) for the runtime-version health probe against a session's runtime
   runtimeHealthTimeoutSeconds: 3.0
+  # -- Session downloads, presented files and uploads relayed by Forge (LEX-3349). Bodies
+  # stream with no total limit; these bound connecting and the silence between chunks
+  # (and the wait for an upload's answer).
+  sessionFileStream:
+    # -- Longest wait to connect to the session's gateway or broker
+    connectTimeoutSeconds: 10.0
+    # -- Longest silence between two chunks of a streamed file
+    readTimeoutSeconds: 60.0
   # -- Log level (debug, info, warning, error)
   logLevel: info
   # -- Log format (json, text)

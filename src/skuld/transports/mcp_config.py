@@ -51,6 +51,27 @@ _CREDENTIAL_KEYS = (
 )
 _TOOL_APPROVAL_MODES = frozenset({"auto", "prompt", "writes", "approve"})
 _TOOL_FILTER_KEYS = ("enabled_tools", "disabled_tools")
+# The server fields ``normalize_mcp_servers`` carries over: a Claude MCP config
+# file entry may use only these (LEX-3002 r1 M6).
+_CLAUDE_CONFIG_FILE_KEYS = frozenset(
+    {
+        "type",
+        "command",
+        "url",
+        "args",
+        "env",
+        "env_vars",
+        "headers",
+        "bearer_token_env_var",
+        "description",
+        "cwd",
+        "required",
+        "default_tools_approval_mode",
+        *_CREDENTIAL_KEYS,
+        *_TOOL_FILTER_KEYS,
+        *_TIMEOUT_KEYS,
+    }
+)
 
 # Run the credential helper as a FILE, not as `-m skuld.mcp_credentials`.
 # Importing the `skuld` package costs ~6.6s in the session image, and the helper
@@ -98,6 +119,64 @@ def require_connected_mcp_servers(statuses: object, required_names: set[str]) ->
             failures.append(f"{name}: {state}" + (f" ({detail})" if detail else ""))
     if failures:
         raise RuntimeError("Required MCP server startup failed: " + ", ".join(failures))
+
+
+def workspace_config_file(workspace: Path, configured: str) -> Path:
+    """``claude_stream.mcp_config_file`` resolved to a regular file in the workspace.
+
+    The path must be relative and, symlinks resolved, name a file inside the
+    workspace: a runner's MCP servers come from the workspace it was given,
+    never from another file on the host. Anything else raises.
+    """
+    remedy = "set claude_stream.mcp_config_file to a file path relative to the workspace"
+    if Path(configured).is_absolute() or configured.startswith("~"):
+        raise RuntimeError(f"MCP config file {configured!r} is not relative; {remedy}")
+    root = workspace.resolve()
+    resolved = (root / configured).resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise RuntimeError(
+            f"MCP config file {configured!r} resolves to {resolved}, outside the workspace "
+            f"{root}; {remedy}"
+        )
+    if not resolved.is_file():
+        raise RuntimeError(
+            f"MCP config file {configured!r} ({resolved}) is not a regular file; {remedy}"
+        )
+    return resolved
+
+
+def mcp_servers_from_claude_config(path: Path) -> list[dict[str, Any]]:
+    """The servers of a Claude MCP config file, as session MCP server dicts.
+
+    The file is Claude's own ``--mcp-config`` shape, ``{"mcpServers": {name:
+    {...}}}``. A missing, unreadable or malformed file raises: it was configured,
+    so starting without its servers would be a silent downgrade.
+    """
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"MCP config file {path} could not be read ({exc}); create it, or clear "
+            "claude_stream.mcp_config_file"
+        ) from exc
+    servers = document.get("mcpServers") if isinstance(document, dict) else None
+    if not isinstance(servers, dict) or not servers:
+        raise RuntimeError(f"MCP config file {path} has no mcpServers entries")
+    entries: list[dict[str, Any]] = []
+    for name, server in servers.items():
+        if not isinstance(server, dict) or not str(name).strip():
+            raise RuntimeError(f"MCP config file {path}: server {name!r} is not an object")
+        unsupported = sorted(set(server) - _CLAUDE_CONFIG_FILE_KEYS)
+        if unsupported:
+            # Dropping a field (headersHelper, oauth) would start the server
+            # without its authentication: refuse instead.
+            raise RuntimeError(
+                f"MCP config file {path}: server {name!r} uses {', '.join(unsupported)}, which "
+                "Skuld does not carry into the session's MCP config; use headers, "
+                "bearer_token_env_var or credential_file/credential_env instead"
+            )
+        entries.append({**server, "name": str(name).strip()})
+    return normalize_mcp_servers(entries)
 
 
 def normalize_mcp_servers(raw_servers: object) -> list[dict[str, Any]]:

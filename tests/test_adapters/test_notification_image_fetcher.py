@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 from uuid import uuid4
 
@@ -280,6 +281,60 @@ class TestUrl:
             NotificationImageError, match=r"could not fetch the image \(ReadTimeout"
         ):
             await _fetcher(handler).fetch(_pending({"url": "https://a.example/a.png"}))
+
+
+class TestAttachmentUrls:
+    """r1 item 11: one total deadline, no proxy from the environment, every hop checked."""
+
+    async def test_a_slow_drip_hits_the_total_deadline(self):
+        class Drip(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for _ in range(20):
+                    await asyncio.sleep(0.05)  # each read is quick; the whole is not
+                    yield b"x"
+
+        fetcher = _fetcher(
+            lambda r: httpx.Response(200, stream=Drip()),
+            timeout_seconds=0.3,
+            setting_prefix="notifications.attachments",
+        )
+        with pytest.raises(NotificationImageError) as raised:
+            await fetcher.fetch_document("https://a.example/slow.pdf", max_bytes=1000)
+        assert "did not arrive within 0.3 s" in str(raised.value)
+        assert "notifications.attachments.fetch_timeout_seconds" in str(raised.value)
+
+    async def test_no_proxy_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+        made: list[httpx.AsyncClient] = []
+        real = httpx.AsyncClient
+
+        def spy(*args, **kwargs):
+            client = real(*args, **kwargs)
+            made.append(kwargs)
+            return client
+
+        monkeypatch.setattr(httpx, "AsyncClient", spy)
+        fetcher = _fetcher(lambda r: httpx.Response(200, content=b"%PDF"))
+        assert (await fetcher.fetch_document("https://a.example/a.pdf", max_bytes=10)).content
+        assert made[-1]["trust_env"] is False
+
+    async def test_credentials_are_refused_on_a_redirect_hop(self):
+        fetcher = _fetcher(
+            lambda r: httpx.Response(302, headers={"location": "https://u:p@b.example/x.pdf"})
+        )
+        with pytest.raises(NotificationImageError, match="file URLs must not carry credentials"):
+            await fetcher.fetch_document("https://a.example/start", max_bytes=10)
+
+    async def test_the_private_network_refusal_names_the_attachment_setting(self):
+        fetcher = _fetcher(
+            lambda r: httpx.Response(200),
+            addresses={"intranet.example": ["10.0.0.5"]},
+            setting_prefix="notifications.attachments",
+        )
+        with pytest.raises(
+            NotificationImageError, match=r"notifications\.attachments\.allow_private_networks"
+        ):
+            await fetcher.fetch_document("https://intranet.example/a.pdf", max_bytes=10)
 
 
 class TestSizeCap:

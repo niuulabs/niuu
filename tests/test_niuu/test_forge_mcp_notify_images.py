@@ -40,7 +40,7 @@ class TestSchemaAndGuidance:
     def test_descriptions_and_skill_teach_images(self) -> None:
         notify = _notify_tool(_toolbox()[0])["description"]
         for text in (notify, _FEED_NOTIFY_DESCRIPTION):
-            assert "`image: {file_id}` from" in text and "`alt`" in text
+            assert "`image: {file_id}`" in text and "`alt`" in text
             assert NOTIFICATION_IMAGE_GUIDANCE in text
         assert NOTIFICATION_IMAGE_GUIDANCE in forge_notify_skill_markdown("forge")
 

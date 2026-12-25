@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from niuu.domain.conversation_timeline import project_timeline, timeline
+from niuu.domain.presented_placement import is_present_file_turn
 from niuu.domain.text_projection import REPAIR_KIND, apply_repair_markers, repair_legacy_turns
 from niuu.domain.transcript_reducer import (
     CONVERSATIONAL_KINDS,
@@ -124,15 +125,27 @@ def rebuild_turns(entries: list[Frame]) -> RebuildResult:
     rows = sorted(entries, key=lambda e: e.seq)
     if not rows:
         return RebuildResult(turns=[], partial=False)
+    result = _rebuild_unplaced(rows)
+    # Present-file cards are placed once, after every repair (LEX-2929): a repair binds a
+    # stored turn's digest, which splitting the turn around a card would change.
+    return RebuildResult(
+        turns=project_timeline(result.turns, str(rows[0].session_id)), partial=result.partial
+    )
 
+
+def _rebuild_unplaced(rows: list[Frame]) -> RebuildResult:
+    """The rebuild with repairs applied and present-file cards still where stored."""
     # Native history is imported as raw replay frames, with an atomic boundary
     # marker. Later live conversation.turn rows cover only the post-import tail;
     # treating those seeds as authoritative for ALL earlier rows would erase
     # the recovered conversation as soon as the resumed agent completes a turn.
     import_marker = next((row for row in rows if row.kind == HISTORY_IMPORT_KIND), None)
     if import_marker is not None:
-        imported = reduce_frames([row for row in rows if row.seq < import_marker.seq])
-        live = rebuild_turns([row for row in rows if row.seq > import_marker.seq])
+        imported = reduce_frames(
+            [row for row in rows if row.seq < import_marker.seq], place_cards=False
+        )
+        live_rows = [row for row in rows if row.seq > import_marker.seq]
+        live = _rebuild_unplaced(live_rows) if live_rows else RebuildResult(turns=[])
         metadata = import_marker.payload if isinstance(import_marker.payload, dict) else {}
         return RebuildResult(
             turns=apply_repair_markers([*imported.turns, *live.turns], rows),
@@ -179,18 +192,26 @@ def rebuild_turns(entries: list[Frame]) -> RebuildResult:
     # Gate on ASSISTANT turns: a tmux session can have a USER-seed conversation.turn but scrape-only
     # assistant replies (no SDK assistant turns) — that path MUST still full-reduce + scrape (the
     # load-bearing crash-mid-tmux case), so a bare user seed does not trip the cutoff.
+    # A present-file card is the broker's own turn, logged while the agent's turn is still
+    # open (LEX-2929): it covers none of the agent's frames, so it neither marks the log as
+    # carrying agent turns nor moves the cutoff past the open turn's earlier frames.
+    agent_turn_rows = [
+        r
+        for r in sdk_turn_rows
+        if not (isinstance(r.payload, dict) and is_present_file_turn(r.payload.get("turn")))
+    ]
     has_sdk_assistant = any(
         isinstance(r.payload, dict)
         and isinstance(r.payload.get("turn"), dict)
         and r.payload["turn"].get("role") == "assistant"
-        for r in sdk_turn_rows
+        for r in agent_turn_rows
     )
     # A timed user seed inside an open turn does NOT cover the assistant prefix
     # before it. Untimed legacy seeds retain the historical cutoff unchanged.
     last_sdk_seq = max(
         (
             r.seq
-            for r in sdk_turn_rows
+            for r in agent_turn_rows
             if not (
                 isinstance(r.payload, dict)
                 and isinstance(r.payload.get("turn"), dict)
@@ -207,6 +228,7 @@ def rebuild_turns(entries: list[Frame]) -> RebuildResult:
         folded_request_ids=folded_request_ids,
         seen_ids=seen_ids,
         scrape=None if has_sdk_assistant else _extract_assistant_text,
+        place_cards=False,
     )
     # Explicit verified repairs take precedence over automatic reconstruction,
     # including native item IDs/phases recovered from a separately verified log.
@@ -215,7 +237,8 @@ def rebuild_turns(entries: list[Frame]) -> RebuildResult:
     turns = apply_repair_markers(turns, rows)
     turns = repair_legacy_turns(turns, rows)
     return RebuildResult(
-        turns=project_timeline(turns, str(rows[0].session_id)), partial=result.partial
+        turns=project_timeline(turns, str(rows[0].session_id), place_cards=False),
+        partial=result.partial,
     )
 
 

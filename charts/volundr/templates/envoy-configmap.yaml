@@ -9,6 +9,11 @@ volundr.domain.guest_credentials.METADATA_CREDENTIALS_PATH.
 */ -}}
 {{- $guestMetadataPath := "^/api/v1/internal/compute/metadata/credentials$" }}
 {{- /*
+LEX-3052 r1: a node's signed StandBy image link. It carries no identity, so neither the JWT
+check nor Cedar admission can judge it; the node that signed the link checks its HMAC.
+*/ -}}
+{{- $standbyImagePath := "^/api/v1/forge/notifications/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/standby-image$" }}
+{{- /*
 Cross-Forge requests (niuu.domain.forge_peering): another Forge's request carries an
 Ed25519 signature instead of a JWT, verified inside the route, and the public half of this
 Forge's key is not a secret. Exactly these two routes and methods. tests/test_charts pins
@@ -96,6 +101,19 @@ data:
                                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                                   disabled: true
                             {{- end }}
+                            - match:
+                                safe_regex:
+                                  google_re2: {}
+                                  regex: {{ $standbyImagePath | quote }}
+                                headers:
+                                  - name: ":method"
+                                    exact_match: "GET"
+                              route:
+                                cluster: local_service
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_authz:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                                  disabled: true
                             {{- if .Values.guild.peering.enabled }}
                             {{- range $peerRoutes }}
                             - match:
@@ -230,6 +248,18 @@ data:
                                     exact_match: {{ .method | quote }}
                             {{- end }}
                             {{- end }}
+                            # LEX-3052 r1: a node's signed StandBy image link carries no bearer
+                            # JWT (the phone's notification service holds none); the HMAC in the
+                            # link, checked by the node that signed it, is the authority for that
+                            # one rendition. An exact safe_regex on GET of that path, never a
+                            # prefix.
+                            - match:
+                                safe_regex:
+                                  google_re2: {}
+                                  regex: {{ $standbyImagePath | quote }}
+                                headers:
+                                  - name: ":method"
+                                    exact_match: "GET"
                             - match:
                                 prefix: "/"
                               requires:

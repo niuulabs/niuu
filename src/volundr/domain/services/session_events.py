@@ -28,7 +28,8 @@ class EventAudience(Enum):
     SCOPED_AGGREGATE = "scoped_aggregate"
     # Carries the session id plus its ``owner_id``/``tenant_id``.
     SESSION = "session"
-    # A per-reader hint whose ``owner_id`` is the reader, not the session owner.
+    # A per-reader hint whose ``owner_id`` is the reader, not the session owner. Only that
+    # identified reader receives it (never an anonymous subscriber, never another tenant).
     READER = "reader"
     # Names no session, owner or tenant, so no bounded subscriber can be shown it.
     UNATTRIBUTED = "unattributed"
@@ -50,9 +51,30 @@ EVENT_AUDIENCE: dict[EventType, EventAudience] = {
     EventType.CHRONICLE_EVENT: EventAudience.SESSION,
     EventType.PR_CREATED: EventAudience.SESSION,
     EventType.SESSION_READ_STATE: EventAudience.READER,
+    EventType.SESSION_BOOKMARK: EventAudience.READER,
     EventType.PR_MERGED: EventAudience.UNATTRIBUTED,
     EventType.SESSION_NOTIFICATION: EventAudience.NOTIFICATION,
 }
+
+
+def reader_event_visible(
+    data: dict, principal: Principal | None, *, tenant_required: bool = False
+) -> bool:
+    """A per-reader hint goes to the identified reader it names, in its tenant only.
+
+    ``tenant_required`` (bookmark hints): when the subscriber has a tenant, the event
+    must name that same tenant; an event naming none is withheld. Otherwise (read-state
+    hints, which carry no tenant) an event that names a tenant is matched on it and one
+    that names none on the reader alone.
+    """
+    if principal is None or not data.get("owner_id"):
+        return False
+    if data["owner_id"] != principal.user_id:
+        return False
+    tenant = data.get("tenant_id")
+    if tenant_required and principal.tenant_id:
+        return tenant == principal.tenant_id
+    return not (tenant and principal.tenant_id and tenant != principal.tenant_id)
 
 
 def stats_event(stats: Stats, *, timestamp: datetime) -> RealtimeEvent:
@@ -146,7 +168,11 @@ class SessionEventStream:
         if audience is EventAudience.UNATTRIBUTED:
             return principal is None
         if audience is EventAudience.READER:
-            return principal is None or event.data["owner_id"] == principal.user_id
+            return reader_event_visible(
+                event.data,
+                principal,
+                tenant_required=event.type is EventType.SESSION_BOOKMARK,
+            )
         if audience is EventAudience.NOTIFICATION:
             return principal is None or notification_visible_to(
                 user_id=principal.user_id,

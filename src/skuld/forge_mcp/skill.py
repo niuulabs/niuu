@@ -16,6 +16,8 @@ from pathlib import Path
 
 from niuu.forge_mcp.guidance import (
     COMPACT_NOTIFICATION_GUIDANCE,
+    NOTIFICATION_ATTACHMENT_GUIDANCE,
+    NOTIFICATION_CLI_GUIDANCE,
     NOTIFICATION_IMAGE_GUIDANCE,
     NOTIFICATION_TRIGGER_GUIDANCE,
     QUESTION_GUIDANCE,
@@ -59,8 +61,13 @@ rules — on their phone or chat. It is how a long-running session gets the user
 
 - **Links**: attach the artifact — a PR or CI URL (`kind: pr` / `url`), a file you handed over
   with `present-file` (`kind: file`, `file_id` from its output), another session (`kind: session`).
+- **Documents**: {attachment_guidance}
 - **Image**: {image_guidance}
 - **correlation_id**: reuse one id (e.g. the PR number) for follow-ups about the same thing.
+
+## From the shell: present-file --notify and forge-notify
+
+{cli_guidance}
 
 ## Do not
 
@@ -79,6 +86,14 @@ every session list without interrupting anyone. Set `short_description` — one 
 current step and the goal — when you start, whenever the phase changes, when blocked
 ("Blocked on …") and when done ("Done: …"). Put the fuller status someone opening the session
 would want in `description` (markdown). Send only what changed; `null` clears a field.
+
+## Session icon (once, not every turn)
+
+`set_session_icon` (or `forge-icon <path>`) registers the icon every device shows for this
+session. Set once when the session starts, if it has a clear identity (a project, a person, a
+product). Never generate a new icon every turn. Pass `path` (a square PNG, JPEG or HEIC,
+64-2048 px, at most 2 MiB, in the workspace or home) or `file_id` (an image shown with
+present-file); `clear: true` (`forge-icon --clear`) removes it.
 """
 
 
@@ -89,6 +104,8 @@ def forge_notify_skill_markdown(server_name: str) -> str:
         trigger_guidance=NOTIFICATION_TRIGGER_GUIDANCE,
         compact_guidance=COMPACT_NOTIFICATION_GUIDANCE,
         image_guidance=NOTIFICATION_IMAGE_GUIDANCE,
+        attachment_guidance=NOTIFICATION_ATTACHMENT_GUIDANCE,
+        cli_guidance=NOTIFICATION_CLI_GUIDANCE,
         question_guidance=QUESTION_GUIDANCE,
         question_standard=QUESTION_STANDARD,
     )

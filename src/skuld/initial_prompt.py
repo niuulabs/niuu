@@ -27,7 +27,7 @@ from typing import Any
 import httpx
 
 from niuu.cap_telemetry import record_degraded
-from niuu.domain.message_sender import SENDER_KEY, text_for_model
+from niuu.domain.message_sender import SENDER_KEY, is_human, text_for_model
 from skuld.conversation_models import ConversationTurn
 from skuld.delivery_claims import DeliveryClaimError, claim_message, read_delivery
 from skuld.event_log import ForgeCredentialError, sanitize_log
@@ -102,6 +102,9 @@ class InitialPromptMixin:
                 "This session is driven from the agent's own app and takes no messages from "
                 "here, so this message was not sent. Send it in that app."
             )
+        sender = self._settings.session.initial_prompt_sender
+        if self._human_input_only and not is_human(sender):
+            raise InitialPromptError(self._human_input_refusal(sender))
 
     async def _report_unroutable_initial_prompt(self) -> None:
         """A room with no agent of its own has nobody to hand a first message to."""

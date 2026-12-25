@@ -435,6 +435,10 @@ class PeerInboxMixin:
             raise PeerMessageRefusedError(
                 f"this session's broker failed to start: {self._startup_failure}"
             )
+        if self._human_input_only and envelope.sender.kind is not PeerKind.PERSON:
+            raise PeerMessageRefusedError(
+                self._human_input_refusal({"kind": "agent", "id": envelope.sender.id})
+            )
         if self._is_room_routed_session():
             raise PeerMessageRefusedError(
                 "this session is routed to a room participant and has no harness of its own "

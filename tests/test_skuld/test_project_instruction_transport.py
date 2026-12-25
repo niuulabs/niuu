@@ -4,11 +4,13 @@ These assert adapters' outgoing contracts, not model compliance or Grok acceptan
 of its non-standard systemPrompt extension.
 """
 
+import json
 from unittest.mock import AsyncMock
 
 from skuld.transports.grok import GrokACPTransport
 from skuld.transports.tmux_interactive import TmuxInteractiveTransport
 from tests.test_skuld.test_codex_ws_transport import FakeWebSocket, _make_transport
+from tests.test_skuld.test_grok_transport import _handshake
 
 INSTRUCTIONS = "## AGENTS.md\nKeep the original objectives; report material progress.\n"
 
@@ -39,6 +41,7 @@ def test_claude_tmux_appended_prompt_retains_project_bytes(tmp_path):
 
 async def test_grok_forwards_project_bytes_in_existing_extension(tmp_path):
     transport = GrokACPTransport(str(tmp_path), system_prompt=INSTRUCTIONS)
-    transport._acp_send = AsyncMock(return_value={"sessionId": "synthetic"})
+    session = json.loads(_handshake()[2])["result"]
+    transport._acp_send = AsyncMock(return_value=session)
     await transport._acp_new_session()
     assert transport._acp_send.await_args.args[1]["systemPrompt"] == INSTRUCTIONS

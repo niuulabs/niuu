@@ -23,8 +23,14 @@ from volundr.adapters.outbound.apns_client import (
 )
 from volundr.adapters.outbound.http_guild_feed import HttpGuildFeed
 from volundr.adapters.outbound.postgres_push_gateway import PostgresPushDeliveryRepository
-from volundr.config import ApnsConfig, PushGatewayConfig, PushNotificationConfig
+from volundr.config import (
+    ApnsConfig,
+    PushGatewayConfig,
+    PushNotificationConfig,
+    PushStandbyConfig,
+)
 from volundr.domain.ports import DeviceTokenRepository, EventBroadcaster, PushTokenRegistry
+from volundr.domain.push_ports import AgentDirectory
 from volundr.domain.services.push_gateway import (
     AlertSettings,
     BackgroundSettings,
@@ -32,8 +38,10 @@ from volundr.domain.services.push_gateway import (
     LiveActivitySettings,
     PushGateway,
     PushGatewaySettings,
+    StandbySettings,
     WidgetSettings,
 )
+from volundr.domain.standby import StandbyPolicy
 
 
 def create_apns_client(config: ApnsConfig) -> ApnsClient:
@@ -95,6 +103,50 @@ def create_reader_auth(gateway: PushGatewayConfig) -> HttpAuthPort:
     return StaticBearerTokenAuthAdapter(token=token) if token else NoAuthHeaderAdapter()
 
 
+def create_agent_directory(gateway: PushGatewayConfig) -> AgentDirectory | None:
+    """The agent registry from its dynamic adapter config, or ``None`` when none is
+    configured. ``push.gateway.agent_directory`` names the senders of alerts (LEX-3059)
+    and titles StandBy slides; without it the show's own
+    ``live_activity.standby.agent_directory`` (LEX-3052) serves both while the show is
+    on. A registry that cannot be built raises here, at startup."""
+    standby = gateway.live_activity.standby
+    config, setting = gateway.agent_directory, "push.gateway.agent_directory"
+    if not config and standby.enabled:
+        config = standby.agent_directory
+        setting = "push.gateway.live_activity.standby.agent_directory"
+    if not config:
+        return None
+    path = str(config["adapter"]).strip()
+    adapter = import_class(path)
+    if not (isinstance(adapter, type) and issubclass(adapter, AgentDirectory)):
+        raise ValueError(f"{setting}.adapter {path} is not an AgentDirectory")
+    return adapter(**{key: value for key, value in config.items() if key != "adapter"})
+
+
+def standby_settings(standby: PushStandbyConfig) -> StandbySettings:
+    """``push.gateway.live_activity.standby`` as the gateway's settings (LEX-3052)."""
+    return StandbySettings(
+        enabled=standby.enabled,
+        policy=StandbyPolicy(
+            projects=frozenset(project.strip() for project in standby.projects if project.strip()),
+            kinds=frozenset(kind.value for kind in standby.kinds),
+            sources=frozenset(source.value for source in standby.sources),
+            exclude_words=frozenset(word.strip().lower() for word in standby.exclude_words),
+            exclude_session_patterns=tuple(standby.exclude_session_patterns),
+            exclude_agents=frozenset(agent.strip().lower() for agent in standby.exclude_agents),
+        ),
+        discreet=standby.discreet,
+        images=standby.images,
+        dwell_seconds=standby.dwell_seconds,
+        cycle_slides=standby.cycle_slides,
+        priority=standby.priority,
+        heartbeat_seconds=standby.heartbeat_seconds,
+        stale_seconds=standby.stale_seconds,
+        resume_title=standby.resume_title,
+        thumbnail_link_margin_seconds=standby.thumbnail_link_margin_seconds,
+    )
+
+
 def push_gateway_settings(push: PushNotificationConfig, *, instance_id: str) -> PushGatewaySettings:
     gateway: PushGatewayConfig = push.gateway
     alerts, live, widgets = gateway.alerts, gateway.live_activity, gateway.widgets
@@ -130,6 +182,13 @@ def push_gateway_settings(push: PushNotificationConfig, *, instance_id: str) -> 
             sound=alerts.sound,
             deep_link_base=alerts.deep_link_base,
             session_subtitle=alerts.session_subtitle,
+            artifact_category=alerts.artifact_category,
+            artifact_deep_link_base=alerts.artifact_deep_link_base,
+            passive_document_kinds=frozenset(kind.value for kind in alerts.passive_document_kinds),
+            ticket_prefixes=tuple(prefix.strip() for prefix in alerts.ticket_prefixes),
+            rate_passive_weight=alerts.rate_passive_weight,
+            stream_cap=alerts.stream_cap,
+            speak_hold_seconds=alerts.speak_hold_seconds,
             batch_size=alerts.batch_size,
             lease_seconds=alerts.lease_seconds,
             max_attempts=alerts.max_attempts,
@@ -143,6 +202,7 @@ def push_gateway_settings(push: PushNotificationConfig, *, instance_id: str) -> 
             start_enabled=live.start.enabled,
             start_min_interval_seconds=live.start.min_interval_seconds,
             relevance_score=live.relevance_score,
+            standby=standby_settings(live.standby),
         ),
         widgets=WidgetSettings(
             enabled=widgets.enabled,
@@ -189,6 +249,8 @@ def create_push_gateway(
             "marks this node as the push gateway (config.push_gateway: true)"
         )
     gateway = push.gateway
+    # LEX-3052/3059: a registry that cannot be built raises here, at startup.
+    agents = create_agent_directory(gateway)
     return PushGateway(
         HttpGuildFeed(
             guild_url=gateway.guild_url.strip(),
@@ -200,4 +262,5 @@ def create_push_gateway(
         create_apns_client(push.apns),
         push_gateway_settings(push, instance_id=instance_id),
         local_events=local_events,
+        agents=agents,
     )

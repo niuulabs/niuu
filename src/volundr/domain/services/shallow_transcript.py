@@ -34,6 +34,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from niuu.domain.conversation_timeline import TIMELINE_KEY
+from niuu.domain.presented_placement import is_present_file_turn, runs_present_file
 from niuu.domain.text_projection import REPAIR_KIND, is_legacy_text_turn
 from niuu.domain.transcript_rebuild import (
     HISTORY_IMPORT_KIND,
@@ -162,7 +163,12 @@ def _is_assistant_turn(row: SessionLogEntry) -> bool:
     if row.kind != TURN_ROW_KIND:
         return False
     turn = row.payload.get("turn")
-    return isinstance(turn, dict) and turn.get("role") == "assistant"
+    # A present-file card is logged inside the agent's open turn, so it settles nothing.
+    return (
+        isinstance(turn, dict)
+        and turn.get("role") == "assistant"
+        and not is_present_file_turn(turn)
+    )
 
 
 def _is_native(payload: dict[str, Any]) -> bool:
@@ -173,14 +179,15 @@ def _is_native(payload: dict[str, Any]) -> bool:
 
 def _elide_stamped(turn: dict[str, Any], elide_turn: ElideTurn) -> dict[str, Any]:
     """Elide ``turn`` but keep what the rebuild still reads: each part's timeline stamp (it
-    positions by it) and a question's closure whole (a real result replaces it)."""
+    positions by it), a question's closure whole (a real result replaces it) and a call
+    that runs ``present-file`` (its input names the card it presented)."""
     elided = elide_turn(turn)
     parts = turn.get("parts")
     if not isinstance(parts, list):
         return elided
     kept = [
         before
-        if is_question_closure(before)
+        if is_question_closure(before) or runs_present_file(before)
         else {**after, TIMELINE_KEY: before[TIMELINE_KEY]}
         if isinstance(before, dict) and TIMELINE_KEY in before and TIMELINE_KEY not in after
         else after

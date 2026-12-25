@@ -162,6 +162,18 @@ data:
                                   - name: ":method"
                                     exact_match: "POST"
                             {{- end }}
+                            # LEX-3052 r1: a node's signed StandBy image link carries no bearer
+                            # JWT (the phone's notification service holds none); the HMAC in the
+                            # link, checked by the node that signed it, is the authority for that
+                            # one rendition. An exact safe_regex on GET of that path, never a
+                            # prefix.
+                            - match:
+                                safe_regex:
+                                  google_re2: {}
+                                  regex: "^/api/v1/forge/notifications/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/standby-image$"
+                                headers:
+                                  - name: ":method"
+                                    exact_match: "GET"
                             - match:
                                 prefix: "/"
                               requires:

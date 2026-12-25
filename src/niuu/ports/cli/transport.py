@@ -49,6 +49,10 @@ class TransportCapabilities:
     native_controls: bool = False
     #: ``reconnect_mcp_servers`` asks the engine to reconnect named MCP servers in place.
     mcp_reconnect: bool = False
+    # A message that arrives during a turn waits in the transport and runs as its
+    # own turn after the current one ends; a send is acknowledged when the
+    # transport accepts it, not when its turn ends (LEX-3002).
+    queued_turns: bool = False
 
 
 #: What an engine says about one MCP server after a reconnect: ``connected``, ``failed``,

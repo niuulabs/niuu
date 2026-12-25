@@ -139,10 +139,10 @@ client now carries the dismissal fields:
 
 | `dismiss_reason` | `dismiss_detail` | When | `decision` |
 |---|---|---|---|
-| `resolved_in_terminal` | `resolved in terminal` | The card's tool call finished: a `PostToolUse` / `PostToolUseFailure` or `PermissionDenied` hook for it, or its `tool_result` in the native transcript (a timed-out prompt fires no hook). | `completed_elsewhere` |
+| `resolved_in_terminal` | `resolved in terminal`, or `declined in the terminal` for a question declined there (Esc) | The card's tool call finished: a `PostToolUse` / `PostToolUseFailure` or `PermissionDenied` hook for it, or its `tool_result` in the native transcript (a timed-out prompt fires no hook). | `completed_elsewhere` |
 | `menu_not_shown` | `menu no longer shown` | The menu stayed `gone` for the whole render window, at a delivery or a sweep: once for a permission card, `tmux_native_control_absent_checks` checks in a row for a question card. | `menu_not_shown` |
 | `superseded` | `the CLI moved on past it (<hook> for <tool_use_id> at <time>)` | A later `UserPromptSubmit` or `PreToolUse` (for another tool call) from the main conversation arrived after a main-agent card's menu had time to draw, and the next check found the menu `gone`. That check runs at once. | `superseded` |
-| `dismissed_by_operator` | `dismissed by operator <principal>` | The dismiss endpoint below. | `dismissed_by_operator` |
+| `dismissed_by_operator` | `dismissed by operator <principal>`, plus ` (Esc closed its menu)` when Skuld closed a live question menu | The dismiss endpoint below. | `dismissed_by_operator` |
 | `turn_ended` | `turn ended` | The agent's turn ended with the card still open (unchanged behaviour). | `turn_ended` |
 | `closed_for_message` | `closed so a message could be delivered (Chat about this)` or `(Esc)` | A message arrived while a question was live; Skuld closed it the CLI's own way and Claude's result confirmed the close (LEX-2016, below). | `closed_for_message` |
 
@@ -215,6 +215,16 @@ stored turns never brings the question back. The part carries
 `metadata: {source: "skuld_dismissal", dismissed: true, dismiss_reason, request_id}`; a real
 `tool_result` anywhere wins over a closure.
 
+A question Claude itself declined (Esc in its terminal, "Chat about this", or Skuld's own close
+for a message or a dismissal) has a real `tool_result`: Claude's rejection text, `is_error: true`.
+That result keeps its text and carries `metadata: {dismissed: true, dismiss_reason}` (LEX-3081),
+where `dismiss_reason` is `resolved_in_terminal` for the person in the terminal, else
+`closed_for_message` or `dismissed_by_operator`. Its `ask_user_resolved` carries the same
+`dismissed` / `dismiss_reason` (with `dismiss_detail: "declined in the terminal"`). History read
+from a session file or an older log marks such a result of an `AskUserQuestion` call
+`resolved_in_terminal` (`niuu.domain.transcript_reducer.declined_question_marker`). It has no
+`source: skuld_dismissal`: it is the real result, never dropped for a closure.
+
 The dismiss route also takes a question with no card: pass its `tool_use_id` (or
 `reconcile:<tool_use_id>`) as the request id. `GET …/native-controls` lists those as
 `record_questions`, and `reconcile_counts` counts each close as
@@ -250,6 +260,69 @@ Claude Code's own question menu never traps a person, and the bridge does not ei
   - A permission prompt still refuses the message (below). So does a question card being
     answered, one with no CLI identity, or a screen that is not that question's menu.
 
+## A question menu never blocks (LEX-3081)
+
+- **Claude Code 2.1.331 menus drive end to end.** A typed "Other" answer that wraps onto a
+  second line, the review page without its old "Ready to submit your answers?" line, a page
+  revisited with ← (its chosen row marked "✔"), and a checkbox answer written as
+  `Banana, "text, with a comma"` (a value holding a comma or quote is a JSON string) are all
+  read. Text already in a custom row is cleared with ctrl+u, one wrapped line per press, before
+  the answer is typed; a row holding text is reached with the arrows, since its digit would
+  submit it.
+- **An uncertain answer is re-read, never a lock.** When a drive fails after its first key, or
+  its receipt could not be sent, Skuld reads Claude's record and the screen again, at once and
+  on every check: a recorded result settles the card (answered, or declined); this question's
+  menu still on screen with no result (after the render window, so a late key can land) opens
+  the card again (`ask_user_question` without `answerable: false`), and the next answer starts
+  by going back to the first page with ←; the empty composer hands the card to the absent
+  checks, and keeps the answer Skuld drove, so Claude's record arriving later settles the card
+  as that answer. A card built from the screen whose menu was replaced by another menu (two
+  captures agree) closes as `menu_not_shown`, and the next check gives the menu on screen its
+  own card (after the same wait for a hook card as any untracked menu). A
+  receipt that could not be sent is sent again. Only an unreadable screen keeps the card
+  unanswerable, and Dismiss still closes it. Counters: `uncertain.settled`,
+  `uncertain.settled_late`, `uncertain.live`, `uncertain.gone`, `uncertain.replaced`,
+  `uncertain.proof_unreadable`.
+- **A live menu with no card gets one.** A live menu nobody surfaced (a card dismissed while
+  its menu stayed, a hook that never came) gets a card built from the screen, in the same
+  `ask_user_question` shape, with `metadata.generic: true`, `metadata.dismiss_key: "Escape"`.
+  Only a screen drawn like Claude's own menu counts: a question page's key-help footer, a
+  permission menu's rows, or the question tab bar. Text typed in the composer (the `❯` row
+  between the composer's two rules) is never a menu, even when it reads `❯ 1. …`.
+  - A permission menu's question is its whole dialog (the tool, the command or target, and
+    "Do you want to proceed?"), so the card shows what it approves; a different command is a
+    different menu, so an answer meant for the old one is refused with no key. A pane resize
+    that only re-wraps the dialog is the same menu: a line break may stand for a space or for
+    nothing, but a space moved or dropped within a line is another command.
+  - A question page (its footer or tab bar) is a question even when its options read like a
+    permission menu's (Yes / No).
+  - A question page's question is the text above its rows, and its rows are the options. Its
+    custom-answer row (the last row above the rule, whether it shows "Type something" or text
+    typed in it) is left out, and checkboxes make it multi-select. Answering a multi-select
+    card clears text typed into that row in the terminal, which the card never showed: the
+    card's answer is the whole answer.
+
+  A message that meets such a menu opens the card at once and is refused naming it; the sweep
+  opens one when two checks in a row see the same menu (a hook card may be a beat behind its
+  menu). Answering presses the chosen row; it is proved only when two readable captures in a
+  row show the menu gone (the empty composer) or replaced by another menu. A failed capture
+  proves nothing, and with no proof by `question_result_wait_s` the answer is uncertain
+  (above). Dismiss presses Esc. A hook card retires a generic one (`superseded`), except while
+  that card's answer is being sent, and a generic card whose menu was replaced closes as
+  `menu_not_shown`. Counted as `generic_cards`. Only a menu Skuld cannot read is still refused
+  with an empty `control_request_id`.
+- **Dismiss waits out the render window before Esc.** Before the key, the menu must stay on
+  screen unchanged, and a card with Claude's record behind it must have no recorded result,
+  for the whole render window (`SKULD__TMUX_MENU_RENDER_WAIT_SECONDS`). A question answered in
+  the terminal a moment earlier closes with no key, so no Esc lands in Claude's running turn
+  (counted as `operator_dismiss.answered_first`). Only a readable screen counts as that answer
+  (the empty composer or another menu) or Claude's record; a capture that cannot be read
+  proves nothing and the wait goes on. If the window ends on an unreadable capture, no key is
+  pressed and the dismissal is refused (409, the card stays; `operator_dismiss.unreadable`).
+  After Esc, likewise, only a readable screen closes a card built from the screen. On Claude
+  Code 2.1.331 Esc declines the whole
+  question even with the focus in a custom row's editor holding text, so one Dismiss closes it.
+
 ## A message while a permission card is open: 409 `native_control_pending`
 
 Skuld does **not** type a message into a live menu. In Claude's permission menu a digit
@@ -259,8 +332,9 @@ and nothing is typed. This happens when:
 
 - a permission card is open after its delivery-time check (its menu is `live` or `unknown`),
   or a question card that cannot be closed as described above, or
-- no card is open but a recognizable menu is `live` on screen (for example after an operator
-  dismissed a card whose menu is still there). `control_request_id` is then empty.
+- no card is open but a menu is `live` on screen. Skuld opens a card built from the screen for
+  it (above) and names it in `control_request_id`; only a menu it cannot read leaves
+  `control_request_id` empty.
 
 Skuld does not retry the refusal. It emits the delivery ACK at once:
 
@@ -340,11 +414,17 @@ and emits `ask_user_resolved` with `dismiss_reason=dismissed_by_operator`.
 | 200 | `{"status": "dismissed", "control": {<dismissal fields>}}` |
 | 403 | Not the owner or an admin, or a session credential. |
 | 404 | No such session, or no open card with that `request_id`. |
-| 409 | The session is not running or not reachable, or its transport has no native controls. |
+| 409 | The session is not running or not reachable, or its transport has no native controls; or Esc did not close the card's live menu (the card stays; the `detail` says so). |
 
-Dismissing only closes the card. If its menu is in fact still on screen, messages stay refused
-with `native_control_pending` and an empty `control_request_id`; answer the menu in the
-terminal.
+A question card whose menu is on screen is closed as a person closes it: Skuld presses Esc (on
+the review page Esc is its Cancel), waits for Claude's record of the declined call (for a card
+built from the screen, for the menu to leave the screen), closes the card, and closes the turn
+Claude ended. The next message then goes through. If the same menu is still there after
+`question_result_wait_s`, the dismissal is refused with 409 and the card stays answerable. If the
+menu left the screen but Claude has not yet recorded it, the dismissal is refused with 409 and
+the card closes on the next check (or on a second dismiss). Any other card (a permission, or a
+question whose menu is not on screen) is closed without a key; a permission menu still on screen
+then gets a card built from it.
 
 ## App guidance
 

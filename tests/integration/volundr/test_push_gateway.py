@@ -31,7 +31,7 @@ from volundr.adapters.outbound.integration_device_tokens import (
 from volundr.adapters.outbound.memory_integrations import InMemoryIntegrationRepository
 from volundr.adapters.outbound.postgres_push_gateway import PostgresPushDeliveryRepository
 from volundr.adapters.outbound.push_device_state import PostgresDeviceStateStore
-from volundr.domain.push import ApnsResult, PushEnvironment, PushTokenKind
+from volundr.domain.push import ApnsResult, InterruptionLevel, PushEnvironment, PushTokenKind
 from volundr.domain.push_ports import PushDeliveryStatus
 from volundr.domain.services.push_gateway import BackgroundSettings, PushGateway
 
@@ -303,12 +303,21 @@ class TestDeliveries:
         assert reclaimed.attempts == 2
 
         # The first worker's settle and retry are refused; the second worker's count.
-        assert await deliveries.settle(first, PushDeliveryStatus.SENT, "late") is False
+        active = InterruptionLevel.ACTIVE
+        assert (
+            await deliveries.settle(first, PushDeliveryStatus.SENT, "late", level=active) is False
+        )
         assert await deliveries.retry(first, detail="late", retry_at=datetime.now(UTC)) is False
         assert (
-            await deliveries.settle(reclaimed, PushDeliveryStatus.SENT, "APNs accepted 1") is True
+            await deliveries.settle(
+                reclaimed, PushDeliveryStatus.SENT, "APNs accepted 1", level=active
+            )
+            is True
         )
-        assert await deliveries.settle(reclaimed, PushDeliveryStatus.SENT, "again") is False
+        assert (
+            await deliveries.settle(reclaimed, PushDeliveryStatus.SENT, "again", level=active)
+            is False
+        )
         row = await txn_pool.fetchrow(
             """SELECT status, detail, settled_at FROM forge_push_deliveries
                WHERE notification_id = $1""",
@@ -331,28 +340,107 @@ class TestDeliveries:
         (again,) = await deliveries.claim_due(limit=1, lease_seconds=60)
         assert again.attempts == 2
 
-    async def test_count_sent_since_is_per_owner_and_window(self, deliveries, txn_pool):
-        mine = [guild_notification(f"n-{seq}", seq=seq) for seq in (1, 2, 3)]
+    async def test_rate_usage_is_per_owner_and_window_and_weighs_passive(
+        self, deliveries, txn_pool
+    ):
+        mine = [guild_notification(f"n-{seq}", seq=seq) for seq in (1, 2, 3, 4)]
         theirs = guild_notification("o-1", instance_id=MINI, owner_id="other")
         await deliveries.record([*mine, theirs], {})
-        statuses = {
-            "n-1": PushDeliveryStatus.SENT,
-            "n-2": PushDeliveryStatus.SENT,
-            "n-3": PushDeliveryStatus.SUPPRESSED,
-            "o-1": PushDeliveryStatus.SENT,
+        sent, active = PushDeliveryStatus.SENT, InterruptionLevel.ACTIVE
+        passive = InterruptionLevel.PASSIVE
+        outcomes = {
+            "n-1": (sent, active),
+            "n-2": (sent, passive),
+            "n-3": (PushDeliveryStatus.SUPPRESSED, None),
+            "n-4": (sent, InterruptionLevel.TIME_SENSITIVE),
+            "o-1": (sent, active),
         }
         for claimed in await deliveries.claim_due(limit=10, lease_seconds=60):
-            await deliveries.settle(claimed, statuses[claimed.notification.id], "x")
+            status, level = outcomes[claimed.notification.id]
+            await deliveries.settle(claimed, status, "x", level=level)
         await txn_pool.execute(
             """UPDATE forge_push_deliveries SET settled_at = now() - interval '2 hours'
                WHERE notification_id = 'n-1'"""
         )
         now = await db_now(txn_pool)
+        hour, three = now - timedelta(hours=1), now - timedelta(hours=3)
 
-        assert await deliveries.count_sent_since("dev-user", now - timedelta(hours=1)) == 1
-        assert await deliveries.count_sent_since("dev-user", now - timedelta(hours=3)) == 2
-        assert await deliveries.count_sent_since("other", now - timedelta(hours=1)) == 1
-        assert await deliveries.count_sent_since("nobody", now - timedelta(hours=1)) == 0
+        assert await deliveries.rate_usage_since("dev-user", hour, passive_weight=0.5) == 1.5
+        assert await deliveries.rate_usage_since("dev-user", three, passive_weight=0.5) == 2.5
+        assert await deliveries.rate_usage_since("dev-user", hour, passive_weight=1.0) == 2.0
+        assert await deliveries.rate_usage_since("other", hour, passive_weight=0.5) == 1.0
+        assert await deliveries.rate_usage_since("nobody", hour, passive_weight=0.5) == 0.0
+
+    async def test_rows_sent_before_000134_read_their_level_from_the_detail(
+        self, deliveries, txn_pool
+    ):
+        await deliveries.record(
+            [guild_notification(f"n-{seq}", seq=seq, stream="digests") for seq in (1, 2)], {}
+        )
+        await txn_pool.execute(
+            """UPDATE forge_push_deliveries SET status = 'sent', settled_at = now(),
+                   detail = CASE notification_id WHEN 'n-1'
+                       THEN 'APNs accepted 1 of 1 devices (passive)'
+                       ELSE 'APNs accepted 1 of 1 devices' END"""
+        )
+        now = await db_now(txn_pool)
+        since = now - timedelta(hours=1)
+        assert await deliveries.rate_usage_since("dev-user", since, passive_weight=0.5) == 1.5
+        # r2: the legacy sounding row counts against the stream cap (NULL-safe).
+        assert await deliveries.sounding_in_stream_since("dev-user", "digests", since) == 1
+
+    async def test_sounding_in_stream_counts_only_named_stream_sounding_alerts(
+        self, deliveries, txn_pool
+    ):
+        rows = {
+            "n-1": ("digests", InterruptionLevel.ACTIVE),
+            "n-2": ("digests", InterruptionLevel.PASSIVE),
+            "n-3": ("digests", InterruptionLevel.TIME_SENSITIVE),
+            "n-4": ("brief", InterruptionLevel.ACTIVE),
+        }
+        items = [
+            guild_notification(nid, seq=index, stream=stream)
+            for index, (nid, (stream, _)) in enumerate(rows.items(), start=1)
+        ]
+        theirs = guild_notification("o-1", seq=9, owner_id="other", stream="digests")
+        await deliveries.record([*items, theirs], {})
+        for claimed in await deliveries.claim_due(limit=10, lease_seconds=60):
+            level = rows.get(claimed.notification.id, ("", InterruptionLevel.ACTIVE))[1]
+            await deliveries.settle(claimed, PushDeliveryStatus.SENT, "x", level=level)
+        now = await db_now(txn_pool)
+        since = now - timedelta(minutes=30)
+
+        assert await deliveries.sounding_in_stream_since("dev-user", "digests", since) == 2
+        assert await deliveries.sounding_in_stream_since("dev-user", "brief", since) == 1
+        assert await deliveries.sounding_in_stream_since("dev-user", "none", since) == 0
+        assert await deliveries.sounding_in_stream_since("other", "digests", since) == 1
+        later = now + timedelta(seconds=1)
+        assert await deliveries.sounding_in_stream_since("dev-user", "digests", later) == 0
+
+    async def test_a_speak_hold_keeps_the_row_until_it_is_due(self, deliveries, txn_pool):
+        now = await db_now(txn_pool)
+        held, free = guild_notification("n-1"), guild_notification("n-2", seq=2)
+        await deliveries.record(
+            [held, free], {}, due_at={(THOR, "n-1"): now + timedelta(seconds=20)}
+        )
+        (claimed,) = await deliveries.claim_due(limit=5, lease_seconds=60)
+        assert claimed.notification.id == "n-2"
+
+        await txn_pool.execute(
+            "UPDATE forge_push_deliveries SET next_attempt_at = now() WHERE notification_id = 'n-1'"
+        )
+        (claimed,) = await deliveries.claim_due(limit=5, lease_seconds=60)
+        assert claimed.notification.id == "n-1"
+
+    async def test_the_level_column_is_checked(self, txn_pool):
+        with pytest.raises(asyncpg.CheckViolationError):
+            async with txn_pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        """INSERT INTO forge_push_deliveries
+                               (instance_id, notification_id, owner_id, payload, level)
+                           VALUES ('i', 'n', 'o', '{}'::jsonb, 'loud')"""
+                    )
 
     async def test_prune_keeps_pending_and_recent_rows(self, deliveries, txn_pool):
         await deliveries.record([guild_notification(f"n-{seq}", seq=seq) for seq in (1, 2, 3)], {})
@@ -498,7 +586,11 @@ class TestGatewayEndToEnd:
             ("n-2", "sent"),
             ("n-3", "suppressed"),
         ]
-        assert statuses[2]["detail"] == "Rate limit: at most 2 alerts per 3600s"
+        assert statuses[2]["detail"].startswith("Downgraded to silent by the rate limit: 2 of 2")
+        levels = await txn_pool.fetch(
+            "SELECT level FROM forge_push_deliveries ORDER BY notification_id"
+        )
+        assert [row["level"] for row in levels] == ["active", "active", None]
         # Three notifications, one widget reload: the other two are held back and owed.
         assert len(apns.of_type("widgets")) == 1
         assert await txn_pool.fetchval(

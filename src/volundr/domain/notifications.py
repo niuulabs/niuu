@@ -29,13 +29,21 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from niuu.domain.models import Principal, project_owner_id
 from niuu.domain.notifications import (
     NOTIFICATION_ADMIN_ROLE,
+    NOTIFICATION_IMAGE_STANDBY_VARIANT,
     NOTIFICATION_IMAGE_THUMB_VARIANT,
+    STORAGE_FULL_NOTE,
+    AttachmentKind,
+    AttachmentRole,
+    NotificationAttachmentRef,
+    NotificationDeliveryLevel,
     NotificationImageRef,
     NotificationKind,
     NotificationLink,
+    NotificationSensitivity,
     NotificationSeverity,
     NotificationSource,
     NotificationSpeak,
+    notification_attachment_url,
     notification_id,
     notification_image_url,
     notification_visible_to,
@@ -121,6 +129,8 @@ class NotificationImageVariant(StrEnum):
 
     ORIGINAL = "original"
     THUMB = NOTIFICATION_IMAGE_THUMB_VARIANT
+    #: LEX-3052: rendered on request from the original, never stored.
+    STANDBY = NOTIFICATION_IMAGE_STANDBY_VARIANT
 
 
 class NotificationImage(BaseModel):
@@ -147,6 +157,141 @@ class NotificationImage(BaseModel):
             "height": self.height,
             "alt": self.alt,
         }
+
+
+class NotificationAttachmentState(StrEnum):
+    """Whether an attachment's bytes are kept (LEX-3057).
+
+    ``ready``: Forge holds the file and serves it. ``missing``: the producer named a
+    file Forge did not have when it recorded the notification (``error`` says why).
+    Only a legacy ``image``/``links[kind=file]`` mapping or a turn projected from
+    the log can be ``missing``; an explicit ``attachments`` send fails instead.
+    """
+
+    READY = "ready"
+    MISSING = "missing"
+
+
+class NotificationThumbState(StrEnum):
+    """Where an attachment's thumbnail (its poster) stands (LEX-3062, rich notifications S6).
+
+    ``pending``: Forge renders it in the background after the notification is
+    recorded. ``ready``: stored and served at ``…/attachments/{i}/thumb``. ``failed``:
+    the render was refused, crashed or timed out (``thumb_error`` says why).
+    ``none``: there is no thumbnail for this kind (the app draws a type glyph), or the
+    render could not fit the size bound. Readers treat every state but ``ready`` alike.
+    """
+
+    PENDING = "pending"
+    READY = "ready"
+    FAILED = "failed"
+    NONE = "none"
+
+
+#: The kinds Forge renders a thumbnail for; every other kind is ``none`` (design §4).
+THUMBNAIL_KINDS = frozenset(
+    {AttachmentKind.IMAGE, AttachmentKind.PDF, AttachmentKind.HTML, AttachmentKind.MARKDOWN}
+)
+
+
+def initial_thumb_state(
+    kind: AttachmentKind, state: NotificationAttachmentState
+) -> NotificationThumbState:
+    """The thumbnail state an attachment is recorded with when thumbnails are on."""
+    if state is not NotificationAttachmentState.READY or kind not in THUMBNAIL_KINDS:
+        return NotificationThumbState.NONE
+    return NotificationThumbState.PENDING
+
+
+class NotificationAttachment(BaseModel):
+    """One document a notification carries, as Forge recorded it.
+
+    The bytes live in the durable presented-file store, pinned by ``sha256`` so they
+    outlive the session that presented them. Attachments are kept forever (D2):
+    ``expires_at`` is always null on the wire.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    index: int = Field(ge=0)
+    role: AttachmentRole
+    file_id: str
+    kind: AttachmentKind
+    name: str
+    mime: str
+    size: int = Field(ge=0)
+    sha256: str
+    label: str | None = None
+    alt: str | None = None
+    source_session_id: UUID | None = None
+    state: NotificationAttachmentState = NotificationAttachmentState.READY
+    error: str | None = None
+    # The thumbnail (LEX-3062). Its bytes are never loaded with the attachment.
+    thumb_state: NotificationThumbState = NotificationThumbState.NONE
+    thumb_mime: str | None = None
+    thumb_size: int | None = None
+    thumb_sha256: str | None = None
+    poster_w: int | None = None
+    poster_h: int | None = None
+    thumb_error: str | None = None
+
+    @property
+    def thumb_ready(self) -> bool:
+        """Whether ``…/thumb`` serves a thumbnail for this attachment (what S3 asks)."""
+        return self.thumb_state is NotificationThumbState.READY
+
+    def wire(self, notification_id: UUID) -> dict[str, Any]:
+        """The feed's attachment object (keys shared with the app, golden fixture).
+
+        ``thumb_url`` and ``poster`` (the thumbnail's pixel size) are set only once the
+        thumbnail is ready; until then (and when there will be none) both are null.
+        """
+        ready = self.thumb_ready
+        return {
+            "index": self.index,
+            "role": self.role.value,
+            "kind": self.kind.value,
+            "name": self.name,
+            "mime": self.mime,
+            "size": self.size,
+            "label": self.label,
+            "alt": self.alt,
+            "content_url": notification_attachment_url(notification_id, self.index),
+            "thumb_url": (
+                notification_attachment_url(notification_id, self.index, thumbnail=True)
+                if ready
+                else None
+            ),
+            "poster": {"w": self.poster_w, "h": self.poster_h} if ready else None,
+            "state": self.state.value,
+            "expires_at": None,
+        }
+
+    def receipt(self) -> dict[str, Any]:
+        """What a sender gets back for this attachment."""
+        return {
+            "index": self.index,
+            "file_id": self.file_id,
+            "kind": self.kind.value,
+            "mime": self.mime,
+            "size": self.size,
+            "sha256": self.sha256,
+            "state": self.state.value,
+        }
+
+
+#: The feed keys rich notifications added (LEX-3057); absent while the flag is off.
+RICH_WIRE_KEYS = (
+    "details",
+    #: LEX-3067: when a voice client spoke it (rich notifications S11).
+    "spoken_at",
+    "sensitivity",
+    "delivery",
+    "stream",
+    "supersedes",
+    "superseded_by",
+    "attachments",
+)
 
 
 class Notification(BaseModel):
@@ -176,9 +321,15 @@ class Notification(BaseModel):
     created_at: datetime
     image: NotificationImage | None = None
     speak: NotificationSpeak | None = None
+    #: When a voice client reported it spoke ``speak`` (LEX-3067); ``None`` until then.
+    spoken_at: datetime | None = None
     resolved_at: datetime | None = None
     resolved_by_notification_id: UUID | None = None
     resolution: str | None = None
+    #: The later notification that replaced this one (its ``supersedes`` named our
+    #: correlation id); ``None`` while nothing has.
+    superseded_by: UUID | None = None
+    attachments: list[NotificationAttachment] = Field(default_factory=list)
     #: Computed at read time, never stored: see ``notifications.stale_after_seconds``.
     stale: bool = False
 
@@ -231,6 +382,32 @@ class Notification(BaseModel):
             return None
         return {"kind": kind, "request_id": _metadata_text(self.metadata, "request_id")}
 
+    @property
+    def details(self) -> str | None:
+        return _metadata_text(self.metadata, "details")
+
+    @property
+    def sensitivity(self) -> NotificationSensitivity:
+        value = self.metadata.get("sensitivity")
+        return NotificationSensitivity(value) if value else NotificationSensitivity.NORMAL
+
+    @property
+    def delivery(self) -> NotificationDeliveryLevel:
+        value = self.metadata.get("delivery")
+        return NotificationDeliveryLevel(value) if value else NotificationDeliveryLevel.AUTO
+
+    @property
+    def stream(self) -> str | None:
+        """The grouping key: the one sent, else the session (``None`` without one)."""
+        sent = _metadata_text(self.metadata, "stream")
+        if sent is not None:
+            return sent
+        return str(self.session_id) if self.session_id is not None else None
+
+    @property
+    def supersedes(self) -> str | None:
+        return _metadata_text(self.metadata, "supersedes")
+
     def question_ref(self, host: str) -> str | None:
         """The question this item is or is about (LEX-1932), else ``None``.
 
@@ -245,12 +422,24 @@ class Notification(BaseModel):
             return about["id"]
         return None
 
-    def wire(self) -> dict[str, Any]:
+    def wire(self, *, rich: bool = True) -> dict[str, Any]:
         """The ``NotificationResponse`` JSON without the per-reader ``read`` flag.
 
         This is exactly the ``session_notification`` SSE payload (contract §5).
+        ``rich=False`` (``notifications.attachments.enabled`` off) leaves out every
+        key LEX-3057 added (:data:`RICH_WIRE_KEYS`), so the item is the old shape.
         """
-        data = self.model_dump(mode="json", exclude={"dedupe_key", "metadata", "image"})
+        data = self.model_dump(
+            mode="json",
+            exclude={
+                "dedupe_key",
+                "metadata",
+                "image",
+                "attachments",
+                "superseded_by",
+                "spoken_at",
+            },
+        )
         data["turn_id"] = self.turn_id
         data["copy_of"] = str(self.copy_of) if self.copy_of is not None else None
         data["resident_id"] = self.resident_id
@@ -265,6 +454,18 @@ class Notification(BaseModel):
         data["image"] = self.image.wire(self.id) if self.image is not None else None
         data["image_state"] = self.image.state.value if self.image is not None else None
         data["image_error"] = self.image.error if self.image is not None else None
+        if not rich:
+            return data
+        # Rich notifications (LEX-3057).
+        data["details"] = self.details
+        data["sensitivity"] = self.sensitivity.value
+        data["delivery"] = self.delivery.value
+        data["stream"] = self.stream
+        data["supersedes"] = self.supersedes
+        data["superseded_by"] = str(self.superseded_by) if self.superseded_by else None
+        data["attachments"] = [attachment.wire(self.id) for attachment in self.attachments]
+        # Serialised like every other time on the item (pydantic's JSON form).
+        data["spoken_at"] = self.model_dump(mode="json", include={"spoken_at"})["spoken_at"]
         return data
 
 
@@ -292,6 +493,10 @@ class NotificationCandidate(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     image: NotificationImageRef | None = None
     speak: NotificationSpeak | None = None
+    #: Resolved attachments, recorded with the notification (LEX-3057).
+    attachments: list[NotificationAttachment] = Field(default_factory=list)
+    #: References still to resolve when it is recorded (projection, legacy mapping).
+    attachment_refs: list[NotificationAttachmentRef] = Field(default_factory=list)
 
     @property
     def id(self) -> UUID:
@@ -456,12 +661,52 @@ class NotificationValidationError(NotificationError, ValueError):
     """A request is well-formed but not acceptable (unknown sink, future cursor, ...)."""
 
 
+class NotificationNotSpokenError(NotificationError):
+    """A spoken report for a notification that carries no ``speak`` (LEX-3067)."""
+
+
 class NotificationReadStateConflictError(NotificationError):
     """Another change to the reader's watermark won; re-read before retrying."""
 
 
 class NotificationImageError(NotificationError):
     """An attached image could not be copied. The message is the reader-facing reason."""
+
+
+class NotificationImageTooLargeError(NotificationImageError):
+    """The fetched bytes passed the size bound the caller set."""
+
+
+class NotificationAttachmentError(NotificationError):
+    """An attachment was refused at send time (LEX-3057); nothing was recorded.
+
+    ``status`` is the HTTP status a route answers with and ``code`` a stable
+    machine-readable reason (``attachment_too_large``, ``storage_full``, …). The
+    message names the attachment and the remedy.
+    """
+
+    def __init__(self, message: str, *, status: int, code: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+class NotificationSentTextOnlyError(NotificationAttachmentError):
+    """The store was full, so the notification was recorded without its attachments
+    (design §10, LEX-3065).
+
+    Raised after the text-only notification is recorded: the sender gets
+    ``storage_full`` (507) and the notification it sent, and must not send it again.
+    """
+
+    def __init__(self, cause: NotificationAttachmentError, notification: Notification) -> None:
+        super().__init__(
+            f"{cause} The notification was sent without its attachments, marked "
+            f'"{STORAGE_FULL_NOTE}" (id {notification.id}); do not send it again.',
+            status=cause.status,
+            code=cause.code,
+        )
+        self.notification = notification
 
 
 class NotificationStoreUnavailableError(NotificationError):
@@ -863,6 +1108,102 @@ class ProcessedNotificationImage:
     thumbnail_width: int
     thumbnail_height: int
     thumbnail: bytes
+
+
+@dataclass(frozen=True)
+class LegacyNotificationImage:
+    """A settled ``forge_notification_images`` row whose notification has no
+    attachments yet (LEX-3065 backfill). ``content`` is the stored original for a
+    ``ready`` row, ``None`` for a ``failed`` one (``error`` says why)."""
+
+    notification_id: UUID
+    session_id: UUID | None
+    source_kind: str
+    source_ref: str
+    alt: str | None
+    state: NotificationImageState
+    mime: str | None
+    error: str | None
+    content: bytes | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class PendingAttachmentThumb:
+    """A claimed thumbnail render (LEX-3062): which attachment, its bytes' digest, and the
+    claim fence. ``attempts`` already counts this claim; ``(notification_id, index,
+    attempts)`` fences the settle calls like the image copies."""
+
+    notification_id: UUID
+    index: int
+    kind: AttachmentKind
+    mime: str
+    name: str
+    sha256: str
+    attempts: int
+
+
+@dataclass(frozen=True)
+class RenderedThumbnail:
+    """A thumbnail ready to store: encoded bytes within the size bound, and its pixels."""
+
+    mime: str
+    width: int
+    height: int
+    content: bytes
+
+
+@dataclass(frozen=True)
+class AttachmentThumbContent:
+    """Stored thumbnail bytes as the ``/thumb`` route serves them."""
+
+    mime: str
+    sha256: str
+    content: bytes
+
+
+class ThumbnailOutcome(StrEnum):
+    """How a render that produced no thumbnail settles."""
+
+    FAILED = "failed"
+    NONE = "none"
+
+
+class ThumbnailRenderError(Exception):
+    """A render produced no thumbnail. The message is the reason readers see.
+
+    ``outcome`` is the state the attachment settles in; ``reason_code`` names what
+    happened for the health counters (``timed_out``, ``too_large``, ``unavailable``,
+    ``unsupported``, ``render_failed``).
+    """
+
+    def __init__(self, message: str, *, outcome: ThumbnailOutcome, reason_code: str) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+        self.reason_code = reason_code
+
+
+@dataclass(frozen=True)
+class ThumbSettle:
+    """What one fenced thumbnail settle did.
+
+    ``applied``: the claim was still current and the attachment settled. ``completed``:
+    this settle left the notification with no pending thumbnail, decided under a
+    per-notification lock, so exactly one settle of a notification reports it. It is
+    truthy when it applied.
+    """
+
+    applied: bool
+    completed: bool = False
+
+    def __bool__(self) -> bool:
+        return self.applied
+
+
+class ThumbnailRendererUnavailableError(Exception):
+    """The thumbnail renderer cannot run on this host (for example, its workspace
+    cannot be created). The message names the setting and the remedy; Forge starts
+    without rendering thumbnails and says so on ``/health``."""
 
 
 @dataclass(frozen=True)

@@ -7,11 +7,13 @@ import os
 import urllib.parse
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import asdict
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import FastAPI, Request
@@ -19,11 +21,13 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from niuu.adapters.inbound.message_log_page import MessageLogPage
 from niuu.adapters.inbound.rest_credentials_settings import create_credentials_settings_router
 from niuu.adapters.inbound.rest_integrations_settings import create_integrations_settings_router
 from niuu.adapters.inbound.rest_pats import create_pats_router
 from niuu.adapters.inbound.rest_realms import create_realms_router
 from niuu.adapters.outbound.git_registry import create_provenance_verifier
+from niuu.adapters.outbound.tailscale_devices import TailscaleOwnerDevices
 from niuu.adapters.postgres_credential_refresh_lock import PostgresCredentialRefreshLock
 from niuu.adapters.postgres_forge_nonces import PostgresForgeRequestNonces
 from niuu.adapters.postgres_realms import PostgresRealmRepository
@@ -33,6 +37,7 @@ from niuu.config_models import SessionPreviewConfig
 from niuu.cors import apply_cors_middleware
 from niuu.domain.connection_adapters import ConnectionAdapters
 from niuu.domain.guild_membership import GuildInstance
+from niuu.domain.services.message_log import MessageLog
 from niuu.domain.services.realm import RealmService
 from niuu.service_integrations import (
     has_seeded_linear_integration as _has_seeded_linear_integration,
@@ -131,6 +136,10 @@ from volundr.adapters.outbound.notification_image_fetcher import (
 from volundr.adapters.outbound.persona_playability import SkuldPersonaPlayability
 from volundr.adapters.outbound.pg_event_sink import PostgresEventSink
 from volundr.adapters.outbound.pg_message_delivery import PostgresMessageDelivery
+from volundr.adapters.outbound.pg_message_log import (
+    PostgresMessageLog,
+    PostgresMessageLogReader,
+)
 from volundr.adapters.outbound.pg_session_event_log import PostgresSessionEventLog
 from volundr.adapters.outbound.postgres import PostgresSessionRepository
 from volundr.adapters.outbound.postgres_admin_settings import PostgresAdminSettingsRepository
@@ -160,6 +169,9 @@ from volundr.adapters.outbound.postgres_resident_runtimes import (
     PostgresResidentRuntimeRepository,
 )
 from volundr.adapters.outbound.postgres_secret_requests import PostgresSecretRequestRepository
+from volundr.adapters.outbound.postgres_session_bookmarks import (
+    PostgresSessionBookmarkRepository,
+)
 from volundr.adapters.outbound.postgres_session_participants import (
     PostgresSessionParticipantRepository,
 )
@@ -228,7 +240,7 @@ from volundr.config import ALLOW_ALL_IDENTITY_ADAPTERS, Settings
 from volundr.domain.models import IntegrationType, SessionStatus
 from volundr.domain.notifications import NotificationSinkInfo
 from volundr.domain.ports import OpenShellCredentialGrantPort
-from volundr.domain.presented_files import PresentedFileQuota
+from volundr.domain.presented_files import PresentedFileQuota, PresentedFileStore
 from volundr.domain.services import (
     ChronicleService,
     ExternalSessionService,
@@ -250,6 +262,7 @@ from volundr.domain.services.memory_context import MemoryContextService
 from volundr.domain.services.memory_layers import MemoryLayerService
 from volundr.domain.services.mesh_identity import MeshIdentityService
 from volundr.domain.services.mount_strategies import SecretMountStrategyRegistry
+from volundr.domain.services.notification_attachments import NotificationAttachmentSweeper
 from volundr.domain.services.notification_images import NotificationImageWorker
 from volundr.domain.services.notifications import NotificationService, engine_resolver_for
 from volundr.domain.services.peer_launch import PeerLaunches
@@ -259,6 +272,7 @@ from volundr.domain.services.resident_runtime import (
 )
 from volundr.domain.services.room_grants import RoomGrantSource
 from volundr.domain.services.secret_requests import SecretRequestService
+from volundr.domain.services.session_bookmarks import SessionBookmarkService
 from volundr.domain.services.session_events import SessionEventStream
 from volundr.domain.services.session_mcp_reconnect import SessionMcpReconnectService
 from volundr.domain.services.session_members import SessionMembersService
@@ -274,9 +288,15 @@ from volundr.infrastructure.database import database_pool
 from volundr.integration_definitions import load_integration_definition_configs
 from volundr.notification_composition import (
     NotificationDelivery,
+    NotificationThumbnails,
+    create_image_backfill,
+    create_notification_attachment_resolver,
     create_notification_delivery,
     create_notification_image_worker,
+    create_notification_thumbnail_worker,
     create_push_channel,
+    create_standby_image_links,
+    create_storage_watch,
 )
 from volundr.push_composition import create_push_gateway
 
@@ -400,9 +420,11 @@ def _create_notification_service(
     broker_target: BrokerTargetLookup,
     room_grants: RoomGrantSource,
     guild_instance: GuildInstance | None = None,
-) -> tuple[NotificationService, NotificationImageWorker] | None:
-    """Compose the notification feed, rules, outbox and image worker
-    (``notifications.enabled``)."""
+    presented_file_store: PresentedFileStore | None = None,
+    presented_file_quota: PresentedFileQuota | None = None,
+) -> tuple[NotificationService, NotificationImageWorker, NotificationThumbnails | None] | None:
+    """Compose the notification feed, rules, outbox, image worker and attachment
+    thumbnails (``notifications.enabled``)."""
     config = settings.notifications
     if not config.enabled:
         logger.info("Forge notifications disabled (notifications.enabled=false)")
@@ -424,6 +446,26 @@ def _create_notification_service(
         broadcaster=broadcaster,
         guild_instance=guild_instance,
     )
+    attachment_resolver = create_notification_attachment_resolver(
+        settings,
+        store=presented_file_store,
+        quota=presented_file_quota,
+        session_lookup=session_lookup,
+        broker_target=broker_target,
+        referenced=repository.referenced_attachment_digests,
+    )
+    thumbnails = create_notification_thumbnail_worker(
+        settings,
+        pool,
+        notifications=repository,
+        pinned_path=(
+            presented_file_store.get_pinned
+            if presented_file_store is not None and attachment_resolver is not None
+            else None
+        ),
+        broadcaster=broadcaster,
+        guild_instance=guild_instance,
+    )
     service = NotificationService(
         repository,
         PostgresNotificationRuleRepository(pool),
@@ -432,6 +474,9 @@ def _create_notification_service(
         ),
         image_repository=images,
         image_scheduler=image_worker,
+        image_renderer=image_worker,
+        standby_links=create_standby_image_links(config.images),
+        standby_cache_entries=config.images.standby_cache_entries,
         broadcaster=broadcaster,
         reply_ready_enabled=config.reply_ready.enabled,
         reply_title_chars=config.reply_ready.title_chars,
@@ -451,8 +496,13 @@ def _create_notification_service(
         room_grants=room_grants,
         questions=PostgresQuestionRepository(pool),
         question_host=resolve_host(settings),
+        attachments_enabled=config.attachments.enabled,
+        attachments=attachment_resolver,
+        thumbnails=thumbnails.repository if thumbnails else None,
+        thumbnail_scheduler=thumbnails.worker if thumbnails else None,
+        spoken_max_skew_seconds=config.speak.spoken_max_skew_seconds,
     )
-    return service, image_worker
+    return service, image_worker, thumbnails
 
 
 def _create_notification_delivery(
@@ -1064,7 +1114,9 @@ def create_app(
                 if skuld_reg is None:
                     skuld_reg = SkuldPortRegistry()
                     app.state.session_proxy_registry = skuld_reg
-                    register_session_proxy_routes(app, skuld_reg)
+                    register_session_proxy_routes(
+                        app, skuld_reg, session_file_stream=settings.session_file_stream
+                    )
                 if hasattr(pod_manager, "set_skuld_registry"):
                     pod_manager.set_skuld_registry(skuld_reg)
 
@@ -1217,7 +1269,25 @@ def create_app(
                     compute_resources.push_async_callback(runtime.close)
                     if isinstance(runtime, CredentialAwareVmRuntime):
                         runtime.configure_credentials(credential_store)
-                compute_repository = PostgresComputeLeaseRepository(pool)
+                # Operation locks get their own pool: a guest start holds one while
+                # its broker calls back into Forge, whose session reads use `pool`.
+                # Sized to the configured allocation limit, or to the database pool's
+                # own size where a pool has none (registered hosts); past it,
+                # operations queue here, never on `pool`.
+                operation_pool = await compute_resources.enter_async_context(
+                    database_pool(
+                        settings.database.model_copy(
+                            update={
+                                "min_pool_size": 1,
+                                "max_pool_size": compute.max_machines
+                                or settings.database.max_pool_size,
+                            }
+                        )
+                    )
+                )
+                compute_repository = PostgresComputeLeaseRepository(
+                    pool, operation_pool=operation_pool
+                )
                 if compute.execution_catalog is not None:
                     if runtime is None:
                         active_leases = await compute_repository.list(
@@ -1557,6 +1627,15 @@ def create_app(
                 )(pool=pool, **settings.projects.member_repository_kwargs)
                 if not isinstance(project_member_repository, ProjectMemberRepository):
                     raise TypeError("Project member adapter must implement ProjectMemberRepository")
+            # Durable presented files (F2): Forge's own copy of every present-file.
+            # Built before notifications, which pin attachments in it (LEX-3057).
+            presented_file_store = await create_presented_file_store(settings, pool)
+            presented_file_quota = None
+            if presented_file_store is not None:
+                app.state.presented_file_store = presented_file_store
+                presented_file_quota = PresentedFileQuota(settings.presented_files.max_total_bytes)
+                app.state.presented_file_quota = presented_file_quota
+
             notification_feed = _create_notification_service(
                 settings,
                 pool,
@@ -1568,10 +1647,42 @@ def create_app(
                 guild_instance=guild_membership.instance if guild_membership else None,
                 session_lookup=repository.get,
                 broker_target=pod_manager.server_broker_target,
+                presented_file_store=presented_file_store,
+                presented_file_quota=presented_file_quota,
             )
-            notification_service, notification_image_worker = notification_feed or (None, None)
+            notification_service, notification_image_worker, notification_thumbnails = (
+                notification_feed or (None, None, None)
+            )
+            notification_thumbnail_worker = (
+                notification_thumbnails.worker if notification_thumbnails else None
+            )
             app.state.notification_service = notification_service
             app.state.notification_image_worker = notification_image_worker
+            app.state.notification_thumbnails = notification_thumbnails
+            app.state.notification_thumbnail_worker = notification_thumbnail_worker
+            attachment_sweeper: NotificationAttachmentSweeper | None = None
+            if notification_service is not None and notification_service.attachment_resolver:
+                attachment_sweeper = NotificationAttachmentSweeper(
+                    notification_service.attachment_resolver,
+                    interval_seconds=settings.notifications.attachments.sweep_interval_seconds,
+                )
+            app.state.notification_attachment_sweeper = attachment_sweeper
+            # LEX-3065: the daily storage watch, and legacy images as attachments.
+            storage_watch = create_storage_watch(
+                settings,
+                pool,
+                store=presented_file_store,
+                quota=presented_file_quota,
+                notifications=notification_service,
+            )
+            app.state.storage_watch = storage_watch
+            image_backfill = create_image_backfill(
+                settings,
+                pool,
+                notifications=notification_service,
+                thumbnail_scheduler=notification_thumbnail_worker,
+            )
+            app.state.notification_image_backfill = image_backfill
             from niuu.adapters.postgres_integration_usage import PostgresIntegrationUsageLog
             from volundr.domain.services.notification_dispatcher import TeamDelivery
 
@@ -1698,14 +1809,6 @@ def create_app(
                 mcp_server_provider=mcp_provider,
             )
 
-            # Durable presented files (F2): Forge's own copy of every present-file.
-            presented_file_store = await create_presented_file_store(settings, pool)
-            if presented_file_store is not None:
-                app.state.presented_file_store = presented_file_store
-                app.state.presented_file_quota = PresentedFileQuota(
-                    settings.presented_files.max_total_bytes
-                )
-
             secret_request_service = SecretRequestService(
                 PostgresSecretRequestRepository(pool), credential_store
             )
@@ -1763,6 +1866,7 @@ def create_app(
                     )
                 },
                 launch_env_rules=settings.session_launch_env,
+                voice_runner_grants=settings.voice_runner.forge_mcp_grants,
             )
             # A workflow run's unit starts its members with it: every pod manager that hosts
             # one resolves their launches (each member's own spec and credential) from here.
@@ -2174,6 +2278,35 @@ def create_app(
                 resolve_definition=partial(catalog_session_definition, pricing_provider),
             )
 
+            message_log = None
+            if settings.message_log.enabled:
+                message_log = MessageLog(
+                    PostgresMessageLog(
+                        pool, write_timeout_seconds=settings.message_log.write_timeout_seconds
+                    ),
+                    write_timeout_seconds=settings.message_log.write_timeout_seconds,
+                    max_parallel_writes=settings.message_log.max_parallel_writes,
+                    pause_seconds=settings.message_log.pause_seconds,
+                )
+
+            if settings.message_log.reader_devices:
+                # Served by the Niuu host, which sees the device's own connection.
+                app.state.message_log_page = MessageLogPage(
+                    PostgresMessageLogReader(
+                        pool,
+                        page_entries=settings.message_log.page_entries,
+                        timeout_seconds=settings.message_log.read_timeout_seconds,
+                    ),
+                    TailscaleOwnerDevices(
+                        settings.message_log.reader_devices,
+                        socket_path=settings.message_log.tailscale_socket,
+                        timeout_seconds=settings.message_log.tailscale_timeout_seconds,
+                    ),
+                    log=message_log,
+                    host_name=resolve_tailnet_name(settings),
+                    time_zone=ZoneInfo(settings.message_log.reader_time_zone),
+                )
+
             # Create and include routers
             forge_router = create_router(
                 session_service,
@@ -2206,6 +2339,8 @@ def create_app(
                 if pod_manager.runtime_backend == "process"
                 else None,
                 runtime_health_timeout=settings.runtime_health_timeout_seconds,
+                session_file_connect_timeout=settings.session_file_stream.connect_timeout_seconds,
+                session_file_read_timeout=settings.session_file_stream.read_timeout_seconds,
                 history_max_turns=settings.conversation_recent_max_turns,
                 history_max_bytes=settings.conversation_recent_max_bytes,
                 durable_transcripts=DurableTranscripts(settings.conversation_shallow_sessions),
@@ -2224,6 +2359,19 @@ def create_app(
                         oauth_clients=oauth_clients,
                     ),
                 ),
+                bookmark_service=SessionBookmarkService(
+                    PostgresSessionBookmarkRepository(pool),
+                    broadcaster=broadcaster,
+                    excerpt_chars=settings.bookmark_excerpt_chars,
+                    scan_batch=settings.bookmark_list_scan_batch,
+                ),
+                # auth_mode 'none' (mini mode) is an explicit single development reader.
+                bookmark_dev_reader_allowed=settings.auth_mode == "none",
+                message_deliveries=PostgresMessageDelivery(pool),
+                # Local brokers always get Forge's address, without which none can claim.
+                brokers_claim_messages=pod_manager.runtime_backend == "process",
+                message_broker_wait_seconds=settings.message_broker_wait_seconds,
+                message_log=message_log,
             )
             app.include_router(forge_router)
             app.include_router(
@@ -2763,6 +2911,8 @@ def create_app(
 
             # Store for access in routes if needed
             app.state.session_service = session_service
+            # The Niuu host's front door logs what never reaches this app's send route.
+            app.state.message_log = message_log
             app.state.stats_service = stats_service
             app.state.token_service = token_service
             app.state.pod_manager = pod_manager
@@ -2825,6 +2975,16 @@ def create_app(
                 await notification_delivery.start()
             if notification_image_worker is not None:
                 await notification_image_worker.start()
+            if notification_thumbnail_worker is not None:
+                await notification_thumbnail_worker.start()
+            elif notification_thumbnails is not None:
+                await notification_thumbnails.settle_left_pending()
+            if attachment_sweeper is not None:
+                await attachment_sweeper.start()
+            if storage_watch is not None:
+                await storage_watch.start()
+            if image_backfill is not None:
+                await image_backfill.start()
             artifact_hold: ArtifactHold | None = None
             if artifact_service is not None:
                 artifact_hold = ArtifactHold(
@@ -2887,6 +3047,14 @@ def create_app(
                     await notification_delivery.stop()
                 if notification_image_worker is not None:
                     await notification_image_worker.stop()
+                if notification_thumbnail_worker is not None:
+                    await notification_thumbnail_worker.stop()
+                if attachment_sweeper is not None:
+                    await attachment_sweeper.stop()
+                if storage_watch is not None:
+                    await storage_watch.stop()
+                if image_backfill is not None:
+                    await image_backfill.stop()
                 if artifact_hold is not None:
                     await artifact_hold.stop()
                 if push_gateway is not None:
@@ -3003,6 +3171,35 @@ def create_app(
         if quota is not None and store is not None:
             health["presented_files"] = await quota.usage(store)
         health["caps"] = health_counts()
+        service = getattr(app.state, "notification_service", None)
+        resolver = service.attachment_resolver if service is not None else None
+        if resolver is not None:
+            # Refusals, missing files and what the sweep freed (LEX-3057).
+            health["notification_attachments"] = asdict(resolver.stats)
+        thumbnails = getattr(app.state, "notification_thumbnails", None)
+        if thumbnails is not None:
+            # rendered / failed / timed_out / none / too_large … and the tools found,
+            # or {"enabled": false, "reason": …} when rendering is off.
+            health["notification_thumbnails"] = thumbnails.health()
+        watch = getattr(app.state, "storage_watch", None)
+        if watch is not None:
+            # Last run, used / quota / percent, notices sent (LEX-3065).
+            health["storage_watch"] = watch.health()
+        backfill = getattr(app.state, "notification_image_backfill", None)
+        if backfill is not None:
+            health["notification_image_backfill"] = backfill.health()
+        speak = getattr(service, "speak_stats", None) if service is not None else None
+        if speak is not None:
+            # Spoken reports taken, repeats and refusals (LEX-3067).
+            health["notification_speak"] = asdict(speak)
+        message_log = getattr(app.state, "message_log", None)
+        if message_log is not None:
+            # Messages without an entry since this start, and the time of the last one.
+            health["message_log"] = message_log.health()
+        gateway = getattr(app.state, "push_gateway", None)
+        if gateway is not None:
+            # Passive, silent, rate-downgraded, stream-capped, spoken, held (LEX-3067).
+            health["push_delivery"] = gateway.delivery_health()
         return health
 
     return app

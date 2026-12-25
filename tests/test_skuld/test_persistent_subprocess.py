@@ -271,8 +271,10 @@ async def test_capabilities() -> None:
     transport = PersistentSubprocessTransport("/tmp")
     caps = transport.capabilities
     assert caps.session_resume is True
-    assert caps.interrupt is False
+    assert caps.interrupt is True
+    assert caps.queued_turns is False
     assert caps.cli_websocket is False
+    assert PersistentSubprocessTransport("/tmp", queued_delivery=True).capabilities.queued_turns
 
 
 def test_seeded_resume_id_makes_first_spawn_resume() -> None:

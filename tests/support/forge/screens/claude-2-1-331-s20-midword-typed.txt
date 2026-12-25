@@ -1,0 +1,14 @@
+ ☐ Colour
+
+Which colour for the bike?
+
+  1. Red
+     Red bike
+  2. Blue
+     Blue bike
+❯ 3. Lilacabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghi
+     jabcdefghijabcdefghij tail end
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel

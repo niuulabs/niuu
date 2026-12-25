@@ -1,4 +1,4 @@
-"""Question state in PostgreSQL (LEX-1932, migration 000097).
+"""Question state in PostgreSQL (LEX-1932, migration 000129).
 
 The first answer wins through ``INSERT … ON CONFLICT DO NOTHING``: two devices
 answering at once both reach the insert and exactly one row is written. Each change
@@ -20,7 +20,7 @@ from uuid import UUID
 
 import asyncpg
 
-from volundr.adapters.outbound.postgres_notifications import scope_clause
+from volundr.adapters.outbound.postgres_notifications import NOT_A_COPY_SQL, scope_clause
 from volundr.domain.notifications import NotificationScope
 from volundr.domain.question_ports import QuestionRepository
 from volundr.domain.questions import (
@@ -33,6 +33,11 @@ from volundr.domain.questions import (
 
 #: The advisory lock that orders event commits (any constant unique to this table).
 EVENT_ORDER_LOCK = 1_932_000_097
+
+#: An event names its notification and has no metadata of its own.
+_EVENT_NOT_OF_A_COPY = f"""NOT EXISTS (
+    SELECT 1 FROM forge_notifications copy
+    WHERE copy.id = forge_question_events.notification_id AND NOT (copy.{NOT_A_COPY_SQL}))"""
 
 _INSERT_EVENT = """INSERT INTO forge_question_events
     (notification_id, owner_id, tenant_id, state, answered_device_id,
@@ -186,7 +191,7 @@ class PostgresQuestionRepository(QuestionRepository):
         self, scope: NotificationScope, *, after: int, limit: int
     ) -> list[QuestionEvent]:
         params: list[Any] = []
-        clause = scope_clause(scope, params)
+        clause = scope_clause(scope, params, not_a_copy=_EVENT_NOT_OF_A_COPY)
         params += [after, limit]
         rows = await self._pool.fetch(
             f"""SELECT * FROM forge_question_events
@@ -198,7 +203,7 @@ class PostgresQuestionRepository(QuestionRepository):
 
     async def head_seq(self, scope: NotificationScope) -> int:
         params: list[Any] = []
-        clause = scope_clause(scope, params)
+        clause = scope_clause(scope, params, not_a_copy=_EVENT_NOT_OF_A_COPY)
         value = await self._pool.fetchval(
             f"SELECT COALESCE(MAX(seq), 0) FROM forge_question_events WHERE {clause}", *params
         )

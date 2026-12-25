@@ -22,6 +22,7 @@ class LeaseRepository:
         self.bindings = {}
         self.locked = None
         self.policies = {}
+        self.launch_marks = {}
 
     async def reserve(self, lease, limit, binding=None):
         if binding is not None:
@@ -130,6 +131,14 @@ class LeaseRepository:
             return None
         return SlotLease(allocation=self.leases[binding.allocation_id], binding=binding)
 
+    async def runtime_launch_mark(self, slot_id):
+        return self.launch_marks.get(slot_id)
+
+    async def set_runtime_launch_mark(self, binding, mark):
+        assert self.locked == binding.allocation_id
+        assert binding.id in self.bindings
+        self.launch_marks[binding.id] = mark
+
     @asynccontextmanager
     async def operation(self, lease_id):
         assert self.locked is None
@@ -197,6 +206,7 @@ def pool_setup(max_machines: int | None = 2, provider=None):
 
     repo, provider, runtime = Repository(), provider or ReadyProvider(), AsyncMock()
     runtime.machine_bootstrap = lambda defaults: defaults
+    runtime.fetches_forge_session_token = False
     store = MemoryCredentialStore()
     leases = ComputeLeaseService(
         repo,

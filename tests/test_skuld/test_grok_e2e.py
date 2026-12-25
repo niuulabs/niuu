@@ -201,3 +201,34 @@ def test_real_turn_streams_reasoning_separately_from_the_answer(tmp_path):
     assert "391" in answer.replace(",", ""), f"expected 17*23=391 in the answer: {answer[:200]!r}"
     if thinking:
         assert "[thinking]" not in answer, "reasoning marker leaked into the answer stream"
+
+
+def test_session_runs_on_the_requested_model_not_the_account_default():
+    """grok 1.0.96 ignores `grok agent -m`; the transport must switch and confirm.
+
+    No prompt is sent: the handshake alone proves which model the session is on.
+    """
+
+    async def run() -> tuple[str, list[str]]:
+        transport = GrokACPTransport(os.getcwd(), model="grok-4.6")
+        await transport.start()
+        try:
+            return transport._model_options.get("currentValue", ""), transport.available_models
+        finally:
+            await transport.stop()
+
+    current, available = asyncio.run(run())
+    assert "grok-4.6" in available
+    assert current == "grok-4.6"
+
+
+def test_model_missing_from_the_account_fails_at_start():
+    async def run() -> None:
+        transport = GrokACPTransport(os.getcwd(), model="no-such-model-e2e")
+        try:
+            await transport.start()
+        finally:
+            await transport.stop()
+
+    with pytest.raises(RuntimeError, match="not offered to this host's Grok account"):
+        asyncio.run(run())

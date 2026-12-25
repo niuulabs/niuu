@@ -34,7 +34,8 @@ class FakeDatabase:
         self.held: list[int] = []
 
     async def fetchval(self, query: str, *args):
-        assert query.startswith("SELECT COALESCE(SUM(size), 0) FROM forge_presented_files")
+        # No file here is pinned: tests/integration/volundr/test_presented_file_pins_pg.py is.
+        assert query.startswith("SELECT (SELECT COALESCE(SUM(size), 0) FROM forge_presented_files)")
         return sum(row["size"] for row in self.rows.values())
 
     async def fetchrow(self, query: str, *args):
@@ -43,7 +44,7 @@ class FakeDatabase:
         assert query.startswith("INSERT INTO forge_presented_files")
         key = (args[0], args[1])
         assert key not in self.rows, "the store inserts a copy only once"
-        names = ("session_id", "file_id", "name", "mime", "size", "sha256", "stored_at")
+        names = ("session_id", "file_id", "name", "mime", "size", "sha256", "stored_at", "origin")
         self.rows[key] = dict(zip(names, args, strict=True))
         return self.rows[key]
 
@@ -192,7 +193,9 @@ def test_the_migration_creates_every_column_the_store_reads():
     up = (migrations / "000100_forge_presented_files.up.sql").read_text()
     down = (migrations / "000100_forge_presented_files.down.sql").read_text()
     assert "CREATE TABLE IF NOT EXISTS forge_presented_files" in up
+    pins = (migrations / "000138_forge_presented_file_pins.up.sql").read_text()
     for column in postgres_presented_files._COLUMNS.split(", "):
-        assert f"    {column} " in up
+        added = f"forge_presented_files ADD COLUMN IF NOT EXISTS {column} " in pins
+        assert f"    {column} " in up or added
     assert "PRIMARY KEY (session_id, file_id)" in up
     assert "DROP TABLE IF EXISTS forge_presented_files" in down

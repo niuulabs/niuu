@@ -408,3 +408,245 @@ def test_present_file_has_no_size_cap_unless_one_is_set(client, tmp_path, monkey
     response = client.post("/api/present-file", json={"path": str(big)})
     assert response.status_code == 200, response.text
     assert response.json()["size"] == 60 * 1024 * 1024
+
+
+# --- card: false — forge-notify --attach stages without a card (LEX-3058) ------------
+
+
+def test_card_false_stages_the_same_way_without_a_card(client, tmp_path):
+    from skuld import broker as bmod
+    from skuld import broker_api as api_mod
+
+    src = tmp_path / "q3.pdf"
+    src.write_bytes(b"%PDF-1.4 q3")
+    response = client.post("/api/present-file", json={"path": str(src), "card": False})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["name"] == "q3.pdf" and body["mime"] == "application/pdf"
+    fid = body["file_id"]
+    # Staged and servable like any presented file ...
+    assert fid in api_mod._presented_registry
+    served = client.get(f"/api/files/presented/{fid}")
+    assert served.status_code == 200 and served.content == b"%PDF-1.4 q3"
+    # ... but no turn: nothing in history, the durable log or the live channel.
+    assert bmod.broker._conversation_turns == []
+    assert client.logged == [] and client.broadcast == []
+
+
+def test_card_must_be_a_boolean(client, tmp_path):
+    src = tmp_path / "a.md"
+    src.write_text("# a")
+    response = client.post("/api/present-file", json={"path": str(src), "card": "false"})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "card must be true or false"
+
+
+def test_card_false_refusals_are_coded_and_card_true_ones_unchanged(
+    client, tmp_path, tmp_path_factory, monkeypatch
+):
+    from skuld import broker as bmod
+
+    outside = tmp_path_factory.mktemp("outside") / "report.pdf"
+    outside.write_bytes(b"%PDF")
+    plain = client.post("/api/present-file", json={"path": str(outside)})
+    coded = client.post("/api/present-file", json={"path": str(outside), "card": False})
+    assert plain.status_code == coded.status_code == 400
+    message = plain.json()["detail"]
+    assert isinstance(message, str) and "/tmp is outside both" in message
+    # The same message present-file gives, with a code.
+    assert coded.json()["detail"] == {"code": "path_outside_roots", "message": message}
+
+    missing = client.post(
+        "/api/present-file", json={"path": str(tmp_path / "nope.pdf"), "card": False}
+    )
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == {"code": "file_not_found", "message": "no such file"}
+    folder = client.post("/api/present-file", json={"path": str(tmp_path), "card": False})
+    assert folder.json()["detail"]["code"] == "not_a_file"
+    assert client.post("/api/present-file", json={"card": False}).json()["detail"] == {
+        "code": "path_required",
+        "message": "path is required",
+    }
+
+    monkeypatch.setattr(bmod.broker._settings, "max_presented_file_bytes", 2)
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * 10)
+    too_big = client.post("/api/present-file", json={"path": str(big), "card": False})
+    assert too_big.status_code == 413
+    assert too_big.json()["detail"]["code"] == "file_too_large"
+    assert client.post("/api/present-file", json={"path": str(big)}).json()["detail"] == (
+        "file exceeds max_presented_file_bytes"
+    )
+
+
+# --- keyed stages: a forge-notify retry reuses its copy (LEX-3058 r1) ---------------
+
+
+@pytest.fixture
+def offline(monkeypatch):
+    """No durable upload: the copy stays staged as is (other broker tests in the same
+    process can leave the module broker pointed at a Forge)."""
+    from skuld import broker_api as api_mod
+
+    async def not_uploaded(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(api_mod, "upload_presented_file", not_uploaded)
+
+
+def _keyed(client, src, key="digest-1400", index=0):
+    return client.post(
+        "/api/present-file",
+        json={"path": str(src), "card": False, "idempotency_key": key, "index": index},
+    )
+
+
+def test_a_keyed_stage_gets_the_keys_id_and_a_retry_reuses_the_copy(client, tmp_path, offline):
+    from skuld import broker as bmod
+    from skuld import broker_api as api_mod
+    from skuld.forge_mcp.host import keyed_attachment_file_id
+
+    src = tmp_path / "q3.pdf"
+    src.write_bytes(b"%PDF-1.4 q3")
+    first = _keyed(client, src)
+    assert first.status_code == 200, first.text
+    expected = keyed_attachment_file_id(str(bmod.broker.session_id), "digest-1400", 0)
+    assert first.json()["file_id"] == expected
+    assert "reused" not in first.json()
+
+    again = [_keyed(client, src) for _ in range(2)]
+    for response in again:
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["file_id"] == expected and body["reused"] is True
+        assert body["name"] == "q3.pdf" and body["size"] == len(b"%PDF-1.4 q3")
+    # One staged copy, whatever the number of tries.
+    assert sorted(p.name for p in (tmp_path / "staging").iterdir()) == [expected]
+    assert api_mod._presented_registry[expected].endswith("content")
+    # Another position or key is another file.
+    assert _keyed(client, src, index=1).json()["file_id"] != expected
+    assert _keyed(client, src, key="other").json()["file_id"] != expected
+    assert client.logged == [] and client.broadcast == []
+
+
+def test_a_refused_keyed_copy_is_staged_again_under_the_same_id(client, tmp_path, monkeypatch):
+    """r2 A: a copy Forge refused once (quota, a rotated token) does not block its key."""
+    from skuld import broker_api as api_mod
+    from skuld.presented_durable import REFUSED_MARKER
+
+    uploads: list[str] = []
+
+    async def refuse_then_keep(_broker, file_id, staged, **_kwargs):
+        uploads.append(file_id)
+        if len(uploads) == 1:
+            (staged.parent / REFUSED_MARKER).write_text('{"status": 401}')
+            return None
+        return {"url": f"/files/{file_id}"}
+
+    monkeypatch.setattr(api_mod, "upload_presented_file", refuse_then_keep)
+    src = tmp_path / "q3.pdf"
+    src.write_bytes(b"%PDF q3")
+    first = _keyed(client, src).json()
+    assert first["durable"] is False
+    again = _keyed(client, src)
+    assert again.status_code == 200, again.text
+    body = again.json()
+    assert body["file_id"] == first["file_id"]
+    assert body["durable"] is True and "reused" not in body
+    assert uploads == [first["file_id"], first["file_id"]]
+    staged = tmp_path / "staging" / first["file_id"]
+    assert not (staged / REFUSED_MARKER).exists()
+    assert (staged / "content").read_bytes() == b"%PDF q3"
+
+
+def test_rebuilt_bytes_under_a_stored_key_answer_the_duplicate(
+    client, tmp_path, offline, monkeypatch
+):
+    """r2 B: Forge already has the key's notification, so new bytes are a duplicate."""
+    from skuld import broker_api as api_mod
+
+    duplicate = {"notification_id": "n-1", "state": "duplicate", "attachments": []}
+    asked: list[str] = []
+
+    async def stored(key):
+        asked.append(key)
+        return duplicate
+
+    monkeypatch.setattr(api_mod, "_keyed_notification", stored)
+    src = tmp_path / "report.pdf"
+    src.write_bytes(b"%PDF built 10:00")
+    file_id = _keyed(client, src).json()["file_id"]
+    src.write_bytes(b"%PDF built 10:05")
+    again = _keyed(client, src)
+    assert again.status_code == 200, again.text
+    assert again.json() == {"duplicate": duplicate}
+    assert asked == ["digest-1400"]
+    # The stored copy is untouched.
+    assert client.get(f"/api/files/presented/{file_id}").content == b"%PDF built 10:00"
+
+
+def test_a_keyed_restage_with_other_bytes_is_refused(client, tmp_path, offline, monkeypatch):
+    from skuld import broker_api as api_mod
+
+    async def never_sent(_key):
+        return None
+
+    monkeypatch.setattr(api_mod, "_keyed_notification", never_sent)
+    src = tmp_path / "q3.pdf"
+    src.write_bytes(b"%PDF one")
+    file_id = _keyed(client, src).json()["file_id"]
+    src.write_bytes(b"%PDF two")
+    refused = _keyed(client, src)
+    assert refused.status_code == 409
+    detail = refused.json()["detail"]
+    assert detail["code"] == "idempotency_key_conflict"
+    assert file_id in detail["message"] and "new key" in detail["message"]
+    served = client.get(f"/api/files/presented/{file_id}")
+    assert served.content == b"%PDF one"
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ({"idempotency_key": "has space", "index": 0}, "invalid_idempotency_key"),
+        ({"idempotency_key": "k"}, "invalid_index"),
+        ({"idempotency_key": "k", "index": 6}, "invalid_index"),
+        ({"idempotency_key": "k", "index": True}, "invalid_index"),
+    ],
+)
+def test_a_keyed_stage_checks_its_key_and_index(client, tmp_path, body, code):
+    src = tmp_path / "a.md"
+    src.write_text("# a")
+    response = client.post("/api/present-file", json={"path": str(src), "card": False, **body})
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == code
+    assert not (tmp_path / "staging").exists() or not any((tmp_path / "staging").iterdir())
+
+
+def test_a_key_needs_card_false(client, tmp_path):
+    src = tmp_path / "a.md"
+    src.write_text("# a")
+    response = client.post(
+        "/api/present-file", json={"path": str(src), "idempotency_key": "k", "index": 0}
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "idempotency_key goes with card: false only"
+
+
+def test_card_false_reports_a_full_store_as_storage_full(client, tmp_path, monkeypatch):
+    from skuld import broker_api as api_mod
+    from skuld.presented_durable import PresentedFileQuotaRefusedError
+
+    async def _refuse(*_args, **_kwargs):
+        raise PresentedFileQuotaRefusedError("raise presented_files.max_total_bytes")
+
+    monkeypatch.setattr(api_mod, "upload_presented_file", _refuse)
+    src = tmp_path / "a.md"
+    src.write_text("# a")
+    response = client.post("/api/present-file", json={"path": str(src), "card": False})
+    assert response.status_code == 507
+    assert response.json()["detail"] == {
+        "code": "storage_full",
+        "message": "raise presented_files.max_total_bytes",
+    }
+    assert api_mod._presented_registry == {}

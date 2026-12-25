@@ -36,6 +36,7 @@ from niuu.mesh.config import DEFAULT_RPC_REPLY_CACHE_SIZE, MeshAttestationConfig
 from personas.archived import reject_archived_persona
 from skuld.claude_auth import ClaudeAuthMode
 from skuld.claude_permission import DEFAULT_CLAUDE_PERMISSION_MODE
+from skuld.transports.tool_rules import check_full_tools_rules
 
 
 class SkuldObservabilityConfig(ObservabilityConfig):
@@ -720,6 +721,160 @@ class PresentedDurableConfig(BaseModel):
     )
 
 
+class OpenUrlConfig(BaseModel):
+    """``open-url``: how long a request to open a link on the user's device lives (LEX-3033)."""
+
+    default_ttl_seconds: int = Field(
+        default=600,
+        gt=0,
+        description="Lifetime of a request that names no --ttl; it then expires once.",
+    )
+    max_ttl_seconds: int = Field(
+        default=3600,
+        gt=0,
+        description=(
+            "Longest --ttl a session may ask for; a longer one is refused (400 ttl). "
+            "Bounded because an unanswered card must not stay actionable for days."
+        ),
+    )
+    default_wait_seconds: int = Field(
+        default=90,
+        gt=0,
+        le=110,
+        description=(
+            "How long `open-url --wait` blocks when it names no seconds; never past the "
+            "request's expiry. A wait that ends unresolved exits 4 and says so. Bounded "
+            "by the agent's tool timeout (Claude Code's Bash stops a command at 120 s), "
+            "so the default ends, and prints its answer, before the tool gives up; at most "
+            "110 (checked at load)."
+        ),
+    )
+    server_wait_seconds: float = Field(
+        default=5.0,
+        ge=1,
+        le=8,
+        description=(
+            "Longest a single `GET /api/open-url/{id}?wait=` holds before answering the "
+            "current state; the shim polls again until its own --wait deadline. Bounded "
+            "by Forge's stop timeout (10 s before SIGKILL): uvicorn's graceful shutdown "
+            "waits for open requests, so a longer hold would cost the event-log flush. 1 to "
+            "8 (checked at load): below 1 the shim would poll in a tight loop."
+        ),
+    )
+
+
+class ClaudeStreamConfig(BaseModel):
+    """Claude on the stream-json transports (PersistentSubprocess), per session.
+
+    Forge's ``voiceRunner`` launch spec sets these (LEX-3002); every other session
+    keeps the defaults, which change nothing.
+    """
+
+    read_only_mcp_only: bool = Field(
+        default=False,
+        description=(
+            "Run Claude with no built-in tools (--tools '', --strict-mcp-config, "
+            "--permission-mode dontAsk): only the session's MCP servers, and of their "
+            "tools only allowed_mcp_tools."
+        ),
+    )
+    full_tools: bool = Field(
+        default=False,
+        description=(
+            "Run Claude as a strict-MCP runner with its built-in tools (LEX-3029): like "
+            "read_only_mcp_only (--strict-mcp-config, --permission-mode dontAsk, only the "
+            "session's MCP servers) but without --tools '', and --allowedTools is "
+            "allowed_builtin_tools plus allowed_mcp_tools. Exclusive with "
+            "read_only_mcp_only; needs allowed_builtin_tools; only transports that take it "
+            "(PersistentSubprocess) start with it."
+        ),
+    )
+    allowed_mcp_tools: list[str] = Field(
+        default_factory=list,
+        description=(
+            "--allowedTools MCP rules in read-only MCP or full-tools mode "
+            "(e.g. mcp__lexi_runner__*)."
+        ),
+    )
+    allowed_builtin_tools: list[str] = Field(
+        default_factory=list,
+        description=(
+            "--allowedTools rules for Claude's built-in tools in full_tools mode (e.g. Bash, "
+            "Read, Edit). Under dontAsk a tool outside the list is denied, never prompted."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _one_runner_mode(self) -> "ClaudeStreamConfig":
+        if self.full_tools and self.read_only_mcp_only:
+            raise ValueError(
+                "claude_stream.full_tools and claude_stream.read_only_mcp_only are exclusive; "
+                "set one"
+            )
+        if self.allowed_mcp_tools and not (self.full_tools or self.read_only_mcp_only):
+            # A runner-shaped spec with no mode this broker knows (e.g. a newer
+            # Forge's) would start an ordinary, unrestricted session.
+            raise ValueError(
+                "claude_stream.allowed_mcp_tools is set but neither "
+                "claude_stream.read_only_mcp_only nor claude_stream.full_tools is: this "
+                "broker does not know the runner mode it was asked for; update Skuld or "
+                "drop allowed_mcp_tools"
+            )
+        if self.full_tools:
+            check_full_tools_rules(self.allowed_builtin_tools, self.allowed_mcp_tools)
+        return self
+
+    setting_sources: str = Field(
+        default="",
+        description=(
+            "Claude --setting-sources (e.g. 'project,local' drops the user CLAUDE.md, "
+            "hooks and MCP config). Empty keeps Claude's default."
+        ),
+    )
+    fallback_model: str = Field(
+        default="",
+        description="Claude --fallback-model, used when the main model is overloaded.",
+    )
+    replay_user_messages: bool = Field(
+        default=False,
+        description=(
+            "Claude --replay-user-messages: the CLI echoes each message when it takes it, "
+            "which the transport reports as user_consumed (the turn-start signal)."
+        ),
+    )
+    mcp_config_file: str = Field(
+        default="",
+        description=(
+            "A Claude MCP config file ({'mcpServers': {...}}) whose servers join the "
+            "session's: a path relative to the workspace that resolves (symlinks "
+            "included) to a regular file inside it. A configured file that is outside the "
+            "workspace, missing or malformed, or uses a server field Skuld does not carry "
+            "over (a server's name is its key, so a 'name' field is refused too), fails "
+            "the start. With read_only_mcp_only or full_tools the session runs only these "
+            "servers and Forge's own MCP."
+        ),
+    )
+    control_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "How long the transport waits for the CLI to answer a stdio control request "
+            "(interrupt). The CLI answers within milliseconds; a miss raises."
+        ),
+    )
+    interrupt_result_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "How long after Claude acknowledges an interrupt the transport waits for the "
+            "turn's result (the CLI sends it within milliseconds). On a miss the turn is "
+            "ended, its message is reported as message_not_completed, Claude is restarted "
+            "with --resume and the next queued message runs; the hit is counted "
+            "(interrupt_watchdog_hits)."
+        ),
+    )
+
+
 class DeliveryConfig(BaseModel):
     """Durable inbound-message delivery (SRD FR-5 / INV-7).
 
@@ -963,10 +1118,27 @@ class ForgeMcpConfig(BaseModel):
     forge_request_timeout_s: float = Field(
         default=20.0, gt=0, description="Timeout for one Forge REST call made by a tool."
     )
-    broker_request_timeout_s: float = Field(
-        default=60.0,
+    attachments_timeout_s: float = Field(
+        default=120.0,
         gt=0,
-        description="Timeout for one stdio-server → broker tool call.",
+        description=(
+            "Deadline for everything notify does with attachments before it writes the "
+            "turn (LEX-3057): durable uploads of the files, then Forge's check, which "
+            "copies up to 100 MiB of url attachments and pins every file. Past it the "
+            "send fails with nothing written. Must exceed Forge's "
+            "notifications.attachments.fetch_timeout_seconds and the Guild's "
+            "guild_notification_attachment_timeout_seconds."
+        ),
+    )
+    broker_request_timeout_s: float = Field(
+        default=150.0,
+        gt=0,
+        description=(
+            "Timeout for one stdio-server → broker tool call. Must exceed the longest "
+            "tool: notify with attachments (attachments_timeout_s + "
+            "notify_confirm_timeout_s), so a slow but legal send never reads as a "
+            "timeout while the broker still commits it (a retry would send it twice)."
+        ),
     )
     stdio_max_concurrency: int = Field(
         default=4, ge=1, description="Tool calls the stdio server runs in parallel."
@@ -975,7 +1147,12 @@ class ForgeMcpConfig(BaseModel):
         default=20.0, gt=0, description="Engine-side MCP server startup timeout (Codex)."
     )
     tool_timeout_s: float = Field(
-        default=120.0, gt=0, description="Engine-side MCP tool call timeout (Codex)."
+        default=180.0,
+        gt=0,
+        description=(
+            "Engine-side MCP tool call timeout (Codex). Must exceed "
+            "broker_request_timeout_s, or the engine gives up first."
+        ),
     )
     list_default_limit: int = Field(
         default=20, ge=1, description="Items returned by list tools when none is asked."
@@ -1187,8 +1364,8 @@ class AskConfig(BaseModel):
             "Longest one ask call waits, and the ceiling for the `deadline_s` a caller passes "
             "(a larger one is refused with this knob named). Bounded by the engine's MCP call "
             "timeouts: it must be shorter than forge_mcp.broker_request_timeout_s (the stdio "
-            "server's wait on this broker, default 60) and forge_mcp.tool_timeout_s (the "
-            "tool_timeout_sec Skuld sets for the engine, default 120), or the engine ends the "
+            "server's wait on this broker, default 150) and forge_mcp.tool_timeout_s (the "
+            "tool_timeout_sec Skuld sets for the engine, default 180), or the engine ends the "
             "call before it can answer (startup fails otherwise). Codex's own default for "
             "tool_timeout_sec is 60; Claude Code's MCP_TOOL_TIMEOUT defaults to about 28 hours "
             "(30 minutes without progress for a stdio server). When the wait passes without an "
@@ -1243,6 +1420,177 @@ class PiRuntimeConfig(BaseModel):
     command_timeout_s: float = Field(default=30, gt=0)
     turn_timeout_s: float = Field(default=1800, gt=0)
     shutdown_timeout_s: float = Field(default=5, gt=0)
+
+
+class GrokBuildRuntimeConfig(BaseModel):
+    """Grok Build SDK (``cursor-sdk``), for GrokBuildSDKTransport.
+
+    The SDK signs in with a Grok Build API key: a user key (billed to that user's
+    plan) or a team service-account key (billed to the team). Which account a
+    session uses is which key it is given; personal and work keys are separate
+    Forge credentials and never share a host file.
+    """
+
+    api_key: str = Field(
+        default="",
+        description=(
+            "Grok Build API key (CURSOR_API_KEY) for the account this session runs on. "
+            "Normally projected from the session's Grok Build credential as "
+            "SKULD__GROK_BUILD__API_KEY. Secret: never logged."
+        ),
+    )
+    api_key_file: str = Field(
+        default="",
+        description=(
+            "Host file holding the key instead (mode 600, one line), e.g. "
+            "~/.config/grok-build/personal.key. Used only when api_key is empty; a "
+            "configured file that cannot be read is fatal."
+        ),
+    )
+    bridge_command: str = Field(
+        default="",
+        description="cursor-sdk-bridge executable; empty uses the one bundled with cursor-sdk.",
+    )
+    state_root: str = Field(
+        default="",
+        description=(
+            "Bridge state and local agent store (what resume reads); empty uses "
+            "<workspace>/.grok-build."
+        ),
+    )
+    turn_timeout_s: float = Field(
+        default=3600.0,
+        gt=0,
+        description=(
+            "Wall-clock bound for one run. A run still going at this point is cancelled "
+            "and reported as an error naming grok_build.turn_timeout_s; raise it for "
+            "longer unattended runs."
+        ),
+    )
+    bridge_start_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description="Time allowed for the SDK bridge to start and answer its ready line.",
+    )
+
+    @model_validator(mode="after")
+    def _load_api_key_file(self) -> "GrokBuildRuntimeConfig":
+        if self.api_key or not self.api_key_file:
+            return self
+        path = Path(self.api_key_file).expanduser()
+        try:
+            key = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(
+                f"grok_build.api_key_file {path} cannot be read ({exc.strerror}); "
+                "fix the path or clear it"
+            ) from exc
+        if not key:
+            raise ValueError(f"grok_build.api_key_file {path} is empty")
+        self.api_key = key
+        return self
+
+
+class AgyRuntimeConfig(BaseModel):
+    """Antigravity CLI (``agy``) in tmux, for TmuxAgyTransport.
+
+    ``agy`` keeps its login, settings, hooks and conversations under ``$HOME/.gemini``
+    and honours no other location, so it runs with ``HOME`` set to ``home``: sign in
+    once there (``HOME=<home> agy``). Tools the agent runs see the same ``HOME``.
+    """
+
+    binary: str = Field(default="agy", description="Path to the agy executable.")
+    home: str = Field(
+        default="",
+        description=(
+            "HOME for agy: the directory whose .gemini holds the signed-in login. "
+            "Required; agy sessions refuse to start without it."
+        ),
+    )
+    expected_version: str = Field(
+        default="",
+        description=(
+            "The `agy --version` this Skuld was built and tested against. agy updates "
+            "itself, and a new build can redraw the menus Skuld reads, so any other "
+            "version refuses to start. Required."
+        ),
+    )
+    mode: str = Field(
+        default="auto",
+        description="agy execution mode passed as --mode: auto, accept-edits or plan.",
+    )
+    human_input_only: bool = Field(
+        default=True,
+        description=(
+            "Refuse every message whose sender is not a person (agents, coordinators, "
+            "Ting, automations, room relays, chronicle prompts). Required by Google's "
+            "terms for a personal Google login; set false only for an API-key login."
+        ),
+    )
+    tmux_bin: str = Field(default="tmux", description="tmux executable.")
+    socket_dir: str = Field(
+        default="",
+        description="Directory for the per-session tmux sockets; empty uses <tmp>/skuld-agy-<uid>.",
+    )
+    pane_cols: int = Field(default=200, gt=0, description="Width of the agy terminal.")
+    pane_rows: int = Field(default=50, gt=0, description="Height of the agy terminal.")
+    poll_interval_s: float = Field(
+        default=0.25,
+        gt=0,
+        description="How often the screen is read for frames, menus and the turn's state.",
+    )
+    ready_timeout_s: float = Field(
+        default=60,
+        gt=0,
+        description="How long a starting agy may take to show its composer before start fails.",
+    )
+    allow_session_mcp_servers: bool = Field(
+        default=True,
+        description=(
+            "Without YOLO (skipPermissions false) and in auto mode, let agy call the session's "
+            "own MCP servers without asking, through a per-launch `--settings` rule "
+            "`mcp(<name>/*)` that agy never saves. Off: every MCP call asks through Forge."
+        ),
+    )
+    signed_out_grace_s: float = Field(
+        default=10,
+        gt=0,
+        description=(
+            "How long agy's sign-in menu may stay on screen at start before Skuld calls the "
+            "home signed out. agy draws it for a moment while it loads or refreshes a stored "
+            "login (seen 27 Nov 2026: ~5 s while it rewrote its credential); still there after "
+            "this long, start fails with the sign-in command."
+        ),
+    )
+    version_check_timeout_s: float = Field(
+        default=30, gt=0, description="Bound on `agy --version` at start."
+    )
+    hook_timeout_s: float = Field(
+        default=30,
+        gt=0,
+        description=(
+            "Seconds agy waits for each hook (its own default). A hook that takes longer "
+            "is abandoned by agy and fails loudly in the bridge."
+        ),
+    )
+    menu_render_wait_s: float = Field(
+        default=5,
+        gt=0,
+        description="How long an answer waits for its menu to be drawn before it is refused.",
+    )
+    interrupt_confirm_timeout_s: float = Field(
+        default=10,
+        gt=0,
+        description="How long an interrupt waits for agy to show that it stopped.",
+    )
+    turn_max_seconds: float = Field(
+        default=3600,
+        gt=0,
+        description=(
+            "Longest a turn may run without agy's Stop hook. Reaching it ends the turn with "
+            "an error naming this knob; raise it for longer unattended work."
+        ),
+    )
 
 
 class DshRuntimeConfig(BaseModel):
@@ -1678,7 +2026,8 @@ class SkuldSettings(BaseSettings):
     )
 
     session: SkuldSessionConfig = Field(default_factory=SkuldSessionConfig)
-    cli_type: str = Field(default="claude")  # "claude" | "codex" | "grok" | "muse" | "antigravity"
+    # "claude" | "codex" | "grok" | "grok-build" | "muse" | "antigravity" | "agy"
+    cli_type: str = Field(default="claude")
     transport: str = Field(default="sdk")  # claude only: "sdk" | "subprocess"
     transport_adapter: str = Field(default=_DEFAULT_TRANSPORT_ADAPTER)
     skip_permissions: bool = Field(
@@ -1749,7 +2098,9 @@ class SkuldSettings(BaseSettings):
     )
     activity_heartbeat: ActivityHeartbeatConfig = Field(default_factory=ActivityHeartbeatConfig)
     presented_durable: PresentedDurableConfig = Field(default_factory=PresentedDurableConfig)
+    open_url: OpenUrlConfig = Field(default_factory=OpenUrlConfig)
     delivery: DeliveryConfig = Field(default_factory=DeliveryConfig)
+    claude_stream: ClaudeStreamConfig = Field(default_factory=ClaudeStreamConfig)
     ws_auth: WsAuthConfig = Field(default_factory=WsAuthConfig)
     observation_relay: ObservationRelayConfig = Field(default_factory=ObservationRelayConfig)
     trace_context: TraceContextConfig = Field(default_factory=TraceContextConfig)
@@ -1781,6 +2132,8 @@ class SkuldSettings(BaseSettings):
     model_gateway: ModelGatewayConfig = Field(default_factory=ModelGatewayConfig)
 
     pi: PiRuntimeConfig = Field(default_factory=PiRuntimeConfig)
+    agy: AgyRuntimeConfig = Field(default_factory=AgyRuntimeConfig)
+    grok_build: GrokBuildRuntimeConfig = Field(default_factory=GrokBuildRuntimeConfig)
     service_user_id: str = Field(default="skuld-broker")
     service_tenant_id: str = Field(default="default")
     persistence_mount_path: str = Field(default="/volundr/sessions")
@@ -1969,6 +2322,28 @@ class SkuldSettings(BaseSettings):
             "CLI only; ~/.claude/settings.json is untouched, so interactive use keeps them."
         ),
     )
+    tmux_bash_edit_diff: bool = Field(
+        default=False,
+        description=(
+            "Whether a Forge-launched Claude CLI records a diff of the files each Bash "
+            "command changed (bashEditDiff) in its session log. Off by default: the diff "
+            "holds the text of a moved or deleted file, so a `mv` of a secret attachment "
+            "left a copy of it in ~/.claude/projects (LEX-3019). Off sets "
+            "bashEditDiffEnabled=false in the per-launch --settings overlay and "
+            "CLAUDE_CODE_BASH_EDIT_DIFF=0 for the CLI only; ~/.claude/settings.json is "
+            "untouched."
+        ),
+    )
+    tmux_secret_file_guard: bool = Field(
+        default=True,
+        description=(
+            "Whether a Forge-launched Claude CLI refuses tool calls that would show a "
+            "secret-store file (.lexi/secrets/): Read, Edit, Write, Grep and Bash reads "
+            "such as cat or head. Moving, copying and passing the file by path stay "
+            "allowed. A PreToolUse command hook (skuld.secret_file_guard) in the "
+            "per-launch --settings overlay (LEX-3019)."
+        ),
+    )
     tmux_native_control_absent_checks: int = Field(
         default=3,
         ge=1,
@@ -2086,6 +2461,35 @@ class SkuldSettings(BaseSettings):
     peer_inbox: PeerInboxConfig = Field(default_factory=PeerInboxConfig)
 
     @model_validator(mode="after")
+    def _forge_mcp_timeouts_line_up(self) -> "SkuldSettings":
+        """Each layer of notify outwaits the one inside it (LEX-3057 r1).
+
+        notify's longest path is its attachment deadline (or, for an old-shape call,
+        the durable upload wait) plus the log-flush confirmation; the stdio client's
+        call must outlast it, and the engine's tool call must outlast that.
+        """
+        mcp = self.forge_mcp
+        if not mcp.enabled:
+            return self
+        notify = (
+            max(mcp.attachments_timeout_s, self.presented_durable.inline_upload_timeout_seconds)
+            + mcp.notify_confirm_timeout_s
+        )
+        if mcp.broker_request_timeout_s <= notify:
+            raise ValueError(
+                f"forge_mcp.broker_request_timeout_s ({mcp.broker_request_timeout_s:g}) must "
+                f"exceed notify's longest path ({notify:g} s: forge_mcp.attachments_timeout_s "
+                "+ forge_mcp.notify_confirm_timeout_s); otherwise a slow send reads as a "
+                "timeout and a retry sends it twice"
+            )
+        if mcp.tool_timeout_s <= mcp.broker_request_timeout_s:
+            raise ValueError(
+                f"forge_mcp.tool_timeout_s ({mcp.tool_timeout_s:g}) must exceed "
+                f"forge_mcp.broker_request_timeout_s ({mcp.broker_request_timeout_s:g})"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _resolve_transport_adapter(self) -> "SkuldSettings":
         """Map legacy cli_type/transport fields to transport_adapter.
 
@@ -2114,11 +2518,17 @@ class SkuldSettings(BaseSettings):
         if self.cli_type == "grok":
             self.transport_adapter = "skuld.transports.grok.GrokACPTransport"
             return self
+        if self.cli_type == "grok-build":
+            self.transport_adapter = "skuld.transports.grok_build.GrokBuildSDKTransport"
+            return self
         if self.cli_type == "muse":
             self.transport_adapter = "skuld.transports.muse.MuseMSPTransport"
             return self
         if self.cli_type == "antigravity":
             self.transport_adapter = "skuld.transports.antigravity.AntigravityACPTransport"
+            return self
+        if self.cli_type == "agy":
+            self.transport_adapter = "skuld.transports.tmux_agy.TmuxAgyTransport"
             return self
 
         if self.transport == "subprocess":
@@ -2193,16 +2603,22 @@ class SkuldSettings(BaseSettings):
             ("secret_requests.wait_max_s", self.secret_requests.wait_max_s),
             ("ask.wait_max_s", self.ask.wait_max_s),
         ):
-            for knob, bound in (
-                ("forge_mcp.broker_request_timeout_s", self.forge_mcp.broker_request_timeout_s),
-                ("forge_mcp.tool_timeout_s", self.forge_mcp.tool_timeout_s),
-            ):
-                if wait >= bound:
-                    raise ValueError(
-                        f"{name} ({wait}) must be shorter than {knob} ({bound}), "
-                        f"or the engine ends every long call before it can answer. "
-                        f"Lower {name} or raise {knob}"
-                    )
+            # tool_timeout_s is the longer of the two, so name every bound the wait passes.
+            passed = [
+                (knob, bound)
+                for knob, bound in (
+                    ("forge_mcp.broker_request_timeout_s", self.forge_mcp.broker_request_timeout_s),
+                    ("forge_mcp.tool_timeout_s", self.forge_mcp.tool_timeout_s),
+                )
+                if wait >= bound
+            ]
+            if passed:
+                raise ValueError(
+                    f"{name} ({wait}) must be shorter than "
+                    + " and ".join(f"{knob} ({bound})" for knob, bound in passed)
+                    + ", or the engine ends every long call before it can answer. "
+                    f"Lower {name} or raise " + " and ".join(knob for knob, _ in passed)
+                )
         return self
 
     @property

@@ -565,6 +565,18 @@ class ComputeLeaseRepository(ABC):
     async def list(self, pool_id: str, *, include_released: bool = True) -> list[ComputeLease]: ...
 
     @abstractmethod
+    async def runtime_launch_mark(self, slot_id: UUID) -> str | None:
+        """The marker of the launch the binding's runtime was started for, if any.
+
+        Kept beside the binding, never in its payload (older controllers must parse
+        every binding). A new session gets a new binding, so it starts without one.
+        """
+
+    @abstractmethod
+    async def set_runtime_launch_mark(self, binding: ComputeSlot, mark: str | None) -> None:
+        """Record the binding's launch marker; requires the allocation operation."""
+
+    @abstractmethod
     def operation(self, lease_id: UUID):
         """Async context manager holding exclusive operation ownership until exit.
 

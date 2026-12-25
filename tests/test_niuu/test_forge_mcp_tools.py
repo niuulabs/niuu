@@ -202,6 +202,10 @@ class FakeClient(ForgeClient):
         self._record("cancel_secret_request", (session_id, request_id))
         return {"id": request_id, "session_id": session_id, "status": "cancelled"}
 
+    async def stage_notification_attachments(self, session_id, attachments, *, timeout_s):
+        self._record("stage_notification_attachments", (session_id, attachments, timeout_s))
+        return {"enabled": True, "attachments": []}
+
     async def update_description(self, session_id, changes):
         self._record("update_description", (session_id, changes))
         stamp = "2026-10-16T12:00:00+00:00"
@@ -213,10 +217,18 @@ class FakeClient(ForgeClient):
             description_updated_at=stamp if "description" in changes else None,
         )
 
+    async def set_icon(self, session_id, data):
+        self._record("set_icon", (session_id, data))
+        return {"icon_etag": "e" * 64, "size": 512}
+
+    async def clear_icon(self, session_id):
+        self._record("clear_icon", session_id)
+
 
 class FakeHost(ForgeMcpHost):
     def __init__(self) -> None:
         self.drafts: list[NotificationDraft] = []
+        self.idempotency_keys: list[str | None] = []
         self.step_host = True
         self.step_open = False
         self.closes: list[WorkflowStepCloseArgs] = []
@@ -352,8 +364,11 @@ class FakeHost(ForgeMcpHost):
     async def environment(self) -> dict[str, Any]:
         return {"session": {"id": SELF}}
 
-    async def notify(self, draft: NotificationDraft) -> dict[str, Any]:
+    async def notify(
+        self, draft: NotificationDraft, *, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
         self.drafts.append(draft)
+        self.idempotency_keys.append(idempotency_key)
         return {"notification_id": "nid", "turn_id": "nt_x", "session_seq": 7, "state": "pending"}
 
 
@@ -377,6 +392,7 @@ class TestToolList:
             "describe_session",
             "find_people",
             "ask_person",
+            "set_session_icon",
             "list_notifications",
             "list_sessions",
             "get_session",
@@ -449,6 +465,27 @@ class TestToolList:
         assert properties["title"]["maxLength"] == MAX_TITLE_CHARS
         assert properties["body"]["maxLength"] == MAX_BODY_CHARS
 
+    def test_sensitivity_and_delivery_promise_nothing_push_does_not_do(self) -> None:
+        """r1 item 7: until S3 (LEX-3059) push ignores both; the tool must say so."""
+        from niuu.forge_mcp.guidance import NOTIFICATION_ATTACHMENT_GUIDANCE
+        from niuu.forge_mcp.tools import TOOL_SPECS
+
+        notify = next(spec for spec in TOOL_SPECS if spec.name == "notify")
+        properties = notify.input_schema["properties"]
+        for field in ("sensitivity", "delivery"):
+            text = properties[field]["description"]
+            assert "Push alerts do not act on it yet" in text, field
+            assert "feed" in text
+        assert "hides the title" not in properties["sensitivity"]["description"]
+        assert "lock screen still shows the title" in properties["sensitivity"]["description"]
+        guidance = NOTIFICATION_ATTACHMENT_GUIDANCE
+        assert 'says only "New document' not in guidance
+        assert "push alerts do not hide anything yet" in guidance
+        assert "push alerts do not act on" in guidance
+        # LEX-3065: a full store sends the notification text-only; say what comes back.
+        assert "Attachment not stored (storage full)" in guidance
+        assert 'attachments_error_code: "storage_full"' in guidance
+
     def test_schema_properties_match_argument_models(self) -> None:
         from niuu.forge_mcp.tools import TOOL_SPECS
 
@@ -481,6 +518,32 @@ class TestOwnSession:
         assert result.structured["state"] == "pending"
         assert host.drafts[0].title == "PR opened"
         assert host.drafts[0].links[0].kind.value == "pr"
+
+    async def test_notify_passes_the_idempotency_key_apart_from_the_draft(self) -> None:
+        toolbox, _, host = _toolbox()
+        result = await toolbox.call(
+            "notify", {"kind": "milestone", "title": "Digest", "idempotency_key": "digest-1400"}
+        )
+        assert not result.is_error
+        assert host.idempotency_keys == ["digest-1400"]
+        assert host.drafts[0].title == "Digest"
+        await toolbox.call("notify", {"kind": "milestone", "title": "Digest"})
+        assert host.idempotency_keys[-1] is None
+
+    async def test_notify_schema_offers_the_key_and_the_skill_the_commands(self) -> None:
+        toolbox, _, _ = _toolbox()
+        [spec] = [tool for tool in toolbox.list_tools() if tool["name"] == "notify"]
+        assert "idempotency_key" in spec["inputSchema"]["properties"]
+        assert "idempotency_key" not in spec["inputSchema"]["required"]
+        assert "state=duplicate" in spec["description"]
+        # r1 L5: the shell commands are explained once, in the skill, not in every tool list.
+        from skuld.forge_mcp.skill import forge_notify_skill_markdown
+
+        assert "present-file out/digest-1400.md" not in spec["description"]
+        skill = forge_notify_skill_markdown("forge")
+        assert "present-file out/digest-1400.md" in skill
+        assert "--attach ~/tmp/q3.pdf --attach ~/tmp/q3-chart.png" in skill
+        assert "From the session's shell" in skill and "cron" not in skill
 
     @pytest.mark.parametrize(
         ("arguments", "message"),
@@ -888,6 +951,43 @@ class TestErrors:
         result = await toolbox.call("list_sessions", {})
         assert result.is_error and text in result.text
 
+    async def test_notify_errors_carry_status_and_code_as_data(self) -> None:
+        """forge-notify exits with Forge's status and code (LEX-3058)."""
+        toolbox, _, host = _toolbox()
+
+        async def refuse(*_args, **_kwargs):
+            raise ForgeApiError("storage_full: raise it", status=507, code="storage_full")
+
+        host.notify = refuse
+        result = await toolbox.call("notify", {"kind": "milestone", "title": "t"})
+        assert result.is_error
+        assert result.to_mcp()["structuredContent"] == {
+            "error": {
+                "status": 507,
+                "code": "storage_full",
+                "detail": "storage_full: raise it",
+                "message": result.text,
+            }
+        }
+
+    async def test_other_tools_errors_stay_text_only(self) -> None:
+        """r1 L3: a client preferring structuredContent still sees the guidance text."""
+        toolbox, client, _ = _toolbox()
+        client.fail = ForgeApiError("down", status=None)
+        result = await toolbox.call("list_sessions", {})
+        assert result.is_error and "Try again later" in result.text
+        assert "structuredContent" not in result.to_mcp()
+        invalid = await toolbox.call("list_sessions", {"scope": "everywhere"})
+        assert invalid.is_error and "structuredContent" not in invalid.to_mcp()
+
+    async def test_invalid_arguments_name_the_field_as_data(self) -> None:
+        toolbox, _, host = _toolbox()
+        result = await toolbox.call("notify", {"kind": "milestone", "title": "t", "stream": "A B"})
+        assert result.is_error and host.drafts == []
+        error = result.structured["error"]
+        assert (error["status"], error["code"]) == (422, "validation")
+        assert [field["field"] for field in error["fields"]] == ["stream"]
+
     async def test_invalid_arguments(self) -> None:
         toolbox, _, _ = _toolbox()
         result = await toolbox.call("list_sessions", {"scope": "everywhere"})
@@ -949,7 +1049,12 @@ class TestFeedNotify:
     def test_transcript_mode_keeps_the_session_schema(self) -> None:
         toolbox, _, _ = _toolbox()
         notify = next(tool for tool in toolbox.list_tools() if tool["name"] == "notify")
-        assert "idempotency_key" not in notify["inputSchema"]["properties"]
+        schema = notify["inputSchema"]
+        assert "session_id" not in schema["properties"]
+        assert "instance_id" not in schema["properties"]
+        # The key is optional in a session (LEX-3058), required only on the feed.
+        assert "idempotency_key" in schema["properties"]
+        assert "idempotency_key" not in schema["required"]
 
     async def test_defaults_to_the_callers_session(self) -> None:
         toolbox, client = _feed_toolbox()
@@ -967,6 +1072,7 @@ class TestFeedNotify:
             "session_id": SELF,
             "source": "agent",
             "state": "committed",
+            "attachments": [],
         }
 
     async def test_explicit_session_and_instance(self) -> None:
@@ -2609,3 +2715,117 @@ class TestForgesThatCannotBeAsked:
         result = await toolbox.call("list_sessions", {})
 
         assert "unavailable_instances" not in result.structured
+
+
+class _IconHost(FakeHost):
+    def __init__(self) -> None:
+        super().__init__()
+        self.read: list[str] = []
+
+    async def read_icon_file(self, path: str) -> bytes:
+        self.read.append(path)
+        return b"file-bytes"
+
+    async def read_presented_file(self, file_id: str) -> bytes:
+        self.read.append(file_id)
+        return b"presented-bytes"
+
+
+class TestSetSessionIcon:
+    async def test_path_is_read_by_the_host_and_sent_to_forge(self) -> None:
+        client, host = FakeClient(), _IconHost()
+        toolbox = ForgeMcpToolbox(client=client, host=host, grants=(), limits=LIMITS)
+        result = await toolbox.call("set_session_icon", {"path": "~/icon.png"})
+        assert not result.is_error, result.text
+        assert host.read == ["~/icon.png"]
+        assert client.calls == [("set_icon", (SELF, b"file-bytes"))]
+        assert result.structured == {"session_id": SELF, "icon_etag": "e" * 64, "size": 512}
+
+    async def test_file_id_comes_from_the_presented_file(self) -> None:
+        client, host = FakeClient(), _IconHost()
+        toolbox = ForgeMcpToolbox(client=client, host=host, grants=(), limits=LIMITS)
+        file_id = "pf_" + "b" * 32
+        result = await toolbox.call("set_session_icon", {"file_id": file_id})
+        assert not result.is_error, result.text
+        assert host.read == [file_id]
+        assert client.calls == [("set_icon", (SELF, b"presented-bytes"))]
+
+    async def test_clear(self) -> None:
+        toolbox, client, _ = _toolbox()
+        result = await toolbox.call("set_session_icon", {"clear": True})
+        assert client.calls == [("clear_icon", SELF)]
+        assert result.structured == {"session_id": SELF, "icon_etag": None, "cleared": True}
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {},
+            {"clear": False},
+            {"path": "/a.png", "file_id": "pf_" + "c" * 32},
+            {"path": "/a.png", "clear": True},
+            {"file_id": "not-an-id"},
+            {"path": " "},
+            {"url": "https://x"},
+        ],
+    )
+    async def test_needs_exactly_one_source(self, arguments) -> None:
+        toolbox, client, _ = _toolbox()
+        result = await toolbox.call("set_session_icon", arguments)
+        assert result.is_error and "Invalid arguments" in result.text
+        assert client.calls == []
+
+    @pytest.mark.parametrize("arguments", [{"path": "/a.png"}, {"file_id": "pf_" + "e" * 32}])
+    async def test_the_default_host_cannot_read_session_files(self, arguments) -> None:
+        toolbox, client, _ = _toolbox()
+        result = await toolbox.call("set_session_icon", arguments)
+        assert result.is_error and "session's own Forge MCP" in result.text
+        assert client.calls == []
+
+    async def test_forge_refusal_is_a_tool_error(self) -> None:
+        toolbox, client, _ = _toolbox()
+        client.fail = ForgeApiError("icon must be 1:1 (square); this image is 20x10", status=422)
+        result = await toolbox.call("set_session_icon", {"clear": True})
+        assert result.is_error and "icon must be 1:1" in result.text
+
+    async def test_outside_a_session_the_call_explains(self) -> None:
+        toolbox, client = _feed_toolbox(_SessionlessHost())
+        result = await toolbox.call("set_session_icon", {"clear": True})
+        assert result.is_error and "own Forge session" in result.text
+        assert client.calls == []
+
+    def test_description_says_once_not_every_turn(self) -> None:
+        toolbox, _, _ = _toolbox()
+        spec = next(t for t in toolbox.list_tools() if t["name"] == "set_session_icon")
+        assert "Set once when the session starts" in spec["description"]
+        assert "Never generate a new icon every turn" in spec["description"]
+        assert spec["inputSchema"]["additionalProperties"] is False
+
+
+class TestNotifyStorageFull:
+    """LEX-3065 r2: the text-only send the shell shims ask for after a 507 while staging."""
+
+    async def test_only_a_sessions_own_broker_can_send_it(self) -> None:
+        toolbox, _client, _host = _toolbox()
+        result = await toolbox.notify_storage_full(
+            {"kind": "milestone", "title": "t"}, detail="full"
+        )
+        assert result.is_error
+        assert result.structured["error"]["status"] == 501
+
+    async def test_invalid_arguments_are_refused_as_data(self) -> None:
+        toolbox, _client, _host = _toolbox()
+        result = await toolbox.notify_storage_full({"kind": "nope", "title": "t"}, detail="x")
+        assert result.is_error
+        assert result.structured["error"]["code"] == "validation"
+
+    async def test_the_feed_mode_has_no_such_send(self) -> None:
+        client, host = FakeClient(), FakeHost()
+        toolbox = ForgeMcpToolbox(
+            client=client,
+            host=host,
+            grants=(),
+            limits=LIMITS,
+            notify_mode=ForgeMcpNotifyMode.FEED,
+        )
+        result = await toolbox.notify_storage_full({"kind": "info", "title": "t"}, detail="x")
+        assert result.is_error

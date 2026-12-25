@@ -25,6 +25,34 @@ def _acp_response(req_id: int, result: dict) -> bytes:
     return (json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\n").encode()
 
 
+def _handshake(model: str = "grok-4.7", session_id: str = "s1") -> list[bytes]:
+    """The grok 1.0.96 ACP handshake answers: initialize (id 1), authenticate (id 2) and
+    session/new (id 3) already on ``model``, so no set_config_option follows."""
+    models = [{"value": m, "name": m} for m in ("grok-4.7", "grok-4.7-build-fast", "grok-4.6")]
+    if model not in {m["value"] for m in models}:
+        models.append({"value": model, "name": model})
+    return [
+        _acp_response(
+            1,
+            {
+                "protocolVersion": 1,
+                "authMethods": [{"id": "cached_token"}, {"id": "grok.com"}],
+                "_meta": {"agentVersion": "1.0.96"},
+            },
+        ),
+        _acp_response(2, {"_meta": {"team_name": "Test"}}),
+        _acp_response(
+            3,
+            {
+                "sessionId": session_id,
+                "configOptions": [
+                    {"id": "model", "category": "model", "currentValue": model, "options": models}
+                ],
+            },
+        ),
+    ]
+
+
 class TestGrokACPTransport:
     """Tests for GrokACPTransport — ACP stdio integration for Grok Build.
 
@@ -461,8 +489,8 @@ class TestGrokACPTransport:
         # Queue-backed stdout so the reader stays alive (blocked on get) after the
         # handshake, mirroring a real long-lived agent process.
         queue: asyncio.Queue = asyncio.Queue()
-        await queue.put(b'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"1"}}\n')
-        await queue.put(b'{"jsonrpc":"2.0","id":2,"result":{"sessionId":"grok-sess-123"}}\n')
+        for frame in _handshake(transport.model, "grok-sess-123"):
+            await queue.put(frame)
 
         async def fake_readline():
             return await queue.get()
@@ -481,7 +509,7 @@ class TestGrokACPTransport:
         mock_process.communicate = AsyncMock(return_value=(b"", b""))  # auth preflight
 
         with patch(
-            "skuld.transports.grok.asyncio.create_subprocess_exec",
+            "skuld.transports.acp_stdio.asyncio.create_subprocess_exec",
             new_callable=AsyncMock,
         ) as mock_exec:
             mock_exec.return_value = mock_process
@@ -501,13 +529,15 @@ class TestGrokACPTransport:
             assert args.index("--always-approve") < args.index("stdio")
             assert args.index("-m") < args.index("stdio")
 
-            # A headless `grok -p` auth preflight ran before the ACP agent spawn
-            all_calls = [list(c.args) for c in mock_exec.call_args_list]
-            assert any("-p" in c for c in all_calls), "expected a headless grok -p auth preflight"
-            assert any("agent" in c and "stdio" in c for c in all_calls), "expected ACP agent spawn"
+            # One process only (no `grok -p` preflight), never auto-updating itself:
+            # `--no-auto-update` is a top-level flag and must precede `agent`.
+            assert mock_exec.call_count == 1
+            assert args.index("--no-auto-update") < args.index("agent")
 
-            # Handshake calls happened (initialize then session/new)
-            assert mock_process.stdin.write.call_count >= 2
+            # Handshake: initialize -> authenticate(cached_token) -> session/new
+            sent = [json.loads(c.args[0]) for c in mock_process.stdin.write.call_args_list]
+            assert [m["method"] for m in sent] == ["initialize", "authenticate", "session/new"]
+            assert sent[1]["params"]["methodId"] == "cached_token"
 
         assert transport.session_id == "grok-sess-123"
         assert transport.is_alive is True
@@ -523,8 +553,8 @@ class TestGrokACPTransport:
         # handshake answers are ready during start(); the prompt's streaming updates +
         # result are queued only after send_message has registered its turn (id=3).
         queue: asyncio.Queue = asyncio.Queue()
-        await queue.put(b'{"jsonrpc":"2.0","id":1,"result":{}}\n')  # init
-        await queue.put(b'{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}\n')  # new
+        for frame in _handshake(transport.model):  # init, auth, new
+            await queue.put(frame)
 
         async def fake_readline():
             return await queue.get()
@@ -548,7 +578,7 @@ class TestGrokACPTransport:
         transport.on_event(callback)
 
         with patch(
-            "skuld.transports.grok.asyncio.create_subprocess_exec",
+            "skuld.transports.acp_stdio.asyncio.create_subprocess_exec",
             new_callable=AsyncMock,
         ) as mock_exec:
             mock_exec.return_value = mock_process
@@ -579,7 +609,7 @@ class TestGrokACPTransport:
                     }
                 )
             )
-            await queue.put(_acp_response(3, {"stopReason": "end_turn", "text": "done"}))
+            await queue.put(_acp_response(4, {"stopReason": "end_turn", "text": "done"}))
 
             await asyncio.wait_for(send_task, timeout=5)
 
@@ -652,8 +682,8 @@ class TestGrokACPTransport:
     @pytest.mark.asyncio
     async def test_steer_interrupts_turn_and_resumes_with_new_prompt(self, transport, tmp_path):
         queue: asyncio.Queue = asyncio.Queue()
-        await queue.put(b'{"jsonrpc":"2.0","id":1,"result":{}}\n')
-        await queue.put(b'{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}\n')
+        for frame in _handshake(transport.model):
+            await queue.put(frame)
 
         async def fake_readline():
             return await queue.get()
@@ -680,23 +710,23 @@ class TestGrokACPTransport:
             raise AssertionError(f"prompt {prompt_id} never went in flight")
 
         with patch(
-            "skuld.transports.grok.asyncio.create_subprocess_exec",
+            "skuld.transports.acp_stdio.asyncio.create_subprocess_exec",
             new_callable=AsyncMock,
         ) as mock_exec:
             mock_exec.return_value = mock_process
             await transport.start()
 
             send_task = asyncio.create_task(transport.send_message("first task"))
-            await _wait_prompt(3)
+            await _wait_prompt(4)
             assert transport.is_turn_active is True
 
             # Steer mid-turn: interrupts the running prompt and queues the new
-            # text. The send loop resumes with it as a fresh prompt (id=4) — it
+            # text. The send loop resumes with it as a fresh prompt (id=5) — it
             # is NOT blocked behind the per-turn lock.
             await transport.send_control("steer", content="actually do X")
-            await _wait_prompt(4)
+            await _wait_prompt(5)
 
-            await queue.put(b'{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
+            await queue.put(b'{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}\n')
             await asyncio.wait_for(send_task, timeout=5)
 
         mock_process.send_signal.assert_called_with(signal.SIGINT)
@@ -731,11 +761,7 @@ class TestGrokACPTransport:
     @pytest.mark.asyncio
     async def test_resume_hint_in_new_session(self, tmp_path):
         t = GrokACPTransport(str(tmp_path), session_id="resume-me-42")
-        t._preflight_auth = AsyncMock()
-        responses = [
-            b'{"jsonrpc":"2.0","id":1,"result":{}}\n',
-            b'{"jsonrpc":"2.0","id":2,"result":{"sessionId":"resumed-42"}}\n',
-        ]
+        responses = _handshake("grok-4.7", "resumed-42")
         mock_stdout = AsyncMock()
         mock_stdout.readline = AsyncMock(side_effect=[*responses, b""])
         mock_stdin = AsyncMock()
@@ -748,7 +774,7 @@ class TestGrokACPTransport:
         mock_process.returncode = None
 
         with patch(
-            "skuld.transports.grok.asyncio.create_subprocess_exec",
+            "skuld.transports.acp_stdio.asyncio.create_subprocess_exec",
             new_callable=AsyncMock,
         ) as mock_exec:
             mock_exec.return_value = mock_process
@@ -757,3 +783,112 @@ class TestGrokACPTransport:
         # The session/new call should have included _meta resumeHint
         # We can't easily assert the exact write without parsing, but session_id is set
         assert t.session_id == "resumed-42"
+
+
+class TestGrokHandshake:
+    """grok 1.0.96 handshake: explicit authenticate, model selected and confirmed."""
+
+    @staticmethod
+    async def _start(t: GrokACPTransport, frames: list[bytes]) -> tuple[MagicMock, list[dict]]:
+        queue: asyncio.Queue = asyncio.Queue()
+        for frame in frames:
+            await queue.put(frame)
+
+        async def fake_readline():
+            return await queue.get()
+
+        stdin = MagicMock()
+        stdin.drain = AsyncMock()
+        process = MagicMock()
+        process.stdout = MagicMock()
+        process.stdout.readline = fake_readline
+        process.stderr = None
+        process.stdin = stdin
+        process.returncode = None
+        process.wait = AsyncMock(return_value=0)
+        with patch(
+            "skuld.transports.acp_stdio.asyncio.create_subprocess_exec",
+            new_callable=AsyncMock,
+            return_value=process,
+        ):
+            await t.start()
+        sent = [json.loads(c.args[0]) for c in stdin.write.call_args_list]
+        return process, sent
+
+    @pytest.mark.asyncio
+    async def test_model_not_on_account_fails_before_first_prompt(self, tmp_path):
+        t = GrokACPTransport(str(tmp_path), model="gemini-4-neon")
+        init, auth, new = _handshake("grok-4.7")
+        with pytest.raises(RuntimeError, match="not offered.*grok-4.7, grok-4.7-build-fast"):
+            await self._start(t, [init, auth, new])
+        assert t._process is None
+
+    @pytest.mark.asyncio
+    async def test_session_is_switched_to_requested_model(self, tmp_path):
+        # session/new comes up on the account default (grok 1.0.96 ignores `-m`), so
+        # the transport sets the model and checks the CLI confirmed it.
+        t = GrokACPTransport(str(tmp_path), model="grok-4.6")
+        init, auth, new = _handshake("grok-4.7")
+        confirmed = _acp_response(
+            4,
+            {
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "grok-4.6",
+                        "options": [{"value": "grok-4.7"}, {"value": "grok-4.6"}],
+                    }
+                ]
+            },
+        )
+        _, sent = await self._start(t, [init, auth, new, confirmed])
+        assert sent[-1]["method"] == "session/set_config_option"
+        assert sent[-1]["params"] == {"sessionId": "s1", "configId": "model", "value": "grok-4.6"}
+        assert t.available_models == ["grok-4.7", "grok-4.6"]
+        await t.stop()
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_model_switch_is_fatal(self, tmp_path):
+        t = GrokACPTransport(str(tmp_path), model="grok-4.6")
+        init, auth, new = _handshake("grok-4.7")
+        unchanged = _acp_response(
+            4,
+            {
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "grok-4.7",
+                        "options": [{"value": "grok-4.7"}, {"value": "grok-4.6"}],
+                    }
+                ]
+            },
+        )
+        with pytest.raises(RuntimeError, match="did not confirm the requested model"):
+            await self._start(t, [init, auth, new, unchanged])
+
+    @pytest.mark.asyncio
+    async def test_signed_out_host_is_fatal_with_remedy(self, tmp_path):
+        t = GrokACPTransport(str(tmp_path))
+        signed_out = _acp_response(1, {"authMethods": [{"id": "grok.com"}]})
+        with pytest.raises(RuntimeError, match="grok login --device-auth"):
+            await self._start(t, [signed_out])
+
+    @pytest.mark.asyncio
+    async def test_api_key_wins_when_offered(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XAI_API_KEY", "xai-test")
+        t = GrokACPTransport(str(tmp_path))
+        init = _acp_response(1, {"authMethods": [{"id": "xai.api_key"}, {"id": "cached_token"}]})
+        _, new = _handshake("grok-4.7")[1:]
+        _, sent = await self._start(t, [init, _acp_response(2, {}), new])
+        assert sent[1]["params"]["methodId"] == "xai.api_key"
+        await t.stop()
+
+    @pytest.mark.asyncio
+    async def test_cli_without_model_option_is_fatal(self, tmp_path):
+        t = GrokACPTransport(str(tmp_path))
+        init, auth, _ = _handshake()
+        bare = _acp_response(3, {"sessionId": "s1"})
+        with pytest.raises(RuntimeError, match="grok update"):
+            await self._start(t, [init, auth, bare])

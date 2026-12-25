@@ -198,6 +198,18 @@ class InstanceService:
             return None
         return instance
 
+    async def get_enabled_forge(self, instance_id: str) -> RegisteredInstance | None:
+        """An enabled Forge node by id, with no principal (LEX-3052 r1).
+
+        Only for a route whose authority is a capability the node itself verifies:
+        the signed StandBy image link. The facade routes such a request to the node
+        and never reads or serves anything for it on its own.
+        """
+        instance = await self._repository.get_instance(instance_id)
+        if instance is None or instance.kind != InstanceKind.VOLUNDR or not instance.enabled:
+            return None
+        return instance
+
     async def create_instance(
         self,
         principal: Principal,

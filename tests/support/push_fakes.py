@@ -12,10 +12,12 @@ from niuu.domain.notifications import NotificationSeverity
 from volundr.domain.models import DevicePlatform, DeviceToken
 from volundr.domain.ports import PushTokenRegistry
 from volundr.domain.push import (
+    AlertAttachment,
     ApnsPush,
     ApnsResult,
     GuildNotification,
     GuildQuestionEvent,
+    InterruptionLevel,
     PushEnvironment,
     PushTokenKind,
 )
@@ -77,6 +79,21 @@ def guild_notification(
     image_url: str | None = None,
     image_thumbnail_url: str | None = None,
     tenant_id: str | None = None,
+    project_id: str | None = None,
+    image_width: int | None = None,
+    image_height: int | None = None,
+    image_alt: str | None = None,
+    engine: str | None = None,
+    image_standby_url: str | None = None,
+    instance_slug: str | None = None,
+    instance_name: str | None = None,
+    question_ref: str | None = None,
+    correlation_id: str | None = None,
+    sensitivity: str = "normal",
+    delivery: str = "auto",
+    stream: str | None = None,
+    supersedes: str | None = None,
+    attachments: tuple[AlertAttachment, ...] = (),
 ) -> GuildNotification:
     return GuildNotification(
         tenant_id=tenant_id,
@@ -96,6 +113,22 @@ def guild_notification(
         read=read,
         image_url=image_url,
         image_thumbnail_url=image_thumbnail_url,
+        project_id=project_id,
+        image_width=image_width,
+        image_height=image_height,
+        image_alt=image_alt,
+        engine=engine,
+        image_standby_url=image_standby_url,
+        instance_slug=instance_slug,
+        instance_name=instance_name,
+        question_ref=question_ref,
+        correlation_id=correlation_id,
+        sensitivity=sensitivity,
+        delivery=delivery,
+        # As a Forge feed serves it: the session when the sender named none.
+        stream=stream if stream is not None else session_id,
+        supersedes=supersedes,
+        attachments=attachments,
     )
 
 
@@ -349,6 +382,7 @@ class _Row:
     attempts: int = 0
     next_attempt_at: datetime = START
     settled_at: datetime | None = None
+    level: InterruptionLevel | None = None
 
 
 class FakePushDeliveryRepository(PushDeliveryRepository):
@@ -373,7 +407,11 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
         self.positions.update(positions)
 
     async def record(
-        self, notifications: list[GuildNotification], positions: Mapping[str, int]
+        self,
+        notifications: list[GuildNotification],
+        positions: Mapping[str, int],
+        *,
+        due_at: Mapping[tuple[str, str], datetime] | None = None,
     ) -> list[GuildNotification]:
         fresh = []
         for notification in notifications:
@@ -381,7 +419,8 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
             if key in self.rows:
                 continue
             now = self._clock()
-            self.rows[key] = _Row(notification=notification, created_at=now, next_attempt_at=now)
+            due = (due_at or {}).get(key, now)
+            self.rows[key] = _Row(notification=notification, created_at=now, next_attempt_at=due)
             fresh.append(notification)
         self.positions.update(positions)
         return fresh
@@ -404,17 +443,62 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
             )
         return claimed
 
+    async def collapse_id_of(
+        self, owner_id: str, instance_id: str, stream: str | None, correlation_id: str
+    ) -> str | None:
+        matches = [
+            row
+            for row in self.rows.values()
+            if row.notification.owner_id == owner_id
+            and row.notification.instance_id == instance_id
+            and row.notification.stream == stream
+            and row.notification.correlation_id == correlation_id
+        ]
+        if not matches:
+            return None
+        newest = max(matches, key=lambda row: (row.created_at, row.notification.seq))
+        n = newest.notification
+        return n.apns_collapse_id or n.question_ref or n.id
+
+    async def newer_in_chain(self, delivery: PushDelivery) -> str | None:
+        mine = delivery.notification
+        if not mine.apns_collapse_id:
+            return None
+        newer = [
+            row
+            for row in self.rows.values()
+            if row.notification.owner_id == mine.owner_id
+            and row.notification.instance_id == mine.instance_id
+            and row.notification.apns_collapse_id == mine.apns_collapse_id
+            and row.notification.supersedes is not None
+            and row.notification.id != mine.id
+            and (row.created_at, row.notification.seq) > (delivery.created_at, mine.seq)
+        ]
+        if not newer:
+            return None
+        return max(newer, key=lambda row: (row.created_at, row.notification.seq)).notification.id
+
     def _claimed(self, delivery: PushDelivery) -> _Row | None:
         row = self.rows.get((delivery.notification.instance_id, delivery.notification.id))
         if row is None or row.status is not PushDeliveryStatus.PENDING:
             return None
         return row if row.attempts == delivery.attempts else None
 
-    async def settle(self, delivery: PushDelivery, status: PushDeliveryStatus, detail: str) -> bool:
+    async def settle(
+        self,
+        delivery: PushDelivery,
+        status: PushDeliveryStatus,
+        detail: str,
+        *,
+        level: InterruptionLevel | None = None,
+    ) -> bool:
+        if (level is None) == (status is PushDeliveryStatus.SENT):
+            raise ValueError("A sent alert is settled with its level, and only a sent one")
         row = self._claimed(delivery)
         if row is None:
             return False
         row.status, row.detail, row.settled_at = status, detail, self._clock()
+        row.level = level
         return True
 
     async def retry(self, delivery: PushDelivery, *, detail: str, retry_at: datetime) -> bool:
@@ -431,14 +515,29 @@ class FakePushDeliveryRepository(PushDeliveryRepository):
             tenant[row.status.value] = tenant.get(row.status.value, 0) + 1
         return counts
 
-    async def count_sent_since(self, owner_id: str, since: datetime) -> int:
-        return sum(
-            1
+    def _sent_since(self, owner_id: str, since: datetime) -> list[_Row]:
+        return [
+            row
             for row in self.rows.values()
             if row.notification.owner_id == owner_id
             and row.status is PushDeliveryStatus.SENT
             and row.settled_at is not None
             and row.settled_at >= since
+        ]
+
+    async def rate_usage_since(
+        self, owner_id: str, since: datetime, *, passive_weight: float
+    ) -> float:
+        return sum(
+            passive_weight if row.level is InterruptionLevel.PASSIVE else 1.0
+            for row in self._sent_since(owner_id, since)
+        )
+
+    async def sounding_in_stream_since(self, owner_id: str, stream: str, since: datetime) -> int:
+        return sum(
+            1
+            for row in self._sent_since(owner_id, since)
+            if row.notification.stream == stream and row.level is not InterruptionLevel.PASSIVE
         )
 
     async def prune_settled(self, before: datetime) -> int:

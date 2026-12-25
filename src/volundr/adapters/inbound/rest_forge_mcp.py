@@ -121,16 +121,21 @@ class CallerForgeMcpHost(ForgeMcpHost):
             "notify": "feed",
         }
 
-    async def notify(self, draft: NotificationDraft) -> dict[str, Any]:
-        """Feed-submit about the caller's own session, deduplicated by content."""
+    async def notify(
+        self, draft: NotificationDraft, *, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """Feed-submit about the caller's own session, deduplicated by the caller's key,
+        else by content."""
         if not self.session_id:
             raise ForgeApiError("notify needs a session: the caller has none", status=422)
-        canonical = json.dumps(draft.model_dump(mode="json"), sort_keys=True)
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        if idempotency_key is None:
+            canonical = json.dumps(draft.model_dump(mode="json"), sort_keys=True)
+            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            idempotency_key = f"{_DERIVED_KEY_PREFIX}{digest[:_DERIVED_KEY_HEX_CHARS]}"
         recorded = await self._client.submit_notification(
             self.session_id,
             draft,
-            idempotency_key=f"{_DERIVED_KEY_PREFIX}{digest[:_DERIVED_KEY_HEX_CHARS]}",
+            idempotency_key=idempotency_key,
             instance_id=None,
         )
         return {

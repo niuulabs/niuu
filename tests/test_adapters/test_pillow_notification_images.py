@@ -24,7 +24,12 @@ def _encode(image: Image.Image, fmt: str, **params) -> bytes:
 
 
 def _processor(**overrides) -> PillowNotificationImageProcessor:
-    values = {"thumbnail_max_side": 320, "thumbnail_jpeg_quality": 85}
+    values = {
+        "thumbnail_max_side": 320,
+        "thumbnail_jpeg_quality": 85,
+        "standby_max_side": 600,
+        "standby_max_bytes": 100_000,
+    }
     values.update(overrides)
     return PillowNotificationImageProcessor(**values)
 

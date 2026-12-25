@@ -310,6 +310,49 @@ class TestJoiningAProject:
         assert response.status_code == 403
         assert "not homed on this node" in response.json()["detail"]
         assert "PUT /sessions/{id}/project" in response.json()["detail"]
+        # The session credential cannot PUT /project itself: an operator must (review r2).
+        assert "ask an operator to file it" in response.json()["detail"]
+
+    async def test_a_replica_of_a_project_homed_elsewhere_is_refused_not_kept_stale(
+        self,
+    ) -> None:
+        """A session credential cannot refresh a replica from its home node (review r1)."""
+        from volundr.domain.projects import ForgeProject
+
+        forge = build_forge_app(projects=True)
+        local = _instance(
+            "local",
+            base_url="embedded://local-forge",
+            tenant_id=TENANT,
+            is_default=True,
+            config={"transport": "embedded"},
+        )
+        app = FastAPI()
+        app.state.identity = AllowAllIdentityAdapter(user_repository=AsyncMock())
+        app.include_router(
+            create_volundr_router(StubInstanceService([local]), embedded_forge_app=forge.app)
+        )
+        replica = ForgeProject(
+            name="Elsewhere", owner_id=OWNER, tenant_id=TENANT, home_instance_id="other-node"
+        )
+        await forge.app.state.project_service.repository.register(replica)
+        session = await forge.session(
+            "coordinator", workload_config={"forge_mcp": {"grants": ["lifecycle"]}}
+        )
+        credential = await forge.start(session)
+
+        response = TestClient(app).post(
+            "/api/v1/forge/sessions",
+            json={
+                "name": "worker",
+                "dispatch_id": "7b4f3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+                "coordination": {"project_id": str(replica.id), "role": "worker"},
+            },
+            headers=bearer(credential.token),
+        )
+
+        assert response.status_code == 403, response.text
+        assert "not homed on this node" in response.json()["detail"]
 
     async def test_a_project_homed_here_can_be_joined_with_a_session_credential(self) -> None:
         forge = build_forge_app(projects=True)

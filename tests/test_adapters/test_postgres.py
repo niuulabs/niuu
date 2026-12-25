@@ -714,6 +714,34 @@ def test_rows_before_the_migration_read_as_unset(repository, sample_row):
     assert session.short_description is None and session.description_updated_at is None
 
 
+class TestPostgresSessionUpdateKeepsForgeMcp:
+    """Only a start opening a launch writes workload_config.forge_mcp (review r1)."""
+
+    async def test_an_ordinary_update_keeps_the_stored_block(
+        self, repository: PostgresSessionRepository, mock_pool, sample_session
+    ):
+        stale = sample_session.model_copy(
+            update={"workload_config": {"persona": "p", "forge_mcp": {"grants": []}}}
+        )
+
+        await repository.update(stale)
+
+        sql, *args = mock_pool.fetchrow.call_args.args
+        assert args[-1] is False  # $31: not a launch
+        set_clause = sql[: sql.index("RETURNING")]
+        assert "- 'forge_mcp')" in set_clause
+        assert "WHEN NOT $31 AND workload_config ? 'forge_mcp'" in set_clause
+        assert "jsonb_build_object('forge_mcp', workload_config -> 'forge_mcp')" in set_clause
+
+    async def test_a_launch_writes_its_block(
+        self, repository: PostgresSessionRepository, mock_pool, sample_session
+    ):
+        await repository.update(sample_session, opens_launch=True)
+        sql, *args = mock_pool.fetchrow.call_args.args
+        assert args[-1] is True
+        assert "WHEN $31 AND $28::jsonb ? 'forge_mcp'" in sql
+
+
 class TestPostgresSessionRepositoryForgeMcpGrants:
     """update_forge_mcp_grants replaces only the grants key (LEX-1506)."""
 

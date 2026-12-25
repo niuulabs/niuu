@@ -311,6 +311,68 @@ def _interrupted_turns() -> _Frames:
     return log
 
 
+def _presented_files(*, anchored: bool) -> _Frames:
+    """Cards logged inside the agent's open turn, once settled and once still open."""
+    log = _Frames()
+    for n, settled in ((0, True), (1, False)):
+        start = log.seq
+        log.user(f"U{n}")
+        log.work(f"call-{n}-first")
+        presenting = f"call-{n}-present"
+        command = f"present-file out/report-{n}.pdf # {_HEAVY}"
+        log.add(
+            "assistant",
+            {
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": presenting,
+                            "name": "Bash",
+                            "input": {"command": command},
+                        }
+                    ]
+                }
+            },
+        )
+        metadata = {"present_file": True}
+        if anchored:
+            metadata["present_file_anchor"] = {"tool_use_id": presenting}
+        log.turn(
+            {
+                "id": f"card-{n}",
+                "role": "assistant",
+                "content": f"report-{n}.pdf",
+                "parts": [
+                    {
+                        "type": "tool_use",
+                        "id": f"pf_{n}",
+                        "name": "present_file",
+                        "input": {"file_id": f"pf_{n}", "name": f"report-{n}.pdf"},
+                    }
+                ],
+                "metadata": metadata,
+            }
+        )
+        log.add("user", {"message": {"content": [_result(presenting, "ok")]}})
+        log.work(f"call-{n}-last")
+        if settled:
+            rows = [row for row in log.rows[start:] if row.kind != "conversation.turn"]
+            log.add("result", {"subtype": "success", "result": ""})
+            for turn in reduce_frames(rows).turns:
+                if turn["role"] == "assistant":
+                    log.turn(turn)
+    return log
+
+
+def _presented_anchored() -> _Frames:
+    return _presented_files(anchored=True)
+
+
+def _presented_by_name() -> _Frames:
+    return _presented_files(anchored=False)
+
+
 _LOGS = [
     _plain,
     _open_turn,
@@ -320,7 +382,20 @@ _LOGS = [
     _duplicates_and_gaps,
     _dismissed_questions,
     _interrupted_turns,
+    _presented_anchored,
+    _presented_by_name,
 ]
+
+
+@pytest.mark.parametrize("build", [_presented_anchored, _presented_by_name])
+def test_the_card_logs_place_their_cards(build):
+    """The two card logs above exercise placement: each card sits between its call's rows."""
+    turns = rebuild_turns(build().rows).turns
+    ids = [turn["id"] for turn in turns]
+    for n in (0, 1):
+        before, after = (turns[ids.index(f"card-{n}") + step]["parts"] for step in (-1, 1))
+        assert f"call-{n}-present" in [part.get("id") for part in before]
+        assert f"call-{n}-last" in [part.get("id") for part in after]
 
 
 @pytest.mark.parametrize("build", _LOGS)

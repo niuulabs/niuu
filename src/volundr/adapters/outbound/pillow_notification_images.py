@@ -5,6 +5,10 @@ PNG, JPEG, GIF or WebP within ``MAX_IMAGE_BYTES`` and ``MAX_IMAGE_PIXELS``. Forg
 stores the original bytes unchanged with the decoded type, and reports the upright
 size (EXIF orientation applied). The thumbnail is the first frame, upright, with its
 long side bounded: PNG when the image has transparency, JPEG otherwise.
+
+The StandBy rendition (LEX-3052) is made on request from the stored original: the
+first frame, upright, long side bounded by ``standby_max_side``, as PNG. A PNG over
+``standby_max_bytes`` is reduced to a 256-colour palette; one still over raises.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from niuu.domain.notifications import (
 from volundr.domain.notification_ports import NotificationImageProcessor
 from volundr.domain.notifications import (
     FetchedImage,
+    NotificationImageContent,
     NotificationImageError,
     ProcessedNotificationImage,
 )
@@ -33,6 +38,8 @@ PILLOW_FORMATS: tuple[str, ...] = tuple(
 _ALPHA_MODES = frozenset({"RGBA", "LA", "PA"})
 _PNG = ("PNG", "image/png")
 _JPEG = ("JPEG", "image/jpeg")
+#: Colours in the palette a StandBy rendition over its byte budget is reduced to.
+_PALETTE_COLOURS = 256
 
 
 def _has_alpha(image: Image.Image) -> bool:
@@ -47,11 +54,17 @@ class PillowNotificationImageProcessor(NotificationImageProcessor):
         *,
         thumbnail_max_side: int,
         thumbnail_jpeg_quality: int,
+        standby_max_side: int,
+        standby_max_bytes: int,
         max_bytes: int = MAX_IMAGE_BYTES,
         max_pixels: int = MAX_IMAGE_PIXELS,
     ) -> None:
-        if thumbnail_max_side < 1:
-            raise ValueError("thumbnail_max_side must be at least 1")
+        if thumbnail_max_side < 1 or standby_max_side < 1:
+            raise ValueError("thumbnail_max_side and standby_max_side must be at least 1")
+        if standby_max_bytes < 1:
+            raise ValueError("standby_max_bytes must be at least 1")
+        self._standby_side = standby_max_side
+        self._standby_bytes = standby_max_bytes
         self._thumbnail_side = thumbnail_max_side
         self._jpeg_quality = thumbnail_jpeg_quality
         self._max_bytes = max_bytes
@@ -88,6 +101,39 @@ class PillowNotificationImageProcessor(NotificationImageProcessor):
             thumbnail_height=thumbnail.height,
             thumbnail=self._encode(thumbnail, thumbnail_format),
         )
+
+    def standby(self, original: bytes) -> NotificationImageContent:
+        try:
+            with Image.open(io.BytesIO(original), formats=PILLOW_FORMATS) as source:
+                width, height = source.size
+                if width * height > self._max_pixels:
+                    raise NotificationImageError(
+                        f"the image is {width}x{height}, more than {self._max_pixels} pixels"
+                    )
+                upright = ImageOps.exif_transpose(source)
+        except NotificationImageError:
+            raise
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise NotificationImageError(
+                f"the stored image is not a decodable {'/'.join(PILLOW_FORMATS)} image"
+            ) from exc
+        rendition = upright.convert("RGBA" if _has_alpha(upright) else "RGB")
+        rendition.thumbnail((self._standby_side, self._standby_side))
+        encoded = self._encode(rendition, _PNG[0])
+        if len(encoded) > self._standby_bytes:
+            encoded = self._encode(self._palette(rendition), _PNG[0])
+        if len(encoded) > self._standby_bytes:
+            raise NotificationImageError(
+                f"the StandBy rendition is {len(encoded)} bytes even as a palette PNG, over "
+                f"notifications.images.standby_max_bytes={self._standby_bytes}: raise it or "
+                "lower notifications.images.standby_max_side"
+            )
+        return NotificationImageContent(mime=_PNG[1], content=encoded)
+
+    @staticmethod
+    def _palette(image: Image.Image) -> Image.Image:
+        method = Image.Quantize.FASTOCTREE if image.mode == "RGBA" else Image.Quantize.MEDIANCUT
+        return image.quantize(colors=_PALETTE_COLOURS, method=method)
 
     def _thumbnail(self, image: Image.Image) -> tuple[Image.Image, tuple[str, str]]:
         alpha = _has_alpha(image)

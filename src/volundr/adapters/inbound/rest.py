@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -11,7 +12,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path as FilePath
-from typing import Any, Literal, NoReturn, cast
+from typing import Any, Literal, cast
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
@@ -21,7 +22,22 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from niuu.adapters.inbound.auth import vouched_session
+from niuu.adapters.inbound.logged_send import send_logged
+from niuu.adapters.inbound.session_file_stream import (
+    IDENTITY_ENCODING,
+    body_headers,
+    open_stream,
+    read_and_close,
+    relay_stream,
+    stream_timeout,
+)
 from niuu.cap_telemetry import record_degraded
+from niuu.domain.bookmark_cursor import (
+    BOOKMARK_READER_MISMATCH,
+    BookmarkReaderError,
+    decode_reader,
+    encode_reader,
+)
 from niuu.domain.broker_contract import BROKER_CONTRACT, contract_state
 from niuu.domain.conversation_timeline import resolve_timeline_turn
 from niuu.domain.credential_names import CredentialName
@@ -29,6 +45,7 @@ from niuu.domain.forge_peering import VouchedSession
 from niuu.domain.guild_membership import GuildMembership
 from niuu.domain.history_paging import InvalidHistoryCursorError
 from niuu.domain.json_text import json_text_safe
+from niuu.domain.message_log import MessageEntry, SenderProof, keeps_text
 from niuu.domain.message_sender import (
     SENDER_NODE_HEADER,
     SenderError,
@@ -40,6 +57,7 @@ from niuu.domain.message_sender import (
     user_sender,
 )
 from niuu.domain.notifications import notification_visible_to
+from niuu.domain.open_url import OPEN_URL_REQUEST_ID_PATTERN
 from niuu.domain.peer_envelope import (
     STAMPED_BODY_KEYS,
     RelayedSpeech,
@@ -52,6 +70,7 @@ from niuu.domain.presented_files import (
     PRESENTED_FILE_LIVE_CACHE,
     presented_file_safety_headers,
 )
+from niuu.domain.services.message_log import LoggedMessage, MessageLog
 from niuu.domain.services.token_scope import (
     FORGE_NOTIFY_SCOPE,
     FORGE_SESSION_LIFECYCLE_SCOPE,
@@ -66,6 +85,15 @@ from niuu.domain.session_description import (
     SessionDescriptionPatch,
 )
 from niuu.domain.session_endpoint import BROKER_UNAVAILABLE_HEADER, public_session_endpoint
+from niuu.domain.session_icon import (
+    ICON_CACHE_CONTROL,
+    ICON_MAX_INPUT_BYTES,
+    ICON_MEDIA_TYPE,
+    ICON_SIZE,
+    ICON_SIZES,
+    icon_etag_header,
+    if_none_match_hits,
+)
 from niuu.domain.session_voice import (
     SESSION_VOICE_ENDPOINT_KIND,
     SESSION_VOICE_PROTOCOL,
@@ -94,7 +122,10 @@ from skuld.tool_result_preview import (
 from volundr.adapters.inbound.auth import extract_principal, require_role
 from volundr.adapters.inbound.conversation_voice import VOICE_DETAIL, voice_page
 from volundr.adapters.inbound.durable_transcripts import DurableTranscripts
-from volundr.adapters.inbound.forge_session_auth import require_bound_session
+from volundr.adapters.inbound.forge_session_auth import (
+    presents_scoped_credential,
+    require_bound_session,
+)
 from volundr.adapters.inbound.launch_target import LaunchTarget, require_own_target
 from volundr.adapters.inbound.rest_guild import own_instance
 from volundr.adapters.inbound.rest_project_integrations import create_project_integrations_router
@@ -106,6 +137,12 @@ from volundr.adapters.inbound.rest_projects import (
     create_session_projects_router,
 )
 from volundr.adapters.inbound.session_access import authorize_session
+from volundr.adapters.inbound.session_message import (
+    SESSION_DEAD_CLOSE_CODE,
+    SESSION_STARTING_CLOSE_CODE,
+    BrokerExchange,
+    exchange_message,
+)
 from volundr.config import PermissionAutoApprovalConfig
 from volundr.domain.execution_catalog import (
     ExecutionCatalogError,
@@ -121,6 +158,11 @@ from volundr.domain.history_import import (
     HistoryImportValidationError,
 )
 from volundr.domain.launch_env import LAUNCH_ENV_KEY
+from volundr.domain.message_delivery import (
+    MessageDelivery,
+    MessageDeliveryConflictError,
+    MessageDeliveryRepository,
+)
 from volundr.domain.models import (
     Chronicle,
     ChronicleStatus,
@@ -208,14 +250,17 @@ from volundr.domain.services import (
 from volundr.domain.services.attachments_index import KINDS as ATTACHMENT_KINDS
 from volundr.domain.services.attachments_index import filter_attachments
 from volundr.domain.services.durable_turn_tail import last_settled_turn_id
-from volundr.domain.services.forge import HostedUnitNotFoundError
+from volundr.domain.services.forge import HostedUnitNotFoundError, NoActiveEndpointError
 from volundr.domain.services.forge_session_launch import (
     FORGE_MCP_KEY,
     ForgeMcpGrantChangeRefusedError,
     ForgeMcpGrantEscalationError,
+    ForgeSessionCredentialRefusedError,
+    ForgeSessionCredentialUnavailableError,
 )
 from volundr.domain.services.notifications import QuestionStoreUnavailableError
 from volundr.domain.services.permission_auto_approval import evaluate_permission_auto_approval
+from volundr.domain.services.session_bookmarks import SessionBookmarkService
 from volundr.domain.services.session_mcp_reconnect import (
     BrokerCall,
     McpBrokerError,
@@ -223,15 +268,40 @@ from volundr.domain.services.session_mcp_reconnect import (
 )
 from volundr.domain.services.session_mcp_servers import MCP_SERVERS_KEY
 from volundr.domain.services.session_participants import SessionParticipantService
+from volundr.domain.session_bookmarks import (
+    BIGINT_MAX,
+    BOOKMARK_READER_HEADER,
+    BookmarkChangedError,
+    BookmarkCursor,
+    BookmarkCursorError,
+    BookmarkEmptyError,
+    BookmarkIdError,
+    BookmarkInProgressError,
+    BookmarkSessionGoneError,
+    BookmarkTargetError,
+    SessionBookmark,
+    SessionBookmarkPage,
+)
 from volundr.domain.session_broker import (
     DEFAULT_OPENSHELL_INTERNAL_GATEWAY_URL,
+    OPEN_URL_FORWARD_STATUSES,
+    OPEN_URL_PASSTHROUGH_STATUSES,
+    OPEN_URL_ROUTE,
+    OPEN_URL_UNSUPPORTED_DETAIL,
     OPENSHELL_SERVICE_HOST_SUFFIX,
+    PRESENTED_FILE_FORWARD_STATUSES,
     PRESENTED_FILE_ROUTE,
+    RESOLVE_PATH_UNSUPPORTED_CODE,
+    RESOLVE_PATH_UNSUPPORTED_DETAIL,
+    ROUTE_NOT_FOUND,
+    SESSION_LINK_RESOLVE_ROUTE,
+    SESSION_LINK_RESOLVE_STATUSES,
     broker_target_request,
     broker_target_websocket,
     server_side_http_proxy_target,
     session_proxy_url,
 )
+from volundr.domain.session_icons import SessionIconError, SessionIconProcessor
 from volundr.domain.session_launch_facts import LAUNCH_FACTS_KEY, voice_channel_launched
 from volundr.domain.session_participants import ParticipantStatus, SessionParticipant
 from volundr.domain.session_read_state import (
@@ -247,6 +317,7 @@ from volundr.domain.session_resize import (
 from volundr.domain.session_runtimes import SessionRuntimeOffer
 from volundr.domain.session_startup import SessionStartup
 from volundr.domain.team import TEAM_KEY, TEAM_MEMBER_KEY
+from volundr.domain.voice_runner import InvalidLaunchSpecError
 from volundr.domain.workflow_session import (
     WORKFLOW_MEMBER_KEY,
     WORKFLOW_RUN_ID_KEY,
@@ -257,12 +328,29 @@ from volundr.log_aggregate import aggregate_workspace_logs
 from volundr.session_archive import load_workspace_transcript
 
 logger = logging.getLogger(__name__)
+
+#: The frame of a session's message, built once its recipient is known.
+PeerFrame = Callable[[Session], dict[str, Any]]
+
 # How long send_session_message holds the WS open waiting for the broker's
-# correlated delivery ACK before reporting the message as "pending" (the broker's
-# bounded retry then drives it to delivered/failed). Named so it is not a magic
-# number; the broker — not this grace — owns the delivery durability guarantee, so
-# a short grace is correct: a no-ACK is reported as pending/accepted, never "sent".
+# correlated delivery ACK before reporting a message it recorded as "pending" (the
+# broker's bounded retry then drives it to delivered/failed). A message nothing recorded
+# is never "pending": Forge refuses it, and the refusal keeps a late broker from sending it.
 SEND_MESSAGE_ACK_GRACE_SECONDS = 3.0
+# How often a message is offered again while its session's broker is coming up.
+SEND_MESSAGE_RETRY_SECONDS = 0.25
+# How long the closing handshake may take once the answer is known or the time is up.
+SEND_MESSAGE_CLOSE_SECONDS = 1.0
+#: ``x-forge-error-code`` of a 409 that says a message was not delivered. The same
+#: ``request_id`` may be sent again after each of them.
+SESSION_STARTING_CODE = "session_starting"
+SESSION_STOPPING_CODE = "session_stopping"
+SESSION_UNREACHABLE_CODE = "session_unreachable"
+MESSAGE_NOT_TAKEN_CODE = "message_not_taken"
+#: A 503: the text may have reached a broker that keeps no record of it.
+MESSAGE_UNCONFIRMED_CODE = "message_unconfirmed"
+#: A 503: Forge could not record the outcome; the same ``request_id`` is safe to send again.
+MESSAGE_CLAIM_UNAVAILABLE_CODE = "message_claim_unavailable"
 # Bound on a Forge → broker native-control call (list or dismiss, LEX-1936): both are
 # in-memory on the broker except one menu observation (Skuld's menu render wait).
 NATIVE_CONTROL_CALL_TIMEOUT_SECONDS = 20.0
@@ -276,6 +364,18 @@ DEFAULT_PREVIEW_CACHE_DIR = FilePath("~/.niuu/preview-cache").expanduser()
 # so previews are safely long-lived cacheable at every layer (incl. URLSession).
 FORGE_READ_MS_HEADER = "X-Forge-Read-Ms"
 """Server time (ms) spent on a read, so a caller can tell Forge time from its own."""
+
+
+def _broker_error_detail(response: httpx.Response) -> str:
+    """The ``detail`` of a broker error answer, or its status text when it has none."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return response.reason_phrase or f"HTTP {response.status_code}"
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if isinstance(detail, str) and detail:
+        return detail
+    return response.reason_phrase or f"HTTP {response.status_code}"
 
 
 def _read_ms(started: float) -> str:
@@ -298,6 +398,7 @@ def _session_summary(item: Any, node: str | None) -> dict[str, Any]:
         "activity_state": getattr(item, "activity_state", None),
         "startup": getattr(item, "startup", None),
         "short_description": getattr(item, "short_description", None),
+        "icon_etag": getattr(item, "icon_etag", None),
         "project": (
             {"id": str(coordination.project_id), "role": coordination.role}
             if coordination is not None
@@ -867,6 +968,37 @@ class PlayabilityResponse(BaseModel):
     members: list[PlayabilityVerdict]
 
 
+class ForgeSessionCredentialRequest(BaseModel):
+    """Request body for ``POST /sessions/{id}/forge-session-credential``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    launch_id: str = Field(
+        min_length=1,
+        max_length=64,
+        description=(
+            "The launch the requesting broker was started for. Anything but the "
+            "session's current launch is refused (409) before a credential is minted."
+        ),
+    )
+    broker_accepts_token: bool = Field(
+        description=(
+            "Whether the broker that will run this launch reads forge_mcp.token. "
+            "false: Forge logs that the session runs without its own credential and "
+            "issues none."
+        ),
+    )
+
+
+class ForgeSessionCredentialResponse(BaseModel):
+    """A session's credential for its current launch. ``token`` is a secret."""
+
+    token: str = Field(description="The scoped forge_session bearer token.")
+    grants: list[ForgeMcpGrant] = Field(description="The grants the token carries.")
+    launch_id: str = Field(description="The launch the token is bound to.")
+    expires_at: int = Field(description="Backstop expiry (Unix seconds).")
+
+
 class SessionCreate(LaunchTarget):
     """Request model for creating a session."""
 
@@ -1339,6 +1471,13 @@ class SessionUpdate(BaseModel):
             },
         },
     }
+
+
+class SessionIconResponse(BaseModel):
+    """What ``PUT /sessions/{id}/icon`` answers: the stored icon's ETag and side."""
+
+    icon_etag: str = Field(description="Content hash of the stored 512x512 PNG")
+    size: int = Field(description="Side of the stored icon, in pixels")
 
 
 class SessionDescriptionUpdate(SessionDescriptionPatch):
@@ -2010,6 +2149,13 @@ class SessionResponse(BaseModel):
         default=None,
         description="ISO 8601 time description last changed; null if never set",
     )
+    icon_etag: str | None = Field(
+        default=None,
+        description=(
+            "ETag of the session's registered icon (GET /sessions/{id}/icon); null when it "
+            "has none. Refetch the icon only when this changes."
+        ),
+    )
     last_work_at: str | None = Field(
         default=None,
         description=(
@@ -2169,6 +2315,7 @@ class SessionResponse(BaseModel):
                 if session.description_updated_at
                 else None
             ),
+            icon_etag=session.icon_etag,
             last_work_at=(session.last_work_at.isoformat() if session.last_work_at else None),
             tool_open=session.tool_open,
             open_controls=session.open_controls,
@@ -2842,6 +2989,298 @@ def _inline_disposition(filename: str) -> str:
     return f'inline; filename="{filename}"'
 
 
+def _implicit_dev_reader(request: Request) -> bool:
+    """An allow-all identity about to resolve a caller who named no one to its dev user."""
+    from identity.adapters.identity import AllowAllIdentityAdapter
+
+    if not isinstance(getattr(request.app.state, "identity", None), AllowAllIdentityAdapter):
+        return False
+    named = request.headers.get("x-auth-user-id", "").strip()
+    return not named and not request.query_params.get("devUserId", "").strip()
+
+
+def _register_bookmark_routes(
+    router: APIRouter,
+    bookmarks: SessionBookmarkService,
+    *,
+    forge: ForgeService,
+    optional_principal: Callable[..., Awaitable[Principal | None]],
+    get_conversation: Callable[..., Awaitable[dict]],
+    dev_reader_allowed: bool,
+) -> None:
+    """Per-reader message bookmarks (LEX-3516), scoped like ``/read-state``.
+
+    A message is a row of ``GET /sessions/{id}/conversation``, named by that row's
+    ``id`` (the turn id every Lexi client holds per rendered message). Bookmarks are the
+    authenticated reader's own: no route takes a reader id, and every answer names the
+    reader it was served for in ``X-Forge-Bookmark-Reader`` so a proxy can verify it
+    acted as its caller. Changes publish the ``session_bookmark`` hint on
+    ``GET /sessions/stream`` to that reader only.
+    """
+
+    async def identified(request: Request, response: Response) -> Principal:
+        """The reader, established before any bookmark is read or written.
+
+        Refused (nothing read or written, nothing published):
+
+        * no reader identity (401);
+        * the implicit development fallback: an allow-all identity that resolved a caller
+          who named no one (no ``x-auth-user-id``, no ``devUserId``) to its dev user,
+          unless this Forge runs ``auth_mode: none``, where that single development
+          reader is the operator's explicit choice (403);
+        * a reader asserted in ``X-Forge-Bookmark-Reader`` (Niuu sends its caller) that
+          is not the principal this Forge resolved (409, ``bookmark_reader_mismatch``).
+        """
+        principal = await optional_principal(request, strict=True)
+        if principal is None:
+            raise HTTPException(status_code=401, detail="Reader identity is required")
+        if not dev_reader_allowed and _implicit_dev_reader(request):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "No reader identity: this Forge resolves an unidentified caller to its "
+                    "development user, which cannot own bookmarks unless auth_mode is 'none'"
+                ),
+            )
+        asserted = request.headers.get(BOOKMARK_READER_HEADER)
+        if asserted is not None:
+            try:
+                expected = decode_reader(asserted)
+            except BookmarkReaderError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if expected != principal.user_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This Forge resolved the caller as a different reader than asserted",
+                    headers={"x-forge-error-code": BOOKMARK_READER_MISMATCH},
+                )
+        response.headers[BOOKMARK_READER_HEADER] = encode_reader(principal.user_id)
+        return principal
+
+    async def existing(session_id: UUID) -> Session:
+        session = await forge.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        return session
+
+    async def readable_session(request: Request, response: Response, session_id: UUID):
+        principal = await identified(request, response)
+        session = await existing(session_id)
+        try:
+            await forge.ensure_access(session, principal, "read")
+        except SessionAccessDeniedError:
+            raise HTTPException(status_code=403, detail="Access denied") from None
+        return principal, session
+
+    def checked_turn_id(turn_id: str) -> str:
+        if "\x00" in turn_id:
+            raise HTTPException(status_code=422, detail="turn_id must not contain NUL")
+        return turn_id
+
+    async def conversation_row(
+        request: Request, response: Response, session: Session, turn_id: str
+    ) -> dict:
+        """The conversation row ``turn_id`` names (a completion id resolves to its row).
+
+        A stopped session is read from the shallow per-seq cache; a running one asks its
+        broker for that one row. Missing: 404 from the conversation reader.
+        """
+        reading = {
+            "request": request,
+            "response": response,
+            "session_id": session.id,
+            "detail": "shallow",
+            "limit": 0,
+            "before": 0,
+            "after": -1,
+            "max_bytes": 0,
+            "after_id": None,
+            "history_protocol": 0,
+            "cursor": None,
+            "part_paging": False,
+            "tail": 0,
+            "since_turn": None,
+        }
+        if session.chat_endpoint:
+            return (await get_conversation(**reading, turn_id=turn_id))["turn"]
+        listing = await get_conversation(**reading, turn_id=None)
+        turns = listing.get("turns") if isinstance(listing, dict) else None
+        turn = resolve_timeline_turn(turns if isinstance(turns, list) else [], turn_id)
+        if turn is None:
+            raise HTTPException(404, "History item no longer exists in this projection")
+        return turn
+
+    @router.put(
+        "/sessions/{session_id}/bookmarks/{turn_id}",
+        response_model=SessionBookmark,
+        tags=["Sessions"],
+        responses={
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+    )
+    async def put_session_bookmark(
+        request: Request,
+        response: Response,
+        session_id: UUID = Path(description="Unique session identifier"),
+        turn_id: str = Path(min_length=1, description="The message's conversation row id"),
+    ) -> SessionBookmark:
+        """Bookmark one message for the authenticated reader. Idempotent.
+
+        The snapshot (role, sender, excerpt, the message's own time, its log ``seq``)
+        is read here from the session's conversation, so the caller sends no body. An
+        id the conversation does not hold, or a row that is not a user or assistant
+        message, is 404; a message still being written is 409; a row with no text (a
+        tool-only step) is 422. Bookmarking an already bookmarked message returns the
+        existing bookmark (filling ``seq`` if the log has it now). The returned
+        ``turn_id`` is the row's id (a completion id resolves to its row's id).
+
+        ```
+        curl -X PUT -H "Authorization: Bearer $TOKEN" \\
+          "$FORGE/api/v1/forge/sessions/$SESSION/bookmarks/$TURN_ID"
+        ```
+        """
+        principal, session = await readable_session(request, response, session_id)
+        turn = await conversation_row(request, response, session, checked_turn_id(turn_id))
+        try:
+            return await bookmarks.add(session_id, principal, turn)
+        except (BookmarkInProgressError, BookmarkChangedError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except (BookmarkEmptyError, BookmarkIdError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except (BookmarkTargetError, BookmarkSessionGoneError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @router.delete(
+        "/sessions/{session_id}/bookmarks/{turn_id}",
+        tags=["Sessions"],
+        responses={404: {"model": ErrorResponse}},
+    )
+    async def delete_session_bookmark(
+        request: Request,
+        response: Response,
+        session_id: UUID = Path(description="Unique session identifier"),
+        turn_id: str = Path(min_length=1, description="The bookmark's turn_id"),
+    ) -> dict[str, Any]:
+        """Remove the reader's bookmark on one message. Idempotent.
+
+        Removing one's own bookmark needs no read access to the session any more (a
+        reader who lost it can still clean up). The stored ``turn_id`` always works,
+        whatever the transcript says now; a completion id the reader may still resolve
+        removes the row it resolves to, as PUT stored it. ``removed`` says whether a
+        bookmark existed, and ``turn_id`` is the one removed. 404 only when the session
+        does not exist.
+
+        ```
+        curl -X DELETE -H "Authorization: Bearer $TOKEN" \\
+          "$FORGE/api/v1/forge/sessions/$SESSION/bookmarks/$TURN_ID"
+        ```
+        """
+        principal = await identified(request, response)
+        session = await existing(session_id)
+        removed = await bookmarks.remove(session_id, principal, [checked_turn_id(turn_id)])
+        if removed is None:
+            alias = await _alias_of(request, response, session, principal, turn_id)
+            if alias is not None:
+                removed = await bookmarks.remove(session_id, principal, [alias])
+        return {
+            "session_id": str(session_id),
+            "turn_id": removed or turn_id,
+            "removed": removed is not None,
+        }
+
+    async def _alias_of(
+        request: Request, response: Response, session: Session, principal: Principal, turn_id: str
+    ) -> str | None:
+        """The row a completion id resolves to, when the reader may still read the session."""
+        try:
+            await forge.ensure_access(session, principal, "read")
+            row_id = str((await conversation_row(request, response, session, turn_id))["id"])
+        except SessionAccessDeniedError:
+            return None  # not readable now: only the stored id can match
+        except HTTPException as exc:
+            if exc.status_code in (403, 404):
+                return None  # not in the transcript now (or not readable)
+            raise  # a transient failure (503): no claim that nothing was bookmarked
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="The transcript could not be read to resolve this id; retry",
+            ) from exc
+        checked_turn_id(row_id)
+        return row_id if row_id != turn_id else None
+
+    @router.get(
+        "/sessions/{session_id}/bookmarks",
+        tags=["Sessions"],
+        responses={404: {"model": ErrorResponse}},
+    )
+    async def list_session_bookmarks(
+        request: Request,
+        response: Response,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> dict[str, Any]:
+        """The reader's bookmarks in one session, newest first.
+
+        ```
+        curl -H "Authorization: Bearer $TOKEN" \\
+          "$FORGE/api/v1/forge/sessions/$SESSION/bookmarks"
+        ```
+        """
+        principal, _ = await readable_session(request, response, session_id)
+        items = await bookmarks.list_for_session(session_id, principal.user_id)
+        return {
+            "session_id": str(session_id),
+            "items": [item.model_dump(mode="json") for item in items],
+        }
+
+    @router.get("/bookmarks", response_model=SessionBookmarkPage, tags=["Sessions"])
+    async def list_bookmarks(
+        request: Request,
+        response: Response,
+        before: str | None = Query(
+            None, description="Return bookmarks older than this position (from next_before)"
+        ),
+        limit: int | None = Query(
+            None,
+            ge=1,
+            lt=BIGINT_MAX,
+            description="Page size; omitted returns every remaining bookmark",
+        ),
+    ) -> SessionBookmarkPage:
+        """The reader's bookmarks across this Forge's sessions, newest first.
+
+        Only sessions the reader may read now are listed. Each row carries the
+        session's name, persona (``agent_name``) and project. The Niuu host's
+        ``GET /bookmarks?all_instances=true`` merges every Forge's list.
+
+        ```
+        curl -H "Authorization: Bearer $TOKEN" "$FORGE/api/v1/forge/bookmarks?limit=50"
+        ```
+        """
+        principal = await identified(request, response)
+        try:
+            position = BookmarkCursor.parse(before) if before is not None else None
+        except BookmarkCursorError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        async def readable(session_ids: set[UUID]) -> set[UUID]:
+            sessions = await forge.get_many_sessions(list(session_ids))
+            allowed: set[UUID] = set()
+            for session_id, session in sessions.items():
+                try:
+                    await forge.ensure_access(session, principal, "read")
+                except SessionAccessDeniedError:
+                    continue
+                allowed.add(session_id)
+            return allowed
+
+        return await bookmarks.list_for_user(
+            principal.user_id, before=position, limit=limit, readable=readable
+        )
+
+
 def create_router(
     session_service: SessionService,
     stats_service: StatsService | None = None,
@@ -2872,6 +3311,8 @@ def create_router(
     runtime_build: dict | None = None,
     session_status_host: str | None = None,
     runtime_health_timeout: float = 3.0,
+    session_file_connect_timeout: float = 10.0,
+    session_file_read_timeout: float = 60.0,
     history_max_turns: int = 15,
     history_max_bytes: int = 256 * 1024,
     session_participant_service: SessionParticipantService,
@@ -2880,6 +3321,13 @@ def create_router(
     persona_playability: PersonaPlayabilityPort | None = None,
     mcp_reconnect_factory: Callable[..., SessionMcpReconnectService] | None = None,
     mcp_broker_timeout: float = 600.0,
+    session_icon_processor: SessionIconProcessor | None = None,
+    bookmark_service: SessionBookmarkService | None = None,
+    bookmark_dev_reader_allowed: bool = False,
+    message_deliveries: MessageDeliveryRepository | None = None,
+    brokers_claim_messages: bool = False,
+    message_broker_wait_seconds: float = 8.0,
+    message_log: MessageLog | None = None,
 ) -> APIRouter:
     """Create FastAPI router with session, stats, token, repo, and SSE endpoints.
 
@@ -2888,6 +3336,10 @@ def create_router(
     so a client reading the node directly can tell whose they are.
     """
     router = APIRouter(prefix=prefix)
+    if session_icon_processor is None:
+        from volundr.adapters.outbound.pillow_session_icons import PillowSessionIconProcessor
+
+        session_icon_processor = PillowSessionIconProcessor()
     if preview_cache is None:
         preview_cache = PreviewCache(preview_cache_dir, max_edge=preview_default_edge)
     if not preview_min_edge <= preview_cache.max_edge <= preview_edge_limit:
@@ -3166,6 +3618,11 @@ def create_router(
                 # POST /devices takes voip (PushKit) tokens, which this node rings with
                 # a resident's call.request (POST /push/call).
                 "push_voip": PushTokenKind.VOIP in getattr(device_repository, "token_kinds", ()),
+                # LEX-2110: POST /sessions/{id}/files/resolve (alias: present_by_path)
+                "resolve_path": True,
+                "present_by_path": True,
+                # LEX-3033: POST /sessions/{id}/open-url/{request_id}/result
+                "open_url": True,
             },
             "notifications_enabled": notifications,
             "projects_enabled": project_service is not None,
@@ -3179,6 +3636,8 @@ def create_router(
             "attachments_index": True,
             # PUT /sessions/{id}/description + short_description/description on records.
             "session_descriptions": True,
+            # PUT/DELETE/GET /sessions/{id}/icon + icon_etag on session records.
+            "session_icons": True,
         }
 
     @router.get("/repos/branches", response_model=list[str], tags=["Repositories"])
@@ -3324,7 +3783,7 @@ def create_router(
         fields: Literal["full", "summary"] = Query(
             default="full",
             description="'summary' returns {id, name, status, activity_state, "
-            "short_description, project, last_activity_at, unread, node} per session, "
+            "short_description, icon_etag, project, last_activity_at, unread, node} per session, "
             "newest activity first.",
         ),
         changed_since: int | None = Query(
@@ -3740,7 +4199,12 @@ def create_router(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
         except HostedUnitNotFoundError as e:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-        except (RepoValidationError, PersonaNotPlayableError, LaunchSpecNotFoundError) as e:
+        except (
+            RepoValidationError,
+            PersonaNotPlayableError,
+            LaunchSpecNotFoundError,
+            InvalidLaunchSpecError,
+        ) as e:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(e),
@@ -4115,6 +4579,162 @@ def create_router(
             )
         return await _session_response(session)
 
+    async def _read_icon_body(request: Request) -> bytes:
+        """The request body, refused with 413 as soon as it passes the icon limit."""
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > ICON_MAX_INPUT_BYTES:
+            raise HTTPException(
+                status.HTTP_413_CONTENT_TOO_LARGE,
+                f"icon exceeds {ICON_MAX_INPUT_BYTES} bytes (2 MiB); send a smaller image",
+            )
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > ICON_MAX_INPUT_BYTES:
+                raise HTTPException(
+                    status.HTTP_413_CONTENT_TOO_LARGE,
+                    f"icon exceeds {ICON_MAX_INPUT_BYTES} bytes (2 MiB); send a smaller image",
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    async def _authorized_for_icon(request: Request, session_id: UUID):
+        """Check the write before the body is read and decoded (same rule as descriptions)."""
+        principal = await _optional_principal(request)
+        session = await forge.get_session(session_id)
+        if session is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+        try:
+            await forge.ensure_access(session, principal, "update")
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to session {session_id}",
+            )
+        return principal
+
+    async def _store_icon(session_id: UUID, icon, principal) -> Session:
+        try:
+            return await forge.set_icon(session_id, icon, principal=principal)
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to session {session_id}",
+            )
+        except SessionNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+
+    @router.put(
+        "/sessions/{session_id}/icon",
+        dependencies=[Depends(require_scope(FORGE_NOTIFY_SCOPE))],
+        response_model=SessionIconResponse,
+        responses={
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+        tags=["Sessions"],
+    )
+    async def set_session_icon(
+        request: Request,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> SessionIconResponse:
+        """Set or replace the session's icon (body: a square PNG, JPEG or HEIC image).
+
+        64 to 2048 px on a side and at most 2 MiB; Forge re-encodes it to a 512x512 PNG
+        with no metadata. Open to operators and to the session's own token. A change
+        reaches clients as ``session_updated`` (``icon_etag``) on the fleet stream.
+        """
+        _require_bound_workload_session(request, session_id)
+        principal = await _authorized_for_icon(request, session_id)
+        data = await _read_icon_body(request)
+        try:
+            icon = await asyncio.to_thread(session_icon_processor.process, data)
+        except SessionIconError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        session = await _store_icon(session_id, icon, principal)
+        logger.info("session icon set: session=%s etag=%s", session_id, session.icon_etag)
+        return SessionIconResponse(icon_etag=icon.etag, size=ICON_SIZE)
+
+    @router.delete(
+        "/sessions/{session_id}/icon",
+        dependencies=[Depends(require_scope(FORGE_NOTIFY_SCOPE))],
+        status_code=status.HTTP_204_NO_CONTENT,
+        responses={403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+        tags=["Sessions"],
+    )
+    async def clear_session_icon(
+        request: Request,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> Response:
+        """Remove the session's icon. Clearing a session that has none is a no-op."""
+        _require_bound_workload_session(request, session_id)
+        principal = await _authorized_for_icon(request, session_id)
+        await _store_icon(session_id, None, principal)
+        logger.info("session icon cleared: session=%s", session_id)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @router.get(
+        "/sessions/{session_id}/icon",
+        dependencies=[Depends(require_scope(FORGE_SESSION_READ_SCOPE))],
+        response_class=Response,
+        responses={
+            200: {"content": {ICON_MEDIA_TYPE: {}}},
+            304: {"description": "The If-None-Match ETag is current"},
+            404: {"model": ErrorResponse},
+        },
+        tags=["Sessions"],
+    )
+    async def get_session_icon(
+        request: Request,
+        session_id: UUID = Path(description="Unique session identifier"),
+        size: int = Query(
+            default=ICON_SIZE,
+            description="Side in pixels: " + ", ".join(str(side) for side in ICON_SIZES),
+        ),
+    ) -> Response:
+        """The session's icon as a square PNG; 404 when it has none."""
+        if size not in ICON_SIZES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="size must be one of " + ", ".join(str(side) for side in ICON_SIZES),
+            )
+        principal = await _optional_principal(request)
+        try:
+            stored = await forge.get_icon(session_id, size, principal=principal)
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to session {session_id}",
+            )
+        except SessionNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+        if stored is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session {session_id} has no icon",
+            )
+        etag, png = stored
+        headers = {
+            "ETag": icon_etag_header(etag),
+            "Cache-Control": ICON_CACHE_CONTROL,
+            "X-Content-Type-Options": "nosniff",
+        }
+        if if_none_match_hits(request.headers.get("if-none-match"), etag):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+        return Response(content=png, media_type=ICON_MEDIA_TYPE, headers=headers)
+
     def _forge_mcp_grants_response(session_id: UUID, view) -> ForgeMcpGrantsResponse:
         return ForgeMcpGrantsResponse(
             session_id=session_id,
@@ -4126,6 +4746,13 @@ def create_router(
         )
 
     async def _forge_mcp_grants_call(request: Request, session_id: UUID, call):
+        if presents_scoped_credential(request.scope):
+            # Checked on the presented bearers, in every carrier: an allow-all
+            # identity adapter discards their claims, so the principal cannot tell.
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="A scoped credential cannot read or change Forge MCP grants",
+            )
         principal = await _optional_principal(request)
         try:
             _, view = await call(principal)
@@ -4185,6 +4812,71 @@ def create_router(
                 session_id, data.grants, principal=principal
             ),
         )
+
+    @router.post(
+        "/sessions/{session_id}/forge-session-credential",
+        response_model=ForgeSessionCredentialResponse,
+        responses={
+            204: {"description": "No credential of its own: the broker runs on the node's."},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+        },
+        tags=["Sessions"],
+        include_in_schema=False,
+    )
+    async def issue_session_forge_credential(
+        request: Request,
+        data: ForgeSessionCredentialRequest,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> Response:
+        """The session's scoped credential for its current launch (VM session brokers).
+
+        A VM guest's launch wrapper calls this over the node's Forge callback link
+        and hands the token to Skuld in its process environment only, so the token
+        never passes through the runtime's audited commands or persisted bootstrap.
+        Operator credentials only: a session or other scoped credential gets 403,
+        in every identity mode (checked on the presented bearer itself, since an
+        allow-all identity adapter discards its claims). A request for any launch
+        but the session's current one gets 409 and no credential.
+        """
+        if presents_scoped_credential(request.scope):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="A scoped credential cannot fetch a session credential",
+            )
+        principal = await _optional_principal(request)
+        try:
+            issued = await forge.issue_forge_session_credential(
+                session_id,
+                principal=principal,
+                launch_id=data.launch_id,
+                broker_accepts_token=data.broker_accepts_token,
+            )
+        except ForgeSessionCredentialRefusedError as e:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+        except SessionAccessDeniedError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to session {session_id}",
+            )
+        except SessionNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+        except ForgeSessionCredentialUnavailableError as e:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+        headers = {"Cache-Control": "no-store"}
+        if issued is None:
+            return Response(status_code=status.HTTP_204_NO_CONTENT, headers=headers)
+        body = ForgeSessionCredentialResponse(
+            token=issued.token,
+            grants=sorted(issued.grants),
+            launch_id=issued.launch_id,
+            expires_at=issued.expires_at,
+        )
+        return JSONResponse(content=body.model_dump(mode="json"), headers=headers)
 
     @router.delete(
         "/sessions/{session_id}",
@@ -4278,6 +4970,12 @@ def create_router(
             return await _session_response(session)
         except ForgeMcpGrantEscalationError as e:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+        except InvalidLaunchSpecError as e:
+            # A launch shape this Forge cannot give (voiceRunner on a backend that
+            # drops its restrictions, or as the registry launch_spec), as on create.
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e)
+            ) from e
         except SessionAccessDeniedError:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -5070,13 +5768,32 @@ def create_router(
                 detail=str(e) or "Session archive service not available",
             ) from None
 
-    async def _proxy_session_api(
-        request: Request,
-        session_id: UUID,
-        *path_segments: str,
-        timeout: float = 30.0,
-        extra_headers: dict[str, str] | None = None,
-    ) -> httpx.Response:
+    async def _caller_room_role(
+        request: Request, session_id: UUID, *, session: Session | None = None
+    ) -> str:
+        """The caller's room role on *session_id* (the session proxy's own resolution).
+
+        403 when the caller has none: no room role means no access to the session."""
+        if session is None:
+            session = await forge.get_session(session_id)
+        if session is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"Session not found: {session_id}")
+        principal = await _optional_principal(request)
+        role = await session_participant_service.effective_room_role(session, principal)
+        if role is None:
+            raise HTTPException(403, f"Access denied to session {session_id}")
+        return role
+
+    #: Streamed downloads and uploads (LEX-3349): a connect limit and a limit on the
+    #: gap between chunks, never on the whole transfer.
+    session_file_timeout = stream_timeout(
+        connect_seconds=session_file_connect_timeout, read_seconds=session_file_read_timeout
+    )
+
+    async def _session_api_target(
+        session_id: UUID, path_segments: tuple[str, ...]
+    ) -> tuple[str, dict[str, str]]:
+        """The URL and routing headers that reach the broker's ``/api/<path>``."""
         try:
             live_session, base_url = await forge.get_session_proxy_target(session_id)
             proxy_url, routing_headers = await _broker_request(
@@ -5092,12 +5809,111 @@ def create_router(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Session {session_id} has no active endpoint",
             ) from None
+        return proxy_url, routing_headers
 
+    def _session_api_headers(request: Request, room_role: str | None) -> dict[str, str]:
         headers: dict[str, str] = {}
         for name in ("authorization", "content-type", "accept"):
             value = request.headers.get(name)
             if value:
                 headers[name] = value
+        if room_role is not None:
+            headers[ROOM_ROLE_HEADER] = room_role
+        return headers
+
+    def _session_api_refusal(
+        session_id: UUID,
+        response: httpx.Response,
+        path_segments: tuple[str, ...],
+        forward_statuses: frozenset[int],
+    ) -> HTTPException:
+        """A broker's error answer as the caller sees it: forwarded, or 502."""
+        if response.status_code in forward_statuses:
+            return HTTPException(
+                status_code=response.status_code,
+                detail=_broker_error_detail(response),
+            )
+        logger.warning(
+            "Session API proxy failed for session %s path=%s status=%d",
+            _sanitize_log(session_id),
+            _sanitize_log("/".join(path_segments)),
+            response.status_code,
+        )
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to fetch session API: {response.status_code}",
+        )
+
+    def _session_pod_unreachable(
+        session_id: UUID, path_segments: tuple[str, ...], error: httpx.RequestError
+    ) -> HTTPException:
+        logger.warning(
+            "Session API proxy connection failed for session %s path=%s: %s",
+            _sanitize_log(session_id),
+            _sanitize_log("/".join(path_segments)),
+            _sanitize_log(error),
+        )
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not connect to session pod: {error}",
+        )
+
+    async def _stream_session_api(
+        request: Request,
+        session_id: UUID,
+        *path_segments: str,
+        forward_statuses: frozenset[int] = frozenset(),
+        room_role: str | None = None,
+    ) -> tuple[httpx.Response, httpx.AsyncClient]:
+        """GET the broker's ``/api/<path>`` as a stream (LEX-3349).
+
+        Returns the open 2xx response and its client, for :class:`UpstreamStreamResponse`
+        to relay and close. An error answer maps exactly as in ``_proxy_session_api``;
+        both are closed before it is raised."""
+        proxy_url, routing_headers = await _session_api_target(session_id, path_segments)
+        headers = {
+            **_session_api_headers(request, room_role),
+            **IDENTITY_ENCODING,
+            **routing_headers,
+        }
+        client = httpx.AsyncClient(timeout=session_file_timeout, follow_redirects=True)
+        try:
+            upstream = await open_stream(
+                client,
+                "GET",
+                proxy_url,
+                params=list(request.query_params.multi_items()),
+                headers=headers,
+            )
+        except httpx.RequestError as e:
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
+        if upstream.is_success:
+            return upstream, client
+        try:
+            await read_and_close(upstream, client)
+        except httpx.RequestError as e:
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
+        raise _session_api_refusal(session_id, upstream, path_segments, forward_statuses) from None
+
+    async def _proxy_session_api(
+        request: Request,
+        session_id: UUID,
+        *path_segments: str,
+        timeout: float | httpx.Timeout = 30.0,
+        forward_statuses: frozenset[int] = frozenset(),
+        passthrough_statuses: frozenset[int] = frozenset(),
+        room_role: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        """Call the session broker's ``/api/<path>``; an error answer becomes 502, except
+        the statuses in *forward_statuses*, which reach the caller with the broker's detail,
+        and those in *passthrough_statuses*, whose response is returned for the caller to
+        relay whole (a structured error body).
+
+        *room_role* is the caller's resolved room role, stamped for the broker's own role
+        gate: Forge dials the broker on loopback, where a missing header reads as owner."""
+        proxy_url, routing_headers = await _session_api_target(session_id, path_segments)
+        headers = _session_api_headers(request, room_role)
         headers.update(extra_headers or {})
         body = await request.body()
         try:
@@ -5113,27 +5929,13 @@ def create_router(
                 response.raise_for_status()
                 return response
         except httpx.HTTPStatusError as e:
-            logger.warning(
-                "Session API proxy failed for session %s path=%s status=%d",
-                _sanitize_log(session_id),
-                _sanitize_log("/".join(path_segments)),
-                e.response.status_code,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to fetch session API: {e.response.status_code}",
+            if e.response.status_code in passthrough_statuses:
+                return e.response
+            raise _session_api_refusal(
+                session_id, e.response, path_segments, forward_statuses
             ) from None
         except httpx.RequestError as e:
-            logger.warning(
-                "Session API proxy connection failed for session %s path=%s: %s",
-                _sanitize_log(session_id),
-                _sanitize_log("/".join(path_segments)),
-                _sanitize_log(e),
-            )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Could not connect to session pod: {e}",
-            ) from None
+            raise _session_pod_unreachable(session_id, path_segments, e) from None
 
     @router.get("/sessions/{session_id}/files", tags=["Sessions"])
     async def list_session_files(
@@ -5151,16 +5953,20 @@ def create_router(
         request: Request,
         session_id: UUID = Path(description="Unique session identifier"),
     ) -> Response:
-        """Download a file from a live session through the owning Skuld broker."""
+        """Download a file from a live session through the owning Skuld broker.
+
+        Streamed as it arrives (LEX-3349): no total time limit, no copy in memory."""
         await authorize_session(request, session_service, session_id, "read")
-        response = await _proxy_session_api(request, session_id, "files", "download")
-        headers = {}
-        disposition = response.headers.get("content-disposition")
+        upstream, client = await _stream_session_api(request, session_id, "files", "download")
+        headers = body_headers(upstream.headers)
+        disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
-            media_type=response.headers.get("content-type", "application/octet-stream"),
+        return await relay_stream(
+            upstream,
+            client,
+            label=f"download of session {_sanitize_log(session_id)}",
+            media_type=upstream.headers.get("content-type", "application/octet-stream"),
             headers=headers,
         )
 
@@ -5196,21 +6002,125 @@ def create_router(
                         **presented_file_safety_headers(record.mime),
                     },
                 )
-        response = await _proxy_session_api(request, session_id, *PRESENTED_FILE_ROUTE, file_id)
+        # The live broker serves present-file copies to any room member and resolved
+        # links (LEX-2110) to the owner only: it judges by the role Forge resolves here.
+        room_role = await _caller_room_role(request, session_id)
+        # Streamed as it arrives (LEX-3349): a session on a slow link sends a large file
+        # for minutes, and the caller gets the bytes as they come.
+        upstream, client = await _stream_session_api(
+            request,
+            session_id,
+            *PRESENTED_FILE_ROUTE,
+            file_id,
+            forward_statuses=PRESENTED_FILE_FORWARD_STATUSES,
+            room_role=room_role,
+        )
         # The live broker's staged copy is just as agent-supplied: the same safety policy.
-        media_type = response.headers.get("content-type", "application/octet-stream")
+        media_type = upstream.headers.get("content-type", "application/octet-stream")
         headers = {
+            **body_headers(upstream.headers),
             "cache-control": PRESENTED_FILE_LIVE_CACHE,
             **presented_file_safety_headers(media_type),
         }
-        disposition = response.headers.get("content-disposition")
+        disposition = upstream.headers.get("content-disposition")
         if disposition:
             headers["content-disposition"] = disposition
-        return Response(
-            content=response.content,
+        return await relay_stream(
+            upstream,
+            client,
+            label=f"presented file {_sanitize_log(file_id)} of session {_sanitize_log(session_id)}",
             media_type=media_type,
             headers=headers,
         )
+
+    @router.post("/sessions/{session_id}/files/resolve", tags=["Sessions"])
+    async def resolve_session_file_link(
+        request: Request,
+        session_id: UUID = Path(description="Unique session identifier"),
+    ) -> dict:
+        """Resolve a host path the session wrote (LEX-2110) on the session's own host.
+
+        Body ``{"path": "<as written>"}``. The answer's ``file_id`` opens through
+        ``GET /sessions/{id}/files/presented/{file_id}``; the broker's 403, 404, 413 and
+        422 answers reach the caller unchanged. A broker that predates the route answers
+        501, never a 404 that would read as "no such file".
+        """
+        session = await forge.get_session(session_id)
+        if session is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"Session not found: {session_id}")
+        principal = await _optional_principal(request)
+        try:
+            # A link reads the owner's host: the same authority as changing the session.
+            await forge.ensure_access(session, principal, "update")
+        except SessionAccessDeniedError as exc:
+            raise HTTPException(403, f"Access denied to session {session_id}") from exc
+        room_role = await _caller_room_role(request, session_id, session=session)
+        try:
+            response = await _proxy_session_api(
+                request,
+                session_id,
+                *SESSION_LINK_RESOLVE_ROUTE,
+                forward_statuses=SESSION_LINK_RESOLVE_STATUSES,
+                room_role=room_role,
+            )
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND and exc.detail == ROUTE_NOT_FOUND:
+                raise HTTPException(
+                    status.HTTP_501_NOT_IMPLEMENTED,
+                    RESOLVE_PATH_UNSUPPORTED_DETAIL,
+                    headers={"x-forge-error-code": RESOLVE_PATH_UNSUPPORTED_CODE},
+                ) from None
+            raise
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(502, "session broker answered files/resolve with no record")
+        return payload
+
+    @router.post("/sessions/{session_id}/open-url/{request_id}/result", tags=["Sessions"])
+    async def post_open_url_result(
+        request: Request,
+        session_id: UUID = Path(description="Unique session identifier"),
+        request_id: str = Path(
+            pattern=OPEN_URL_REQUEST_ID_PATTERN, description="open-url request id (ou_…)"
+        ),
+    ) -> Response:
+        """Record what the user's device did with a session's open-url card (LEX-3033).
+
+        Body ``{"outcome": "opened"|"declined", "device": "iphone"|"mac"|"ipad",
+        "device_name"?: str}``. The first result wins (200 with the request's state);
+        a later one answers 409 and an expired request 410, both with the state the
+        request kept, so the app can show "Opened on <device>". Unknown id 404, a bad
+        body 400 with a ``code``.
+        """
+        session = await forge.get_session(session_id)
+        if session is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"Session not found: {session_id}")
+        principal = await _optional_principal(request)
+        try:
+            # Acting on the session's card: the same authority as changing the session.
+            await forge.ensure_access(session, principal, "update")
+        except SessionAccessDeniedError as exc:
+            raise HTTPException(403, f"Access denied to session {session_id}") from exc
+        room_role = await _caller_room_role(request, session_id, session=session)
+        try:
+            response = await _proxy_session_api(
+                request,
+                session_id,
+                *OPEN_URL_ROUTE,
+                request_id,
+                "result",
+                forward_statuses=OPEN_URL_FORWARD_STATUSES,
+                passthrough_statuses=OPEN_URL_PASSTHROUGH_STATUSES,
+                room_role=room_role,
+            )
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND and exc.detail == ROUTE_NOT_FOUND:
+                raise HTTPException(
+                    status.HTTP_501_NOT_IMPLEMENTED,
+                    OPEN_URL_UNSUPPORTED_DETAIL,
+                ) from None
+            raise
+        return JSONResponse(response.json(), status_code=response.status_code)
 
     @router.post("/sessions/{session_id}/files/upload", tags=["Sessions"])
     async def upload_session_files(
@@ -5219,7 +6129,9 @@ def create_router(
     ) -> dict:
         """Upload one or more files to a live session through the owning Skuld broker."""
         await authorize_session(request, session_service, session_id, "update")
-        response = await _proxy_session_api(request, session_id, "files", "upload")
+        response = await _proxy_session_api(
+            request, session_id, "files", "upload", timeout=session_file_timeout
+        )
         payload = response.json()
         return payload if isinstance(payload, dict) else {"entries": []}
 
@@ -5230,7 +6142,9 @@ def create_router(
     ) -> dict:
         """Write a file body to a live session through the owning Skuld broker."""
         await authorize_session(request, session_service, session_id, "update")
-        response = await _proxy_session_api(request, session_id, "files", "upload")
+        response = await _proxy_session_api(
+            request, session_id, "files", "upload", timeout=session_file_timeout
+        )
         payload = response.json()
         return payload if isinstance(payload, dict) else {}
 
@@ -5339,12 +6253,16 @@ def create_router(
 
         INV-7 delivery contract: the response distinguishes delivered from
         not-delivered. 200 ``status=delivered`` means the transport accepted the
-        message; 202 ``status=pending`` means the broker accepted it and its bounded
+        message; 202 ``status=pending`` means the broker recorded it and its bounded
         retry is still driving delivery (NOT a confirmed send); a terminal transport
-        rejection raises 502; an unreachable pod raises 409. While the agent waits on a
-        native control (a terminal permission menu or question) nothing is typed and the
-        answer is 409 ``detail.code=native_control_pending`` naming the card
-        (``control_request_id``). ``unconfirmed`` is never returned as success.
+        rejection raises 502. A message no broker recorded is 409 "not delivered", with
+        ``x-forge-error-code`` ``session_starting`` (after waiting for the broker),
+        ``session_stopping``, ``session_unreachable`` or ``message_not_taken``: it is never
+        delivered later, and the same ``request_id`` may be sent again. 503
+        ``message_unconfirmed``: a broker that keeps no delivery record gave no sign.
+        While the agent waits on a native control (a terminal permission menu or question)
+        nothing is typed and the answer is 409 ``detail.code=native_control_pending``
+        naming the card (``control_request_id``). ``unconfirmed`` is never returned as success.
         """
         content = body.get("content", "")
         if not isinstance(content, str) or not content.strip():
@@ -5361,11 +6279,44 @@ def create_router(
             raise HTTPException(status_code=400, detail="Invalid request_id")
 
         principal = await extract_principal(request)
-        session = await _message_target(session_id, principal)
-        frame = await _message_frame(
-            principal, session, content, req_id, body, vouched=vouched_session(request)
+        by_session = principal.token_use == FORGE_SESSION_TOKEN_USE
+        peer_frame: PeerFrame | None = None
+        unnamed = sender_for_request_id(req_id)
+        if by_session:
+            unnamed = session_sender(session_id=principal.bound_session_id, name="", host="")
+        elif "peer" in body:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="peer is for a session credential relaying a room message",
+            )
+        vouched = vouched_session(request)
+        try:
+            named = await _looked_up(
+                MessageEntry(
+                    session_id, unnamed, "credential" if by_session else "inferred", req_id
+                ),
+                _speaking_session(principal, body, vouched=vouched)
+                if by_session
+                else _named_sender(request, principal, body.get("sender")),
+            )
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_403_FORBIDDEN:
+                await _log_refusal(session_id, unnamed, "credential", req_id, exc.status_code)
+            raise
+        if by_session:
+            peer_frame = _peer_frame(named, content, req_id, body)
+            named = _address_sender(named, gateway_node=request.headers.get(SENDER_NODE_HEADER, ""))
+        proof: SenderProof = "named" if named is not None else "inferred"
+        return await _deliver_session_message(
+            request,
+            principal,
+            session_id,
+            content=content,
+            req_id=req_id,
+            sender=named or sender_for_request_id(req_id),
+            sender_proof="credential" if by_session else proof,
+            peer_frame=peer_frame,
         )
-        return await _deliver_session_frame(request, session_id, session, req_id, frame)
 
     @router.post(
         "/notifications/{notification_id}/answer",
@@ -5489,6 +6440,7 @@ def create_router(
                 content=record.answer.content,
                 req_id=body.request_id,
                 sender=user_sender(),
+                sender_proof="answer",
             )
         except HTTPException as exc:
             # Recorded but not delivered: the same request_id delivers it again.
@@ -5500,11 +6452,18 @@ def create_router(
                 exc.detail,
                 body.request_id,
             )
+            # Either way the broker may have it; the detail says how to go on.
+            unconfirmed = (exc.headers or {}).get("x-forge-error-code") in (
+                MESSAGE_UNCONFIRMED_CODE,
+                MESSAGE_CLAIM_UNAVAILABLE_CODE,
+            )
             raise HTTPException(
                 status_code=exc.status_code,
                 detail={
-                    "code": "answer_not_delivered",
-                    "message": (
+                    "code": "answer_unconfirmed" if unconfirmed else "answer_not_delivered",
+                    "message": f"The answer is recorded. {exc.detail}"
+                    if unconfirmed
+                    else (
                         f"The answer is recorded but not delivered ({exc.detail}); "
                         "retry with the same request_id"
                     ),
@@ -5559,41 +6518,6 @@ def create_router(
         except SenderError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    async def _deliver_session_message(
-        request: Request,
-        principal: Principal,
-        session_id: UUID,
-        *,
-        content: str,
-        req_id: str,
-        sender: dict[str, Any],
-    ) -> Response:
-        """Deliver ``content`` to a session the caller owns as ``sender``'s user turn (LEX-1910)."""
-        session = await _message_target(session_id, principal)
-        frame = _sender_frame(content, req_id, sender)
-        return await _deliver_session_frame(request, session_id, session, req_id, frame)
-
-    async def _message_target(session_id: UUID, principal: Principal) -> Session:
-        """The live session a message is for, once the caller is known to own it."""
-        try:
-            session, _ = await forge.get_session_proxy_target(session_id)
-        except LookupError:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Session not found: {session_id}",
-            )
-        except ValueError:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Session {session_id} has no active endpoint",
-            )
-        if session.owner_id and session.owner_id != principal.user_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not authorized to message this session: it belongs to another owner",
-            )
-        return session
-
     def _session_address(session: Session) -> PeerAddress:
         return PeerAddress(
             kind=PeerKind.SESSION,
@@ -5602,42 +6526,24 @@ def create_router(
             node=session_status_host or "",
         )
 
-    async def _message_frame(
-        principal: Principal,
-        session: Session,
-        content: str,
-        req_id: str,
-        body: dict,
-        *,
-        vouched: VouchedSession | None = None,
-    ) -> dict[str, Any]:
-        """The WebSocket frame for a message: an envelope from a session, a user turn otherwise.
+    def _address_sender(address: PeerAddress, *, gateway_node: str = "") -> dict[str, Any]:
+        """A session's address as the sender a message's answer and its log entry name.
 
-        A session caller's envelope is stamped here from its verified credential and the
-        live session row; the sender is never read from the body. Anyone else sends a user
-        turn labelled with its sender (LEX-1910): the body's ``sender`` (``user``,
-        ``voice_call``, ``automation``, ``unknown`` or an object), else the user for a
-        request id a Lexi client mints and an unknown sender for any other. For a
-        session on another Forge (``vouched``) the sender is what that Forge signed.
+        ``gateway_node`` is the node the Guild gateway names, for a Forge with no host
+        name of its own; the envelope the recipient reads never carries it.
         """
-        if principal.token_use != FORGE_SESSION_TOKEN_USE:
-            if "peer" in body:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="peer is for a session credential relaying a room message",
-                )
-            claimed = body.get("sender")
-            try:
-                sender = (
-                    sender_for_request_id(req_id)
-                    if claimed is None
-                    else parse_claimed_sender(claimed)
-                )
-            except SenderError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-                ) from exc
-            return _sender_frame(content, req_id, sender)
+        return session_sender(
+            session_id=address.id, name=address.name, host=address.node or gateway_node
+        )
+
+    async def _speaking_session(
+        principal: Principal, body: dict, *, vouched: VouchedSession | None
+    ) -> PeerAddress:
+        """The session behind a session credential, from the credential and its live row.
+
+        The sender is never read from the body, and a body that names one is refused. For
+        a session on another Forge (``vouched``) the sender is what that Forge signed.
+        """
         forged = sorted(STAMPED_BODY_KEYS & body.keys())
         if forged:
             raise HTTPException(
@@ -5653,20 +6559,28 @@ def create_router(
                 detail="A session credential names the session it is bound to",
             )
         if vouched is not None:
-            caller_address = PeerAddress(
+            return PeerAddress(
                 kind=PeerKind.SESSION,
                 id=vouched.claim.session_id,
                 name=vouched.claim.session_name,
                 node=vouched.forge_name,
             )
-        else:
-            caller = await forge.get_session(UUID(principal.bound_session_id))
-            if caller is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Calling session not found: {principal.bound_session_id}",
-                )
-            caller_address = _session_address(caller)
+        caller = await forge.get_session(UUID(principal.bound_session_id))
+        if caller is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Sending session not found: {principal.bound_session_id}",
+            )
+        return _session_address(caller)
+
+    def _peer_frame(
+        speaker: PeerAddress, content: str, req_id: str, body: dict[str, Any]
+    ) -> PeerFrame:
+        """The peer envelope a session's message travels in, once its recipient is known.
+
+        ``body`` may add ``in_reply_to``, ``urgent`` and ``peer`` (a room message the
+        session relays, whose speech it only quotes).
+        """
         in_reply_to = body.get("in_reply_to") or ""
         urgent = body.get("urgent", False)
         if not isinstance(in_reply_to, str) or not isinstance(urgent, bool):
@@ -5674,62 +6588,43 @@ def create_router(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="in_reply_to must be a string and urgent true or false",
             )
-        recipient = _session_address(session)
-        try:
-            if "peer" in body:
-                message = build_relayed_message(
-                    relayed_by=caller_address,
-                    recipient=recipient,
-                    speech=RelayedSpeech.from_body(body["peer"]),
-                    content=content,
-                    request_id=req_id,
-                    in_reply_to=in_reply_to,
-                    urgent=urgent,
-                )
-            else:
-                message = build_session_message(
-                    sender=caller_address,
-                    recipient=recipient,
-                    content=content,
-                    request_id=req_id,
-                    in_reply_to=in_reply_to,
-                    urgent=urgent,
-                )
-        except PeerMessageError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        return {"type": PEER_MESSAGE_FRAME, "envelope": message.to_wire(), "request_id": req_id}
+        speech = body.get("peer")
 
-    async def _deliver_session_frame(
-        request: Request,
-        session_id: UUID,
-        session: Session,
-        req_id: str,
-        frame: dict[str, Any],
-    ) -> Response:
-        """Send ``frame`` to the session's broker and answer from its delivery ACK."""
-        # The sender the frame records (LEX-1910), echoed in the answer; a peer envelope
-        # carries its own.
-        sender = frame.get("sender")
+        def _frame(session: Session) -> dict[str, Any]:
+            recipient = _session_address(session)
+            try:
+                if speech is not None:
+                    message = build_relayed_message(
+                        relayed_by=speaker,
+                        recipient=recipient,
+                        speech=RelayedSpeech.from_body(speech),
+                        content=content,
+                        request_id=req_id,
+                        in_reply_to=in_reply_to,
+                        urgent=urgent,
+                    )
+                else:
+                    message = build_session_message(
+                        sender=speaker,
+                        recipient=recipient,
+                        content=content,
+                        request_id=req_id,
+                        in_reply_to=in_reply_to,
+                        urgent=urgent,
+                    )
+            except PeerMessageError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
+            return {"type": PEER_MESSAGE_FRAME, "envelope": message.to_wire(), "request_id": req_id}
+
+        return _frame
+
+    async def _message_socket(request: Request, session: Session) -> tuple[str, dict[str, object]]:
+        """The session's socket as the caller, asking for no history.
+
+        Raises ``ValueError`` when the pod manager cannot name the broker's target now."""
         import ssl
-
-        from websockets.asyncio.client import connect
-        from websockets.exceptions import InvalidStatus
-
-        async def _unreachable(error: object) -> NoReturn:
-            # The endpoint looked live (chat_endpoint set) but the broker socket
-            # is unreachable — the pod is gone. Reconcile the row so its stale
-            # RUNNING/endpoint self-heals, then fail deterministically (409) so
-            # the caller never reads this as a successful send (no false 'sent').
-            reconciled = await forge.reconcile_session(session_id)
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Session {session_id} is no longer reachable; "
-                    "reconciled to "
-                    f"{reconciled.status.value if reconciled else 'unknown'}. "
-                    f"Message not delivered: {error}"
-                ),
-            )
 
         # An instruction sender needs delivery ACKs, not the whole conversation.
         # Old proxies only forward history=recent, still avoiding full replay;
@@ -5739,7 +6634,10 @@ def create_router(
             ("history_protocol", "2"),
             ("history_delivery", "none"),
         )
-        connect_kwargs: dict[str, object] = {"open_timeout": 10}
+        connect_kwargs: dict[str, object] = {
+            "open_timeout": 10,
+            "close_timeout": SEND_MESSAGE_CLOSE_SECONDS,
+        }
         headers: dict[str, str] = {}
         # The caller's bearer rides in the Authorization header, as for the history
         # proxy: Envoy reads JWTs from that header (and only a `token` query
@@ -5750,14 +6648,11 @@ def create_router(
             headers["Authorization"] = auth
         # A sender on another Forge brings no bearer to present at a public chat endpoint:
         # reach the broker inside the cluster, as Forge's own background work does.
-        try:
-            target = await (
-                forge.get_server_broker_target(session)
-                if vouched_session(request) is not None
-                else forge.get_broker_target(session)
-            )
-        except ValueError as e:
-            await _unreachable(e)
+        target = await (
+            forge.get_server_broker_target(session)
+            if vouched_session(request) is not None
+            else forge.get_broker_target(session)
+        )
         if target is not None:
             # The chat endpoint of a VM or registered-host session is Forge's own public
             # /s/{id}/session route. Dialling it leaves through the ingress and re-enters
@@ -5789,70 +6684,236 @@ def create_router(
             )
         if headers:
             connect_kwargs["additional_headers"] = headers
+        return ws_url, connect_kwargs
 
-        # INV-7: correlate this message with the broker's delivery ACK so the response
-        # distinguishes DELIVERED from NOT-delivered — a 200 means the transport actually
-        # accepted the message, not merely the broker socket. The broker emits
-        # user_delivered / user_delivery_failed tagged with this request_id once the
-        # transport accepts (or, after bounded retry, terminally rejects) the message.
-        # If no ACK arrives within the grace, the broker has ACCEPTED the message and its
-        # retry loop is still driving delivery: we report 202 "pending" (NOT "sent"), so
-        # the caller never reads an undelivered message as success.
-        delivery: dict[str, Any] | None = None
-        dispatch_attempted = False
+    async def _log_refusal(
+        session_id: UUID,
+        sender: dict[str, Any],
+        sender_proof: SenderProof,
+        request_id: str,
+        status_code: int,
+    ) -> None:
+        """An entry without text for a message that was turned away before its delivery."""
+        if message_log is None:
+            return
+        entry = MessageEntry(session_id, sender, sender_proof, request_id)
+        await message_log.message(entry).answered(status_code)
+
+    async def _looked_up[T](entry: MessageEntry, lookup: Awaitable[T]) -> T:
+        """The first lookup for a message; when it breaks, that has an entry or a gap too.
+        A refusal is its caller's to log."""
+        if message_log is None:
+            return await lookup
+        logged = message_log.message(entry)
         try:
-            async with connect(ws_url, **connect_kwargs) as ws:
-                # Send immediately. Draining startup traffic *before* sending can
-                # delay or drop the first user turn for transports that emit
-                # welcome or capability events while still coming online.
-                dispatch_attempted = True
-                await ws.send(json.dumps(frame))
+            return await lookup
+        except HTTPException:
+            raise
+        except asyncio.CancelledError:
+            logged.cancelled()
+            raise
+        except Exception:
+            await logged.failed()
+            raise
 
-                # Hold the socket open until the broker ACKs delivery for THIS request_id,
-                # or a bounded grace elapses. Draining other frames meanwhile lets a
-                # just-restarted broker finish warming its transport on this very
-                # connection instead of racing a close (which silently drops the message).
-                async def _await_ack() -> dict[str, Any] | None:
-                    while True:
-                        raw = await ws.recv()
-                        try:
-                            frame = json.loads(raw)
-                        except (ValueError, TypeError):
-                            continue
-                        if (
-                            isinstance(frame, dict)
-                            and frame.get("request_id") == req_id
-                            and frame.get("type")
-                            in (
-                                "user_delivered",
-                                "user_delivery_failed",
-                                "user_delivery_pending",
-                                "error",
-                            )
-                        ):
-                            return frame
+    async def _deliver_session_message(
+        request: Request,
+        principal: Principal,
+        session_id: UUID,
+        *,
+        content: str,
+        req_id: str,
+        sender: dict[str, Any],
+        sender_proof: SenderProof,
+        peer_frame: PeerFrame | None = None,
+    ) -> Response:
+        """``_send_to_session``, with an entry in the message log when that is on.
 
-                with contextlib.suppress(Exception):
-                    delivery = await asyncio.wait_for(
-                        _await_ack(), timeout=SEND_MESSAGE_ACK_GRACE_SECONDS
-                    )
-        except Exception as e:
-            if dispatch_attempted:
-                # The send may have reached the broker before the socket failed.
-                # Preserve the identity so the caller can inspect/retry that same
-                # claim without executing a new instruction.
-                return JSONResponse(
-                    status_code=status.HTTP_202_ACCEPTED,
-                    content={
-                        "status": "pending",
-                        "delivery": "pending",
-                        "session_id": str(session_id),
-                        "request_id": req_id,
-                        **({"sender": sender} if sender is not None else {}),
-                        "message": "Delivery is unconfirmed; check this request before retrying.",
-                    },
+        ``peer_frame`` puts a session's message in its peer envelope; without it the
+        content is ``sender``'s user turn (LEX-1910)."""
+        logged = None
+        if message_log is not None:
+            text = content if keeps_text(sender) else None
+            logged = message_log.message(
+                MessageEntry(session_id, sender, sender_proof, req_id, body=text)
+            )
+        return await send_logged(
+            logged,
+            _send_to_session(
+                request,
+                principal,
+                session_id,
+                content=content,
+                req_id=req_id,
+                sender=sender,
+                logged=logged,
+                peer_frame=peer_frame,
+            ),
+        )
+
+    async def _send_to_session(
+        request: Request,
+        principal: Principal,
+        session_id: UUID,
+        *,
+        content: str,
+        req_id: str,
+        sender: dict[str, Any],
+        logged: LoggedMessage | None,
+        peer_frame: PeerFrame | None,
+    ) -> Response:
+        from websockets.asyncio.client import connect
+        from websockets.exceptions import InvalidStatus
+
+        frame = None if peer_frame is not None else _sender_frame(content, req_id, sender)
+        # A broker claims user turns only. It drops a repeated peer envelope by its
+        # message id instead, so there is no delivery record to read or refuse for one.
+        deliveries = message_deliveries if peer_frame is None else None
+        # The broker claims the text it is handed, a sender's header line included.
+        claimed_text = content if frame is None else frame["content"]
+        payload_hash = hashlib.sha256(claimed_text.encode("utf-8")).hexdigest()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + message_broker_wait_seconds
+
+        def _refusal(status_code: int, code: str, detail: str) -> HTTPException:
+            # The id is in the text: every relay on the way passes the detail on.
+            return HTTPException(
+                status_code=status_code,
+                detail=f"{detail} (request_id {req_id})",
+                headers={"x-forge-error-code": code},
+            )
+
+        def _conflict(exc: MessageDeliveryConflictError) -> HTTPException:
+            return _refusal(status.HTTP_409_CONFLICT, "request_id_conflict", str(exc))
+
+        async def _refused(reason: str) -> MessageDelivery | None:
+            """Take the ``request_id`` as failed; the record of a broker that was first."""
+            if deliveries is None or not claims:
+                return None  # a broker that claims nothing is not held by a refusal
+            try:
+                return await deliveries.refuse(session_id, req_id, payload_hash, reason)
+            except MessageDeliveryConflictError as exc:
+                raise _conflict(exc) from exc
+            except Exception as exc:
+                logger.exception("Could not record that a message was not delivered")
+                raise _refusal(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    MESSAGE_CLAIM_UNAVAILABLE_CODE,
+                    "Forge could not record the delivery outcome. Delivery is unconfirmed; "
+                    "retry with the same request_id.",
+                ) from exc
+
+        def _recorded(record: MessageDelivery) -> Response:
+            """The answer when a broker holds this ``request_id``: its record decides."""
+            if record.status == "failed":
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Session did not accept the message {req_id}: "
+                    f"{record.error or 'failed'}",
                 )
-            refused = e.response.status_code if isinstance(e, InvalidStatus) else None
+            return JSONResponse(
+                status_code=status.HTTP_200_OK
+                if record.status == "delivered"
+                else status.HTTP_202_ACCEPTED,
+                content={
+                    "status": record.status,
+                    "session_id": str(session_id),
+                    "request_id": req_id,
+                    "sender": sender,
+                    "delivery": record.status,
+                },
+            )
+
+        async def _not_delivered(code: str, reason: str) -> Response:
+            """Say "not delivered", after making sure that it stays true.
+
+            Forge takes the ``request_id`` as refused, so a broker that reads the message
+            later finds it taken. A broker that was first has the last word instead.
+            """
+            if not claims:
+                # Its broker is not held by a refusal, so this speaks of this attempt only.
+                raise _refusal(
+                    status.HTTP_409_CONFLICT, code, f"This attempt was not delivered: {reason}"
+                )
+            detail = f"Message not delivered: {reason}"
+            record = await _refused(detail)
+            if record is not None:
+                return _recorded(record)
+            logger.warning("Message %s to session %s not delivered (%s)", req_id, session_id, code)
+            raise _refusal(status.HTTP_409_CONFLICT, code, detail)
+
+        first = True
+        entered = logged is None
+        claims = False
+        while True:
+            # Read again on every pass: a session that was starting may be stopping now.
+            try:
+                session, _ = await forge.get_session_proxy_target(session_id)
+            except LookupError:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Session not found: {session_id}",
+                )
+            except ValueError as exc:
+                if logged is not None and first and isinstance(exc, NoActiveEndpointError):
+                    stopped = exc.session
+                    if stopped.owner_id in (None, "", principal.user_id):
+                        logged.describe(session_name=stopped.name, session_owner=stopped.owner_id)
+                        logged.refuse_with_text("no_active_endpoint")
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Session {session_id} has no active endpoint",
+                )
+            if session.owner_id and session.owner_id != principal.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=("Not authorized to message this session: it belongs to another owner"),
+                )
+            # Only a broker that claims before it dispatches is held by a refusal. A flock
+            # session's messages go to its room, which claims nothing.
+            claims = (
+                brokers_claim_messages and peer_frame is None and session.workload_type == "session"
+            )
+            if peer_frame is not None:
+                frame = peer_frame(session)
+            if logged is not None and not entered:
+                entered = True
+                logged.describe(session_name=session.name, session_owner=session.owner_id)
+                began = loop.time()
+                await logged.leaving()
+                deadline += loop.time() - began  # the entry's time is not the broker's
+                continue  # the session may have begun to stop meanwhile
+            if first and deliveries is not None:
+                try:
+                    await deliveries.reopen(session_id, req_id, payload_hash)
+                except MessageDeliveryConflictError as exc:
+                    raise _conflict(exc) from exc
+            first = False
+            if session.status == SessionStatus.STOPPING:
+                # Its broker still answers, and takes the text down with it.
+                return await _not_delivered(
+                    SESSION_STOPPING_CODE,
+                    f"session {session_id} is stopping. Start it and send again with the "
+                    "same request_id.",
+                )
+
+            try:
+                ws_url, connect_kwargs = await _message_socket(request, session)
+            except ValueError as exc:
+                exchange = BrokerExchange(not_sent=exc)
+            else:
+                exchange = await exchange_message(
+                    connect,
+                    ws_url,
+                    connect_kwargs,
+                    frame,
+                    grace_seconds=SEND_MESSAGE_ACK_GRACE_SECONDS,
+                    deadline=deadline,
+                )
+            if exchange.not_sent is None:
+                break
+            failure = exchange.not_sent
+            refused = failure.response.status_code if isinstance(failure, InvalidStatus) else None
             if refused in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
                 # The broker answered and refused the credential: the session is
                 # live, so this is no reason to reconcile it or call it unreachable.
@@ -5869,7 +6930,65 @@ def create_router(
                         "this is a Forge-to-broker authentication fault, not a dead session."
                     ),
                 )
-            await _unreachable(e)
+            starting = exchange.close_code == SESSION_STARTING_CLOSE_CODE or session.status in (
+                SessionStatus.STARTING,
+                SessionStatus.PROVISIONING,
+            )
+            if exchange.close_code != SESSION_DEAD_CLOSE_CODE and starting:
+                if loop.time() < deadline:
+                    await asyncio.sleep(SEND_MESSAGE_RETRY_SECONDS)
+                    continue
+                return await _not_delivered(
+                    SESSION_STARTING_CODE,
+                    f"the broker of session {session_id} was not up within "
+                    f"{message_broker_wait_seconds:g} s (message_broker_wait_seconds). Send "
+                    "it again with the same request_id.",
+                )
+            # The endpoint looked live (chat_endpoint set) but the broker is gone.
+            # Reconcile the row so its stale RUNNING/endpoint self-heals.
+            reconciled = await forge.reconcile_session(session_id)
+            return await _not_delivered(
+                SESSION_UNREACHABLE_CODE,
+                f"session {session_id} is no longer reachable; reconciled to "
+                f"{reconciled.status.value if reconciled else 'unknown'} ({exchange.not_sent})",
+            )
+
+        # INV-7: only the broker's own answer is "delivered", and only a message the broker
+        # recorded is "pending". No sign of it at all is a refusal, never a guess.
+        delivery = exchange.outcome
+        if deliveries is not None and (delivery is not None or exchange.taken):
+            # Brokers broadcast by request_id, so this can be about an earlier attempt or
+            # other content: a failure counts only when no claim says otherwise.
+            kind = delivery.get("type") if delivery is not None else None
+            if kind == "user_delivery_failed":
+                record = await _refused(str(delivery.get("error") or "delivery failed"))
+                if record is not None and record.status != "failed":
+                    return _recorded(record)
+            elif kind != "error":
+                try:
+                    await deliveries.get(session_id, req_id, payload_hash)
+                except MessageDeliveryConflictError as exc:
+                    raise _conflict(exc) from exc
+        if deliveries is not None and delivery is None and not exchange.taken:
+            if not claims:
+                raise _refusal(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    MESSAGE_UNCONFIRMED_CODE,
+                    f"Session {session_id} gave no sign of the message, and its broker keeps no "
+                    "delivery record: check the conversation before sending it again.",
+                )
+            now = await forge.get_session(session_id)
+            stopping = now is None or now.status not in (
+                SessionStatus.STARTING,
+                SessionStatus.PROVISIONING,
+                SessionStatus.RUNNING,
+            )
+            return await _not_delivered(
+                SESSION_STOPPING_CODE if stopping else MESSAGE_NOT_TAKEN_CODE,
+                f"session {session_id} "
+                + ("stopped before it took the message" if stopping else "did not take it in time")
+                + ". Send it again with the same request_id.",
+            )
 
         if isinstance(delivery, dict) and delivery.get("type") == "error":
             code = delivery.get("code")
@@ -5883,7 +7002,7 @@ def create_router(
                     "status": "failed",
                     "delivery": "failed",
                     "request_id": req_id,
-                    **({"sender": sender} if sender is not None else {}),
+                    "sender": sender,
                     "session_id": str(session_id),
                     "code": code,
                     "message": delivery.get("content") or "Message was not accepted",
@@ -5904,7 +7023,7 @@ def create_router(
                     "delivery": "failed",
                     "session_id": str(session_id),
                     "request_id": req_id,
-                    **({"sender": sender} if sender is not None else {}),
+                    "sender": sender,
                     "detail": {
                         "code": NATIVE_CONTROL_PENDING_CODE,
                         "message": delivery.get("error")
@@ -5923,12 +7042,12 @@ def create_router(
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=(
-                    "Session did not accept the message: "
+                    f"Session did not accept the message {req_id}: "
                     f"{delivery.get('error') or 'delivery failed'}"
                 ),
             )
 
-        # No ACK within the grace: the broker ACCEPTED the message and its retry loop
+        # No ACK within the grace: the broker RECORDED the message and its retry loop
         # is still driving delivery. This is NOT a confirmed send — report 202 pending
         # so the caller can tell it is in flight, not delivered (INV-7).
         if not isinstance(delivery, dict) or delivery.get("type") == "user_delivery_pending":
@@ -5938,7 +7057,7 @@ def create_router(
                     "status": "pending",
                     "session_id": str(session_id),
                     "request_id": req_id,
-                    **({"sender": sender} if sender is not None else {}),
+                    "sender": sender,
                     "delivery": "pending",
                 },
             )
@@ -5951,7 +7070,7 @@ def create_router(
                 "status": "delivered",
                 "session_id": str(session_id),
                 "request_id": req_id,
-                **({"sender": sender} if sender is not None else {}),
+                "sender": sender,
                 "delivery": str(delivery.get("status") or "delivered"),
             },
         )
@@ -5985,52 +7104,61 @@ def create_router(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="A session sends through POST /sessions/{id}/messages on its own node",
             )
-        target = await _message_target(session_id, principal)
-        refusal = relay_refusal(data.sender, target)
-        if refusal is not None:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=refusal)
-        sender = data.sender
-        sender_address = PeerAddress(
-            kind=PeerKind.SESSION,
-            id=str(sender.session_id),
-            name=sender.session_name,
-            node=sender.instance_name,
-        )
+        attested = data.sender
         req_id = data.request_id or str(uuid4())
+        unfit: SenderError | None = None
         try:
-            if data.peer is not None:
-                message = build_relayed_message(
-                    relayed_by=sender_address,
-                    recipient=_session_address(target),
-                    speech=RelayedSpeech.from_body(data.peer),
-                    content=data.content,
-                    request_id=req_id,
-                    in_reply_to=data.in_reply_to,
-                    urgent=data.urgent,
-                )
-            else:
-                message = build_session_message(
-                    sender=sender_address,
-                    recipient=_session_address(target),
-                    content=data.content,
-                    request_id=req_id,
-                    in_reply_to=data.in_reply_to,
-                    urgent=data.urgent,
-                )
-        except PeerMessageError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            sender = session_sender(
+                session_id=str(attested.session_id),
+                name=attested.session_name,
+                host=attested.instance_name,
+                relayed=True,
+            )
+        except SenderError as exc:
+            unfit = exc
+            sender = session_sender(session_id=str(attested.session_id), name="", host="")
+        target = await _looked_up(
+            MessageEntry(session_id, sender, "relay", req_id), forge.get_session(session_id)
+        )
+        refusal = None if target is None else relay_refusal(attested, target)
+        if target is None:
+            await _log_refusal(session_id, sender, "relay", req_id, status.HTTP_404_NOT_FOUND)
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session not found: {session_id}",
+            )
+        if refusal is not None:
+            await _log_refusal(session_id, sender, "relay", req_id, status.HTTP_403_FORBIDDEN)
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=refusal)
+        if unfit is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(unfit)
+            ) from unfit
         logger.info(
             "Relayed message from session %s on %s to %s",
-            _sanitize_log(sender.session_id),
-            _sanitize_log(sender.instance_name),
+            _sanitize_log(attested.session_id),
+            _sanitize_log(attested.instance_name),
             _sanitize_log(session_id),
         )
-        return await _deliver_session_frame(
+        return await _deliver_session_message(
             request,
+            principal,
             session_id,
-            target,
-            req_id,
-            {"type": PEER_MESSAGE_FRAME, "envelope": message.to_wire(), "request_id": req_id},
+            content=data.content,
+            req_id=req_id,
+            sender=sender,
+            sender_proof="relay",
+            peer_frame=_peer_frame(
+                PeerAddress(
+                    kind=PeerKind.SESSION,
+                    id=str(attested.session_id),
+                    name=attested.session_name,
+                    node=attested.instance_name,
+                ),
+                data.content,
+                req_id,
+                {"in_reply_to": data.in_reply_to, "urgent": data.urgent, "peer": data.peer},
+            ),
         )
 
     @router.get(
@@ -6753,6 +7881,16 @@ def create_router(
         )
         return {**item, "index": index, "total_turns": len(turns), "requested_turn_id": turn_id}
 
+    if bookmark_service is not None:
+        _register_bookmark_routes(
+            router,
+            bookmark_service,
+            forge=forge,
+            optional_principal=_optional_principal,
+            get_conversation=get_conversation,
+            dev_reader_allowed=bookmark_dev_reader_allowed,
+        )
+
     async def _fetch_full_tool_result(
         request: Request,
         session: Session,
@@ -7192,8 +8330,10 @@ def create_router(
         """Dismiss a native-control card the automatic checks keep open (audited).
 
         Owner or admin only. The card closes for every client with
-        ``dismiss_reason=dismissed_by_operator``. A menu that is still on screen keeps
-        refusing messages; answer it in the terminal.
+        ``dismiss_reason=dismissed_by_operator``. A question card whose menu is on screen
+        is closed the CLI's way first: Esc (Cancel on the review page), then the card
+        closes once the menu is gone, so the next message goes through. If Esc does not
+        close the menu, the broker answers 409 and the card stays.
         """
         principal, base_url = await _native_controls_target(request, session_id)
         logger.warning(

@@ -320,10 +320,10 @@ class TestClaudeToolTimeout:
         assert "timeout" not in entries["plain"]
 
     def test_the_built_in_forge_server_carries_forge_mcp_tool_timeout_s(self, tmp_path) -> None:
-        broker = _inbox_broker(tmp_path, forge_mcp={"enabled": True, "tool_timeout_s": 90.0})
+        broker = _inbox_broker(tmp_path, forge_mcp={"enabled": True, "tool_timeout_s": 190.0})
         servers = normalize_mcp_servers(broker._effective_mcp_servers())
 
         forge = (build_claude_mcp_payload(servers) or {})["mcpServers"][
             broker._settings.forge_mcp.server_name
         ]
-        assert forge["timeout"] == 90000
+        assert forge["timeout"] == 190000

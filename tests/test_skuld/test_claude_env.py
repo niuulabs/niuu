@@ -395,8 +395,9 @@ class TestOAuthFile:
         assert "ANTHROPIC_AUTH_TOKEN" not in captured["env"]
         assert "FORGE_EXP_CAPTURE_SECRET" not in captured["env"]
         assert "test-only-subscription-token" not in repr(captured["command"])
-        # The SDK re-inherits this nonsecret pointer; it never becomes a global token.
-        assert captured["env"][CLAUDE_OAUTH_TOKEN_FILE_ENV] == str(oauth_file)
+        # The SDK would re-inherit the pointer; like every other transport's child,
+        # the CLI gets it blanked (LEX-3383 masks the broker's credentials).
+        assert captured["env"][CLAUDE_OAUTH_TOKEN_FILE_ENV] == ""
 
 
 def test_gateway_log_carries_nothing_from_the_gateway_settings(caplog) -> None:

@@ -1,6 +1,7 @@
 """Tests for the main application factory."""
 
 import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -146,6 +147,95 @@ class TestHealthCheck:
             "used_bytes": 0,
             "max_total_bytes": 100,
             "quota_refusals": 2,
+        }
+
+    def test_health_reports_notification_attachment_counters(self):
+        """LEX-3057 r1: refusals, rate limits, releases and sweeps are monitored."""
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        from volundr.domain.services.notification_attachments import AttachmentStats
+
+        app = create_app()
+        stats = AttachmentStats(rate_limited=1, swept_pins=3, sweep_failures=1)
+        app.state.notification_service = SimpleNamespace(
+            attachment_resolver=SimpleNamespace(stats=stats)
+        )
+        body = TestClient(app).get("/health").json()
+        assert body["notification_attachments"]["rate_limited"] == 1
+        assert body["notification_attachments"]["swept_pins"] == 3
+        assert body["notification_attachments"]["sweep_failures"] == 1
+
+    def test_health_reports_notification_thumbnail_counters(self):
+        """LEX-3062: rendered, failed and timed-out thumbnails, and the tools found."""
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        from volundr.domain.services.notification_thumbnails import ThumbnailWorkerStats
+
+        app = create_app()
+        stats = ThumbnailWorkerStats(rendered=4, failed=2, timed_out=1, too_large=1)
+        app.state.notification_thumbnails = SimpleNamespace(
+            health=lambda: {**stats.__dict__, "renderer": {"chromium": None}}
+        )
+        body = TestClient(app).get("/health").json()
+        thumbnails = body["notification_thumbnails"]
+        assert (thumbnails["rendered"], thumbnails["failed"], thumbnails["timed_out"]) == (4, 2, 1)
+        assert thumbnails["too_large"] == 1
+        assert thumbnails["renderer"] == {"chromium": None}
+
+    def test_health_reports_the_storage_watch_and_the_image_backfill(self):
+        """LEX-3065: last run, used / quota / percent and the notices sent; backfill."""
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        app = create_app()
+        app.state.storage_watch = SimpleNamespace(
+            health=lambda: {"used_bytes": 85, "quota_bytes": 100, "percent": 85.0}
+        )
+        app.state.notification_image_backfill = SimpleNamespace(
+            health=lambda: {"enabled": True, "mapped": 2}
+        )
+        body = TestClient(app).get("/health").json()
+        assert body["storage_watch"] == {"used_bytes": 85, "quota_bytes": 100, "percent": 85.0}
+        assert body["notification_image_backfill"] == {"enabled": True, "mapped": 2}
+
+    def test_health_reports_speak_and_push_delivery_counters(self):
+        """LEX-3067: spoken reports and the push delivery rules are monitored."""
+        from types import SimpleNamespace
+
+        from fastapi.testclient import TestClient
+
+        from volundr.domain.services.notifications import SpeakReportStats
+
+        app = create_app()
+        app.state.notification_service = SimpleNamespace(
+            attachment_resolver=None, speak_stats=SpeakReportStats(reports=2, refused=1)
+        )
+        app.state.push_gateway = SimpleNamespace(
+            delivery_health=lambda: {"alerts_rate_silent": 3, "speak_holds_timed_out": 1}
+        )
+        body = TestClient(app).get("/health").json()
+        assert body["notification_speak"] == {"reports": 2, "duplicates": 0, "refused": 1}
+        assert body["push_delivery"] == {"alerts_rate_silent": 3, "speak_holds_timed_out": 1}
+
+    def test_health_says_why_thumbnails_are_off(self):
+        """LEX-3062 r1: a workspace that cannot be made turns rendering off, visibly."""
+        from fastapi.testclient import TestClient
+
+        from volundr.notification_composition import NotificationThumbnails
+
+        app = create_app()
+        app.state.notification_thumbnails = NotificationThumbnails(
+            MagicMock(), None, "the workspace /x cannot be created"
+        )
+        body = TestClient(app).get("/health").json()
+        assert body["notification_thumbnails"] == {
+            "enabled": False,
+            "reason": "the workspace /x cannot be created",
         }
 
 
@@ -329,9 +419,14 @@ class TestLifespan:
         repository.policies["test-pool"] = ComputePoolPolicy(profile="removed", max_machines=1)
         runtime = AsyncMock(spec=VmRuntime)
 
+        pools: list = []
+
         @asynccontextmanager
-        async def _mock_db_pool(_config):
-            yield mock_pool
+        async def _mock_db_pool(config):
+            # The Forge pool first, then the compute operation-lock pool.
+            pool = mock_pool if not pools else AsyncMock()
+            pools.append((config, pool))
+            yield pool
 
         settings = Settings(
             pod_manager={
@@ -369,7 +464,7 @@ class TestLifespan:
             patch(
                 "volundr.adapters.outbound.postgres_compute_leases.PostgresComputeLeaseRepository",
                 return_value=repository,
-            ),
+            ) as repository_class,
             patch("volundr.main.import_class", return_value=lambda **_kwargs: runtime),
         ):
             app = create_app(settings)
@@ -379,6 +474,77 @@ class TestLifespan:
 
         assert provider.closed
         runtime.close.assert_awaited_once()
+        # Operation locks hold their own pool (LEX-3383), sized to the allocation limit,
+        # so a guest's callback into Forge never waits on a start holding `pool`.
+        (operation_config, operation_pool) = pools[1]
+        assert operation_pool is not mock_pool
+        assert operation_config.max_pool_size == 1
+        repository_class.assert_called_once_with(mock_pool, operation_pool=operation_pool)
+
+    def test_the_composed_vm_pod_manager_reads_the_stored_sessions(self) -> None:
+        """volundr.main wires the session repository VM recovery decides from (review r2)."""
+        from fastapi.testclient import TestClient
+
+        from tests.compute_fakes import LeaseRepository, Provider
+        from volundr.adapters.outbound.postgres import PostgresSessionRepository
+        from volundr.adapters.outbound.vm_pod_manager import VmPodManager
+        from volundr.domain.vm_runtime import VmRuntime
+
+        mock_pool = AsyncMock()
+        mock_pool.get_max_size = MagicMock(return_value=10)
+        runtime = AsyncMock(spec=VmRuntime)
+        wired: list = []
+        original = VmPodManager.set_session_repository
+
+        def record(manager, repository):
+            wired.append((manager, repository))
+            original(manager, repository)
+
+        @asynccontextmanager
+        async def _mock_db_pool(config):
+            yield mock_pool
+
+        settings = Settings(
+            pod_manager={
+                "adapter": "volundr.adapters.outbound.vm_pod_manager.VmPodManager",
+                "runtime_backend": "vm",
+                "kwargs": {"profile": "small", "pool_id": "test-pool", "max_machines": 1},
+            },
+            compute={
+                "pool_id": "test-pool",
+                "max_machines": 1,
+                "provider": {"adapter": "tests.Provider"},
+                "runtime": {"adapter": "tests.Runtime"},
+            },
+        )
+        with (
+            patch("volundr.main._bootstrap_startup_schema", new=AsyncMock()),
+            patch("volundr.main.database_pool", _mock_db_pool),
+            patch(
+                "volundr.adapters.outbound.bifrost_catalog_http.HttpBifrostCatalogAdapter.list_models",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch(
+                "volundr.domain.services.tenant.TenantService.ensure_default_tenant",
+                new=AsyncMock(),
+            ),
+            patch("volundr.compute.main.build_provider", return_value=Provider()),
+            patch(
+                "volundr.adapters.outbound.postgres_compute_leases.PostgresComputeLeaseRepository",
+                return_value=LeaseRepository(),
+            ),
+            patch("volundr.main.import_class", return_value=lambda **_kwargs: runtime),
+            patch.object(VmPodManager, "set_session_repository", record),
+        ):
+            app = create_app(settings)
+            with contextlib.suppress(Exception), TestClient(app):
+                pass
+
+        assert len(wired) == 1
+        manager, repository = wired[0]
+        assert isinstance(manager, VmPodManager)
+        assert isinstance(repository, PostgresSessionRepository)
+        assert manager._sessions is repository
 
     @staticmethod
     def _guest_compute_settings(**compute):

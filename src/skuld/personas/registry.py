@@ -33,6 +33,10 @@ PROJECTORS: dict[str, PersonaProjector] = {
             "without them"
         ),
     ),
+    # Sent at the head of the agent's first message: the SDK has no system prompt slot.
+    "grok-build": InstructionOnlyProjector("grok-build", delivery="append"),
+    # Injected as a system message by the SessionStart hook.
+    "antigravity-tmux": InstructionOnlyProjector("antigravity-tmux", delivery="append"),
     "pi": InstructionOnlyProjector("pi", delivery="append"),
     "dsh": InstructionOnlyProjector("dsh", delivery="append"),
     "muse": InstructionOnlyProjector(
@@ -65,7 +69,9 @@ ENGINE_BY_ADAPTER: dict[str, str] = {
     "skuld.transports.codex.CodexSubprocessTransport": "codex",
     "skuld.transports.opencode.OpenCodeHttpTransport": "opencode",
     "skuld.transports.grok.GrokACPTransport": "grok",
+    "skuld.transports.grok_build.GrokBuildSDKTransport": "grok-build",
     "skuld.transports.antigravity.AntigravityACPTransport": "antigravity",
+    "skuld.transports.tmux_agy.TmuxAgyTransport": "antigravity-tmux",
     "skuld.transports.pi.PiRpcTransport": "pi",
     "skuld.transports.dsh.DshJsonRpcTransport": "dsh",
     "skuld.transports.muse.MuseMSPTransport": "muse",

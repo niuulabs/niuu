@@ -1,5 +1,7 @@
 """SQL adapter unit tests; real transaction invariants have CI integration tests."""
 
+import asyncio
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -308,3 +310,86 @@ async def test_quarantine_keeps_released_rows_only_and_stores_no_session(setup):
     sql = pool.execute.call_args.args[0]
     assert "VALUES ($1, $2, NULL, $3, $4::jsonb)" in sql
     assert "session_id = NULL" in sql
+
+
+async def test_operations_hold_a_lock_pool_connection_not_a_forge_one():
+    """A start holds its operation while the guest calls back into Forge (LEX-3383).
+
+    With one connection in each pool, the callback's session read still gets a
+    connection from the Forge pool while the operation holds the lock pool's.
+    """
+
+    class OneConnectionPool:
+        def __init__(self):
+            self.slot = asyncio.Semaphore(1)
+            self.conn = AsyncMock()
+            self.conn.fetchval.return_value = True
+
+        @asynccontextmanager
+        async def _acquire(self):
+            async with self.slot:
+                yield self.conn
+
+        def acquire(self):
+            return self._acquire()
+
+    forge_pool, lock_pool = OneConnectionPool(), OneConnectionPool()
+    repo = PostgresComputeLeaseRepository(forge_pool, operation_pool=lock_pool)
+
+    async def callback_reads_the_session():
+        async with forge_pool.acquire():
+            return "read"
+
+    async with repo.operation(uuid4()):
+        assert await asyncio.wait_for(callback_reads_the_session(), timeout=1) == "read"
+    assert lock_pool.conn.fetchval.await_count == 1
+
+
+async def test_a_launch_mark_has_its_own_column_and_never_reaches_a_payload(setup):
+    """The ledger keeps a launch fingerprint, never the launch id, beside the slot.
+
+    ``ComputeLease`` and ``ComputeSlot`` forbid unknown fields, so a controller that
+    predates the marker must be able to parse every payload this version writes.
+    """
+    from volundr.adapters.outbound.vm_pod_manager import launch_mark
+
+    repo, _, conn = setup
+    lease = machine()
+    slot = binding(lease)
+    launch = "0123456789abcdef0123456789abcdef"
+    mark = launch_mark(slot.session_id, launch)
+    assert launch not in mark and mark.startswith(f"{slot.session_id}:")
+    conn.fetchval.side_effect = [True]
+    conn.execute.return_value = "UPDATE 1"
+
+    async with repo.operation(lease.id):
+        await repo.save(lease)
+        await repo.save_slot(slot)
+        await repo.set_runtime_launch_mark(slot, mark)
+
+    calls = [call.args for call in conn.execute.call_args_list]
+    marked = [args for args in calls if "runtime_launch_mark" in args[0]]
+    assert [args[1:] for args in marked] == [(slot.id, mark)]
+    assert "UPDATE compute_slots SET runtime_launch_mark" in marked[0][0]
+    rest = [str(value) for args in calls if args not in marked for value in args[1:]]
+    assert not any(launch in value or mark in value or "launch_mark" in value for value in rest)
+    assert "runtime_launch_mark" not in ComputeLease.model_fields
+    assert "runtime_launch_mark" not in ComputeSlot.model_fields
+
+
+async def test_the_marker_needs_the_allocation_operation(setup):
+    repo, pool, _ = setup
+    with pytest.raises(RuntimeError, match="ownership"):
+        await repo.set_runtime_launch_mark(binding(machine()), "m")
+    pool.fetchval.return_value = "s:abc"
+    assert await repo.runtime_launch_mark(uuid4()) == "s:abc"
+
+
+async def test_a_marker_for_a_slot_that_is_gone_is_an_error(setup):
+    repo, _, conn = setup
+    lease = machine()
+    conn.fetchval.side_effect = [True]
+    conn.execute.return_value = "UPDATE 0"
+    with pytest.raises(LookupError, match="disappeared"):
+        async with repo.operation(lease.id):
+            await repo.set_runtime_launch_mark(binding(lease), "m")

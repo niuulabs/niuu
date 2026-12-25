@@ -345,13 +345,20 @@ def is_late_frame(closed_turn_id: str | None, payload: dict) -> bool:
 
 
 def apply_assistant_blocks(
-    acc: TurnAccumulator, content_blocks: list, *, ts: datetime | str | None = None
+    acc: TurnAccumulator,
+    content_blocks: list,
+    *,
+    ts: datetime | str | None = None,
+    parent_tool_use_id: object = None,
 ) -> None:
     """Fold an ``assistant`` frame's content blocks (text / thinking / tool_use) into ``acc``.
 
     Mirrors the live broker's accumulation EXACTLY: text blocks append to both ``parts`` and
     ``content`` (newline-joined), thinking blocks append a capped reasoning part, tool_use
     blocks append a tool card carrying subagent attribution when present.
+
+    ``parent_tool_use_id`` is the frame's own subagent attribution (the SDK puts it on the
+    message, not on its blocks); a tool_use block without its own takes it (LEX-2929).
 
     ``ts`` is the frame's timestamp (D1 per-tool timing): when given, every tool_use part is
     stamped ``started_at``. Optional and omitted-when-absent so every historical caller and
@@ -392,8 +399,11 @@ def apply_assistant_blocks(
                 "name": block.get("name"),
                 "input": block.get("input") or {},
             }
-            if block.get("parent_tool_use_id") is not None:
-                part["parent_tool_use_id"] = block.get("parent_tool_use_id")
+            parent = block.get("parent_tool_use_id")
+            if parent is None and isinstance(parent_tool_use_id, str) and parent_tool_use_id:
+                parent = parent_tool_use_id
+            if parent is not None:
+                part["parent_tool_use_id"] = parent
             if block.get("agent_id") is not None:
                 part["agent_id"] = block.get("agent_id")
             # D1: prefer a transport-stamped start (hook-exact) over the frame ts.
@@ -590,6 +600,9 @@ def apply_tool_result_blocks(
             "content": block.get("content"),
             "is_error": bool(block.get("is_error")),
         }
+        marker = declined_question_marker(block, acc.parts)
+        if marker is not None:
+            part["metadata"] = marker
         # D1: prefer a transport-stamped end (hook-exact) over the frame ts.
         block_ended = _stamp_iso(block.get(TOOL_ENDED_AT)) or ended_at
         if block_ended:
@@ -597,6 +610,52 @@ def apply_tool_result_blocks(
         acc.parts.append(part)
         if block_ended:
             _close_tool_use(acc.parts, str(tool_use_id), block_ended)
+
+
+#: How Claude's tool result for a declined call begins (Esc, or "Chat about this").
+CLI_REJECTION_PREFIX = "The user doesn't want to proceed with this tool use."
+#: ``dismiss_reason`` of a question the person declined in Claude's own terminal.
+RESOLVED_IN_TERMINAL = "resolved_in_terminal"
+
+
+def _result_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and block.get("type", "text") == "text"
+        )
+    return ""
+
+
+def declined_question_marker(block: dict, parts: list) -> dict | None:
+    """The dismissal marker a question's tool_result carries in history (LEX-3081).
+
+    Skuld marks the result of a question Claude declined with ``metadata.dismissed``
+    and ``dismiss_reason``; that marker is kept. A result with no marker (a session
+    file read back, an older log) gets one when it is Claude's decline text for an
+    ``AskUserQuestion`` call in the same turn: declined in the terminal.
+    """
+    metadata = block.get("metadata")
+    if isinstance(metadata, dict) and metadata.get("dismissed"):
+        return dict(metadata)
+    if not block.get("is_error"):
+        return None
+    if not _result_text(block.get("content")).lstrip().startswith(CLI_REJECTION_PREFIX):
+        return None
+    tool_use_id = str(block.get("tool_use_id") or "")
+    asked = any(
+        isinstance(part, dict)
+        and part.get("type") == "tool_use"
+        and str(part.get("id") or "") == tool_use_id
+        and part.get("name") == "AskUserQuestion"
+        for part in parts
+    )
+    if not asked:
+        return None
+    return {"dismissed": True, "dismiss_reason": RESOLVED_IN_TERMINAL}
 
 
 def _close_tool_use(parts: list[dict], tool_use_id: str, ended_at: str) -> None:
@@ -885,6 +944,7 @@ def reduce_frames(
     folded_request_ids: set[str] | None = None,
     seen_ids: set[str] | None = None,
     scrape: Any | None = None,
+    place_cards: bool = True,
 ) -> ReduceResult:
     """Batch driver (the REBUILD path): fold an ordered frame list into turns using the SAME
     per-frame transitions the live path drives one at a time.
@@ -894,6 +954,8 @@ def reduce_frames(
     double-folded and the seed double-log (``user`` + ``user_confirmed`` for one human turn)
     dedups to a single user turn. ``scrape`` is an optional ``(rows)->str`` callable for the
     tmux last-resort pane scrape (kept out of niuu to respect the boundary).
+    ``place_cards=False`` leaves present-file cards where they were stored, for a caller
+    that repairs the rows before it projects them again (LEX-2929).
     """
     rows = sorted(frames, key=lambda e: e.seq)
     if not rows:
@@ -1016,7 +1078,9 @@ def reduce_frames(
             # live broker passes here as it enqueues the frame, so both planes agree exactly.
             part_start = len(acc.parts)
             note_message_id(acc, p)
-            apply_assistant_blocks(acc, _content_blocks(p), ts=ts)
+            apply_assistant_blocks(
+                acc, _content_blocks(p), ts=ts, parent_tool_use_id=p.get("parent_tool_use_id")
+            )
             stamp_parts(acc.parts, p, start=part_start)
             acc.touch(ts, seq)
             continue
@@ -1107,7 +1171,9 @@ def reduce_frames(
         or bool(t.get("metadata", {}).get("native_import", {}).get("partial"))
         for t in turns
     )
-    return ReduceResult(turns=project_timeline(turns, session_id), partial=partial)
+    return ReduceResult(
+        turns=project_timeline(turns, session_id, place_cards=place_cards), partial=partial
+    )
 
 
 # --------------------------------------------------------------------------- internal helpers

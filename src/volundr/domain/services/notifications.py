@@ -13,9 +13,11 @@ image settles (:mod:`volundr.domain.services.notification_images`).
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -25,6 +27,7 @@ from niuu.domain.notifications import (
     AGENT_KINDS,
     MAX_BODY_CHARS,
     MAX_TITLE_CHARS,
+    NotificationAttachmentRef,
     NotificationDraft,
     NotificationKind,
     NotificationLink,
@@ -46,11 +49,14 @@ from volundr.domain.models import (
 )
 from volundr.domain.notification_ports import (
     NotificationDeliveryRepository,
+    NotificationImageRenderer,
     NotificationImageRepository,
     NotificationImageScheduler,
     NotificationRecorder,
     NotificationRepository,
     NotificationRuleRepository,
+    NotificationThumbnailRepository,
+    NotificationThumbnailScheduler,
 )
 from volundr.domain.notifications import (
     COPY_OF_KEY,
@@ -59,24 +65,32 @@ from volundr.domain.notifications import (
     PARTICIPANT_INVITATION_KEY,
     RESIDENT_ID_KEY,
     RESIDENT_SESSION_ID_KEY,
+    AttachmentThumbContent,
     Notification,
+    NotificationAttachment,
+    NotificationAttachmentError,
     NotificationCandidate,
     NotificationDelivery,
     NotificationDeliveryFeed,
     NotificationFeed,
     NotificationImageContent,
+    NotificationImageError,
     NotificationImageState,
     NotificationImageVariant,
     NotificationNotFoundError,
+    NotificationNotSpokenError,
     NotificationQuery,
     NotificationReadState,
     NotificationRule,
     NotificationRuleSpec,
     NotificationScope,
+    NotificationSentTextOnlyError,
     NotificationSinkInfo,
+    NotificationThumbState,
     NotificationValidationError,
     asks_for_approver,
     attention_push_rule,
+    initial_thumb_state,
 )
 from volundr.domain.ports import EventBroadcaster, IntegrationRepository
 from volundr.domain.push import APNS_MAX_COLLAPSE_ID_BYTES
@@ -92,10 +106,18 @@ from volundr.domain.questions import (
     QuestionRecord,
     QuestionState,
 )
+from volundr.domain.services.notification_attachments import (
+    CODE_STORAGE_FULL,
+    CODE_UNAVAILABLE,
+    NotificationAttachmentResolver,
+    StagedAttachments,
+    legacy_attachment_refs,
+)
 from volundr.domain.services.notification_images import notification_event
 from volundr.domain.services.room_grants import RoomGrantSource
 from volundr.domain.session_participants import SessionParticipant
 from volundr.domain.session_read_state import is_final_output
+from volundr.domain.standby_links import StandbyImageLinks, StandbyLinkError
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +270,15 @@ def resident_notify_dedupe_key(
     return f"resident-notify:{_resident_anchor(resident_id, resident_session_id)}:{idempotency_key}"
 
 
+@dataclass
+class SpeakReportStats:
+    """Spoken reports since start (LEX-3067), for ``/health``."""
+
+    reports: int = 0
+    duplicates: int = 0
+    refused: int = 0
+
+
 class NotificationService(NotificationRecorder):
     """Projects, stores and serves Forge notifications."""
 
@@ -259,6 +290,9 @@ class NotificationService(NotificationRecorder):
         *,
         image_repository: NotificationImageRepository,
         image_scheduler: NotificationImageScheduler,
+        image_renderer: NotificationImageRenderer | None = None,
+        standby_links: StandbyImageLinks | None = None,
+        standby_cache_entries: int = 0,
         broadcaster: EventBroadcaster | None = None,
         reply_ready_enabled: bool,
         reply_title_chars: int,
@@ -272,6 +306,12 @@ class NotificationService(NotificationRecorder):
         room_grants: RoomGrantSource | None = None,
         questions: QuestionRepository | None = None,
         question_host: str = "",
+        attachments_enabled: bool = True,
+        attachments: NotificationAttachmentResolver | None = None,
+        thumbnails: NotificationThumbnailRepository | None = None,
+        thumbnail_scheduler: NotificationThumbnailScheduler | None = None,
+        spoken_max_skew_seconds: float = 60.0,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if attention_retire_page_size < 1:
             raise ValueError("attention_retire_page_size must be positive")
@@ -281,11 +321,30 @@ class NotificationService(NotificationRecorder):
             timedelta(seconds=stale_after_seconds) if stale_after_seconds is not None else None
         )
         self._attention_retire_page_size = attention_retire_page_size
+        if spoken_max_skew_seconds < 0:
+            raise ValueError("spoken_max_skew_seconds must not be negative")
+        #: LEX-3067: how far a reported spoken time may lie outside [created, now].
+        self._spoken_skew = timedelta(seconds=spoken_max_skew_seconds)
+        self._clock = clock
+        self.speak_stats = SpeakReportStats()
         self._repository = repository
         self._rules = rule_repository
         self._deliveries = delivery_repository
         self._images = image_repository
         self._image_scheduler = image_scheduler
+        self._image_renderer = image_renderer
+        if standby_links is not None and image_renderer is None:
+            raise ValueError(
+                "notifications.images.standby_links needs the notification image renderer"
+            )
+        self._standby_links = standby_links
+        if standby_cache_entries < 0:
+            raise ValueError("standby_cache_entries must not be negative")
+        #: LEX-3052 r2: the newest StandBy renditions, so a held link (fetched again by
+        #: the phone, or by anyone holding it for its 15 minutes) does not decode and
+        #: resize the original on every request. Stored images never change.
+        self._standby_cache: OrderedDict[UUID, NotificationImageContent] = OrderedDict()
+        self._standby_cache_entries = standby_cache_entries
         self._broadcaster = broadcaster
         self._reply_ready_enabled = reply_ready_enabled
         self._reply_title_chars = reply_title_chars
@@ -307,6 +366,20 @@ class NotificationService(NotificationRecorder):
                 "projects.instance_id) to name questions question:<host>:<id>"
             )
         self._question_host = question_host
+        # LEX-3057. Off: the rich fields are accepted and ignored (an operator's
+        # decision). On without a resolver (no presented-file store): a send with
+        # attachments is refused with the remedy; old-shape sends are unchanged.
+        self._attachments_enabled = attachments_enabled
+        self._attachments = attachments if attachments_enabled else None
+        # LEX-3062. ``thumbnails`` serves the thumbnails rendered so far; the scheduler
+        # renders new ones. No scheduler: notifications.attachments.thumbnails.enabled is
+        # off (an operator's decision), so new attachments are recorded with none, and
+        # thumbnails already rendered stay served. A scheduler with nothing to read its
+        # renders back is a wiring defect.
+        if thumbnail_scheduler is not None and thumbnails is None:
+            raise ValueError("a thumbnail_scheduler needs the thumbnails repository")
+        self._thumbnails = thumbnails if self._attachments is not None else None
+        self._thumbnail_scheduler = thumbnail_scheduler if self._thumbnails is not None else None
         longest = question_ref(question_host, UUID(int=0))
         if questions is not None and len(longest.encode("utf-8")) > APNS_MAX_COLLAPSE_ID_BYTES:
             raise ValueError(
@@ -345,6 +418,7 @@ class NotificationService(NotificationRecorder):
             candidates.append(
                 self._candidate(
                     context,
+                    attachments=self._attachments_enabled,
                     dedupe_key=turn_dedupe_key(context.session_id, turn_id, draft.kind),
                     draft=draft,
                     source=NotificationSource.AGENT,
@@ -368,6 +442,7 @@ class NotificationService(NotificationRecorder):
             candidates.append(
                 self._candidate(
                     context,
+                    attachments=self._attachments_enabled,
                     dedupe_key=turn_dedupe_key(
                         context.session_id, turn["id"], NotificationKind.REPLY_READY
                     ),
@@ -409,6 +484,7 @@ class NotificationService(NotificationRecorder):
         )
         candidate = self._candidate(
             context,
+            attachments=self._attachments_enabled,
             dedupe_key=attention_dedupe_key(session.id, state_since, request_id),
             draft=draft,
             source=NotificationSource.SYSTEM,
@@ -699,6 +775,7 @@ class NotificationService(NotificationRecorder):
         )
         candidate = self._candidate(
             context,
+            attachments=self._attachments_enabled,
             dedupe_key=resident_attention_dedupe_key(resident.id, resident_session_id, request_id),
             draft=draft,
             source=NotificationSource.SYSTEM,
@@ -761,6 +838,7 @@ class NotificationService(NotificationRecorder):
         context = self._resident_context(resident, resident_session_id)
         candidate = self._candidate(
             context,
+            attachments=self._attachments_enabled,
             dedupe_key=resident_notify_dedupe_key(
                 resident.id, resident_session_id, idempotency_key
             ),
@@ -819,21 +897,195 @@ class NotificationService(NotificationRecorder):
             else f"{source.value}:{principal.user_id}"
         )
         context = self._context(session)
+        dedupe_key = submit_dedupe_key(session.id, submitter, idempotency_key)
+        existing = await self._repository.get(notification_id(dedupe_key))
+        if existing is not None:
+            return existing, False
+        staged: StagedAttachments | None = None
+        not_stored: NotificationAttachmentError | None = None
+        if self._attachments_enabled and draft.attachments:
+            try:
+                staged = await self.stage_attachments(session, draft.attachments)
+            except NotificationAttachmentError as exc:
+                if exc.code != CODE_STORAGE_FULL:
+                    raise
+                # Design §10: a full store sends the notification text-only, saying
+                # so, and the sender still gets storage_full (LEX-3065).
+                not_stored = exc
+                draft = draft.text_only_storage_full()
         candidate = self._candidate(
             context,
-            dedupe_key=submit_dedupe_key(session.id, submitter, idempotency_key),
+            attachments=self._attachments_enabled,
+            dedupe_key=dedupe_key,
             draft=draft,
             source=source,
             session_seq=None,
             metadata={"submitted_by": principal.user_id},
         )
-        created = await self._record([candidate], session)
+        if staged is not None:
+            candidate = candidate.model_copy(
+                update={"attachments": staged.attachments, "attachment_refs": []}
+            )
+        try:
+            created = await self._record([candidate], session)
+        except BaseException:
+            # Nothing half-written: what this send staged goes back (LEX-3057 r1).
+            if staged is not None:
+                await self._release(staged)
+            raise
+        if staged is not None:
+            if created:
+                self._attachments.settle(staged)
+            else:
+                await self._release(staged)  # a concurrent submit recorded it first
         if created:
+            if not_stored is not None:
+                raise NotificationSentTextOnlyError(not_stored, created[0])
             return created[0], True
         existing = await self._repository.get(candidate.id)
         if existing is None:
             raise RuntimeError(f"Deduplicated notification {candidate.id} is not readable")
         return existing, False
+
+    async def record_system_notice(
+        self,
+        *,
+        owner_id: str,
+        tenant_id: str | None,
+        draft: NotificationDraft,
+        dedupe_key: str,
+        sender_name: str,
+        metadata: dict | None = None,
+    ) -> bool:
+        """Record a ``system`` notice for ``owner_id`` that belongs to no session (the
+        storage watch, LEX-3065). ``dedupe_key`` makes it idempotent; returns whether
+        it was recorded now (``False``: already recorded under that key)."""
+        context = _SessionContext(
+            session_id=None,
+            session_name=sender_name,
+            owner_id=owner_id,
+            tenant_id=tenant_id,
+            project_id=None,
+            engine=None,
+            model=None,
+        )
+        candidate = self._candidate(
+            context,
+            attachments=self._attachments_enabled,
+            dedupe_key=dedupe_key,
+            draft=draft,
+            source=NotificationSource.SYSTEM,
+            session_seq=None,
+            metadata=dict(metadata or {}),
+        )
+        return bool(await self._record([candidate]))
+
+    @property
+    def attachments_enabled(self) -> bool:
+        return self._attachments_enabled
+
+    @property
+    def attachment_resolver(self) -> NotificationAttachmentResolver | None:
+        """The resolver keeping attachments (``None`` when off or without a store)."""
+        return self._attachments
+
+    async def stage_attachments(
+        self, session: Session, refs: list[NotificationAttachmentRef]
+    ) -> StagedAttachments:
+        """Check, copy and pin a draft's attachments at send time (LEX-3057).
+
+        Raises :class:`NotificationAttachmentError` (with its HTTP status and code)
+        and keeps nothing new when any attachment is refused. The caller settles the
+        batch once its notification is recorded or handed on (:meth:`settle_staged`).
+        """
+        if self._attachments is None:
+            raise NotificationAttachmentError(
+                "this Forge keeps no attachments: notification attachments need the "
+                "durable presented-file store (presented_files.enabled with "
+                "presented_files.max_total_bytes); send the notification without them",
+                status=503,
+                code=CODE_UNAVAILABLE,
+            )
+        return await self._attachments.stage(session.id, list(refs))
+
+    def settle_staged(self, staged: StagedAttachments) -> None:
+        """The staged attachments are handed on (the broker writes the turn)."""
+        if self._attachments is not None:
+            self._attachments.settle(staged)
+
+    async def _release(self, staged: StagedAttachments) -> None:
+        if self._attachments is None:
+            return
+        try:
+            await self._attachments.release(staged)
+        except Exception:
+            logger.error(
+                "could not release the attachments of a failed send; the sweep frees them",
+                exc_info=True,
+            )
+
+    async def attachment_content(
+        self, principal: Principal, notification_id: UUID, index: int
+    ) -> tuple[NotificationAttachment, Path]:
+        """One attachment and where its bytes are, for whoever may read the item."""
+        notification = await self._repository.get(notification_id)
+        scope = NotificationScope.for_principal(principal)
+        if notification is None or not scope.allows(notification.owner_id, notification.tenant_id):
+            raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        attachment = next((a for a in notification.attachments if a.index == index), None)
+        if attachment is None:
+            raise NotificationNotFoundError(
+                f"Notification {notification_id} has no attachment {index}"
+            )
+        if self._attachments is None or not attachment.sha256:
+            raise NotificationNotFoundError(
+                f"The bytes of attachment {index} of {notification_id} are not kept here"
+            )
+        path = await self._attachments.pinned_path(attachment)
+        if path is None:
+            logger.error(
+                "attachment %d of notification %s (sha256 %s) is recorded but its bytes "
+                "are gone from the presented-file store",
+                index,
+                notification_id,
+                attachment.sha256,
+            )
+            raise NotificationNotFoundError(
+                f"The bytes of attachment {index} of {notification_id} are no longer on this Forge"
+            )
+        return attachment, path
+
+    @property
+    def thumbnails_enabled(self) -> bool:
+        """Whether new attachments get thumbnails rendered."""
+        return self._thumbnail_scheduler is not None
+
+    async def attachment_thumb(
+        self, principal: Principal, notification_id: UUID, index: int
+    ) -> AttachmentThumbContent:
+        """One attachment's thumbnail, for whoever may read the item (LEX-3062).
+
+        Raises :class:`NotificationNotFoundError` unless the thumbnail is ``ready``.
+        Like the attachment, it works after the session is deleted.
+        """
+        notification = await self._repository.get(notification_id)
+        scope = NotificationScope.for_principal(principal)
+        if notification is None or not scope.allows(notification.owner_id, notification.tenant_id):
+            raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        attachment = next((a for a in notification.attachments if a.index == index), None)
+        if attachment is None:
+            raise NotificationNotFoundError(
+                f"Notification {notification_id} has no attachment {index}"
+            )
+        content = None
+        if self._thumbnails is not None and attachment.thumb_ready:
+            content = await self._thumbnails.get_thumb(notification_id, index)
+        if content is None:
+            raise NotificationNotFoundError(
+                f"Attachment {index} of notification {notification_id} has no thumbnail "
+                f"(thumb_state {attachment.thumb_state.value})"
+            )
+        return content
 
     def burst_candidate(
         self,
@@ -850,6 +1102,7 @@ class NotificationService(NotificationRecorder):
         """
         return self._candidate(
             self._context(session),
+            attachments=self._attachments_enabled,
             dedupe_key=dedupe_key,
             draft=draft,
             source=NotificationSource.SYSTEM,
@@ -882,7 +1135,15 @@ class NotificationService(NotificationRecorder):
         source: NotificationSource,
         session_seq: int | None,
         metadata: dict,
+        attachments: bool = True,
     ) -> NotificationCandidate:
+        # ``attachments=False``: notifications.attachments.enabled is off, so the rich
+        # fields are accepted and ignored (LEX-3057).
+        refs: list = []
+        if not attachments:
+            draft = draft.without_rich_fields()
+        else:
+            refs = list(draft.attachments or []) or legacy_attachment_refs(draft)
         return NotificationCandidate(
             dedupe_key=dedupe_key,
             session_id=context.session_id,
@@ -905,9 +1166,53 @@ class NotificationService(NotificationRecorder):
                 **context.anchor,
                 **draft.question_metadata(),
                 **draft.resolution_metadata(),
+                **draft.rich_metadata(),
             },
             image=draft.image,
             speak=draft.speak,
+            attachment_refs=refs,
+        )
+
+    async def _resolve_refs(
+        self, candidate: NotificationCandidate, holds: list[str]
+    ) -> NotificationCandidate:
+        """Resolve the references a candidate still carries (missing ones reported)."""
+        if not candidate.attachment_refs or self._attachments is None:
+            return candidate
+        resolved = await self._attachments.resolve_recorded(
+            candidate.session_id, candidate.attachment_refs, holds=holds
+        )
+        return candidate.model_copy(update={"attachments": resolved, "attachment_refs": []})
+
+    async def _resolve_new_refs(
+        self, candidates: list[NotificationCandidate], holds: list[str]
+    ) -> list[NotificationCandidate]:
+        """Resolve the references of the candidates not recorded yet.
+
+        A replayed projection finds its rows already recorded: their files are not
+        pinned again and a missing one is not reported again.
+        """
+        pending = [c.id for c in candidates if c.attachment_refs]
+        if not pending or self._attachments is None:
+            return candidates
+        known = await self._repository.existing_ids(pending)
+        return [c if c.id in known else await self._resolve_refs(c, holds) for c in candidates]
+
+    def _with_thumb_states(self, candidate: NotificationCandidate) -> NotificationCandidate:
+        """Record renderable attachments as ``pending`` thumbnails (LEX-3062)."""
+        if self._thumbnail_scheduler is None or not candidate.attachments:
+            return candidate
+        return candidate.model_copy(
+            update={
+                "attachments": [
+                    attachment.model_copy(
+                        update={
+                            "thumb_state": initial_thumb_state(attachment.kind, attachment.state)
+                        }
+                    )
+                    for attachment in candidate.attachments
+                ]
+            }
         )
 
     async def _record(
@@ -921,7 +1226,18 @@ class NotificationService(NotificationRecorder):
         """
         if not candidates:
             return []
-        created = await self._repository.project(await self._with_recipients(candidates, session))
+        # The digests resolved here stay held until the projection returns, so a
+        # sweep or release cannot free a pin this transaction is committing (r2).
+        holds: list[str] = []
+        try:
+            candidates = await self._resolve_new_refs(candidates, holds)
+            candidates = [self._with_thumb_states(candidate) for candidate in candidates]
+            created = await self._repository.project(
+                await self._with_recipients(candidates, session)
+            )
+        finally:
+            if holds and self._attachments is not None:
+                self._attachments.unhold(holds)
         images_pending = False
         for notification in created:
             if (
@@ -935,9 +1251,18 @@ class NotificationService(NotificationRecorder):
             await self._broadcast(notification)
         if images_pending:
             self._image_scheduler.wake()
+        if self._thumbnail_scheduler is not None and any(
+            attachment.thumb_state is NotificationThumbState.PENDING
+            for notification in created
+            for attachment in notification.attachments
+        ):
+            # Rendered in the background; the notification is already recorded and
+            # announced, and is announced again when a thumbnail is ready.
+            self._thumbnail_scheduler.wake()
         originals = [n for n in created if n.copy_of is None]
         for notification in originals:
             await self._apply_resolutions(notification)
+            await self._apply_supersedes(notification)
         return originals
 
     async def _with_recipients(
@@ -981,6 +1306,19 @@ class NotificationService(NotificationRecorder):
                 "metadata": {**candidate.metadata, COPY_OF_KEY: str(candidate.id)},
             }
         )
+
+    async def _apply_supersedes(self, notification: Notification) -> None:
+        """Announce the earlier notifications this one replaced (``supersedes``).
+
+        The projection marked them in its own transaction: every earlier notification
+        of the same owner, in the same stream, whose ``correlation_id`` is the
+        ``supersedes`` value. Each is sent again on the live stream so clients grey it
+        out in place.
+        """
+        if not notification.supersedes:
+            return
+        for row in await self._repository.list_superseded_by(notification.id):
+            await self._broadcast(row)
 
     async def _apply_resolutions(self, notification: Notification) -> None:
         """Resolve what a new notification closes (LEX-1442).
@@ -1316,6 +1654,60 @@ class NotificationService(NotificationRecorder):
             await self._broadcast(row)
         return await self._repository.get(notification_id) or notification
 
+    async def mark_spoken(
+        self, principal: Principal, notification_id: UUID, *, spoken_at: datetime | None
+    ) -> Notification:
+        """A voice client reports it spoke the notification's ``speak`` (LEX-3067).
+
+        Only the owner's own notifications, and only one that carries ``speak``. The
+        first report wins: a repeat answers the stored row unchanged. ``spoken_at``
+        omitted is the time the report arrived; a given one must lie within
+        ``speak.spoken_max_skew_seconds`` of [the notification's creation, now], and
+        one ahead of now (the allowance is for client clock drift) is stored as now. The
+        changed row is sent again on the live stream so the app draws "Spoken 14:02";
+        the push gateway reads it when it decides the alert (passive once spoken).
+        """
+        notification = await self._repository.get(notification_id)
+        if notification is None or notification.owner_id != principal.user_id:
+            # Another owner's notification reads as missing: its existence is not told.
+            self.speak_stats.refused += 1
+            raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        if notification.speak is None:
+            self.speak_stats.refused += 1
+            raise NotificationNotSpokenError(
+                f"Notification {notification_id} carries no speak: there is nothing to speak"
+            )
+        if notification.spoken_at is not None:
+            self.speak_stats.duplicates += 1
+            return notification
+        now = self._clock()
+        at = now if spoken_at is None else spoken_at
+        if at.tzinfo is None:
+            self.speak_stats.refused += 1
+            raise NotificationValidationError("spoken_at must carry a timezone")
+        if at > now + self._spoken_skew or at < notification.created_at - self._spoken_skew:
+            self.speak_stats.refused += 1
+            raise NotificationValidationError(
+                f"spoken_at {at.isoformat()} is outside the notification's life "
+                f"({notification.created_at.isoformat()} to now, give or take "
+                f"{self._spoken_skew.total_seconds():g}s: "
+                "notifications.speak.spoken_max_skew_seconds); omit it to use the time "
+                "the report arrives"
+            )
+        changed = await self._repository.mark_spoken(
+            notification.owner_id, notification_id, spoken_at=min(at, now)
+        )
+        if changed is None:
+            # A concurrent report won: answer what it stored.
+            self.speak_stats.duplicates += 1
+            current = await self._repository.get(notification_id)
+            if current is None:
+                raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+            return current
+        self.speak_stats.reports += 1
+        await self._broadcast(changed)
+        return changed
+
     @property
     def instance_fields(self) -> dict[str, str]:
         """This node's Guild instance (``instance_id``/``_name``/``_slug``) for every
@@ -1326,7 +1718,9 @@ class NotificationService(NotificationRecorder):
     async def _broadcast(self, notification: Notification) -> None:
         if self._broadcaster is None:
             return
-        await self._broadcaster.publish(notification_event(notification, self._instance_fields))
+        await self._broadcaster.publish(
+            notification_event(notification, self._instance_fields, rich=self._attachments_enabled)
+        )
 
     # -- Reading -----------------------------------------------------------
 
@@ -1477,10 +1871,61 @@ class NotificationService(NotificationRecorder):
         scope = NotificationScope.for_principal(principal)
         if notification is None or not scope.allows_notification(notification):
             raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        if variant is NotificationImageVariant.STANDBY:
+            return await self._standby_image(notification_id)
         content = await self._images.get_content(notification_id, variant)
         if content is None:
             raise NotificationNotFoundError(f"Notification {notification_id} has no stored image")
         return content
+
+    def standby_link(self, notification_id: UUID) -> str | None:
+        """The signed StandBy image link the feed serves with a stored image (LEX-3052
+        r1); ``None`` when this node serves none (``notifications.images.standby_links``)."""
+        if self._standby_links is None:
+            return None
+        return self._standby_links.link(notification_id)
+
+    async def standby_image_by_link(
+        self, notification_id: UUID, *, expires: int, signature: str
+    ) -> NotificationImageContent:
+        """The StandBy rendition for whoever holds a valid signed link, with no
+        principal: the link is the authority, for this one rendition only.
+
+        Raises :class:`StandbyLinkError` for a link this node did not sign, or one
+        that expired or names another notification.
+        """
+        if self._standby_links is None:
+            raise StandbyLinkError("This node serves no StandBy image links")
+        self._standby_links.verify(notification_id, expires, signature)
+        if await self._repository.get(notification_id) is None:
+            raise NotificationNotFoundError(f"Notification not found: {notification_id}")
+        return await self._standby_image(notification_id)
+
+    async def _standby_image(self, notification_id: UUID) -> NotificationImageContent:
+        """The StandBy rendition (LEX-3052), rendered from the stored original.
+
+        Raises :class:`NotificationImageError` when this Forge has no renderer or the
+        rendition cannot be made within its bounds.
+        """
+        if self._image_renderer is None:
+            raise NotificationImageError(
+                "This Forge renders no StandBy images (no notification image renderer)"
+            )
+        cached = self._standby_cache.get(notification_id)
+        if cached is not None:
+            self._standby_cache.move_to_end(notification_id)
+            return cached
+        original = await self._images.get_content(
+            notification_id, NotificationImageVariant.ORIGINAL
+        )
+        if original is None:
+            raise NotificationNotFoundError(f"Notification {notification_id} has no stored image")
+        rendered = await self._image_renderer.standby(original.content)
+        if self._standby_cache_entries:
+            self._standby_cache[notification_id] = rendered
+            while len(self._standby_cache) > self._standby_cache_entries:
+                self._standby_cache.popitem(last=False)  # Rendered again if asked again.
+        return rendered
 
     async def list_deliveries(
         self, principal: Principal, notification_id: UUID

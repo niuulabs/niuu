@@ -30,6 +30,7 @@ from niuu.domain.notifications import (
     AGENT_KINDS,
     ASK_DEFAULT_NONE,
     ASK_ITEM_ID_PATTERN,
+    IDEMPOTENCY_KEY_PATTERN,
     MAX_ASK_BYTES,
     MAX_ASK_HEADER_CHARS,
     MAX_ASK_ITEM_ID_CHARS,
@@ -38,6 +39,9 @@ from niuu.domain.notifications import (
     MAX_ASK_OPTION_LABEL_CHARS,
     MAX_ASK_OPTIONS,
     MAX_ASK_TEXT_CHARS,
+    MAX_ATTACHMENT_ALT_CHARS,
+    MAX_ATTACHMENT_LABEL_CHARS,
+    MAX_ATTACHMENTS,
     MAX_BODY_CHARS,
     MAX_CORRELATION_ID_CHARS,
     MAX_IMAGE_ALT_CHARS,
@@ -50,9 +54,13 @@ from niuu.domain.notifications import (
     MAX_TITLE_CHARS,
     PRESENTED_FILE_ID_PATTERN,
     QUESTION_REF_PATTERN,
+    STREAM_PATTERN,
+    AttachmentRole,
+    NotificationDeliveryLevel,
     NotificationDraft,
     NotificationKind,
     NotificationLinkKind,
+    NotificationSensitivity,
     NotificationSeverity,
     NotificationSource,
     QuestionAction,
@@ -71,6 +79,12 @@ from niuu.domain.session_description import (
     DESCRIPTION_MAX_CHARS,
     SHORT_DESCRIPTION_MAX_CHARS,
 )
+from niuu.domain.session_icon import (
+    ICON_INPUT_TYPES_TEXT,
+    ICON_MAX_INPUT_PX,
+    ICON_MIN_INPUT_PX,
+    ICON_SIZE,
+)
 from niuu.domain.workflow_step import (
     STEP_ENDINGS,
     WAITING_ON_KINDS,
@@ -80,6 +94,7 @@ from niuu.domain.workflow_step import (
 )
 from niuu.forge_mcp.guidance import (
     COMPACT_NOTIFICATION_GUIDANCE,
+    NOTIFICATION_ATTACHMENT_GUIDANCE,
     NOTIFICATION_IMAGE_GUIDANCE,
     NOTIFICATION_TRIGGER_GUIDANCE,
     QUESTION_GUIDANCE,
@@ -101,7 +116,10 @@ from niuu.forge_mcp.question_lint import LintedNotification, lint_question
 
 # Wire-format patterns Forge itself enforces (request ids) or that keep ids from
 # being spliced into a REST path; they are protocol shape, not tunables.
-_REQUEST_ID_PATTERN = r"^[A-Za-z0-9._:-]{1,200}$"
+_REQUEST_ID_PATTERN = IDEMPOTENCY_KEY_PATTERN
+#: How a refused tool call's arguments are reported as data (the REST equivalent).
+VALIDATION_ERROR_STATUS = 422
+VALIDATION_ERROR_CODE = "validation"
 _ROLE_PATTERN = r"^[a-z][a-z0-9_-]{0,39}$"
 _INSTANCE_ID_PATTERN = r"^[A-Za-z0-9._:-]{1,100}$"
 _MCP_REQUEST_ID_PREFIX = "fmcp-"
@@ -162,6 +180,8 @@ class _NoArgs(_Args):
 
 class _NotifyArgs(NotificationDraft):
     model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str | None = Field(default=None, pattern=_REQUEST_ID_PATTERN)
 
     @field_validator("kind")
     @classmethod
@@ -439,6 +459,24 @@ class _FindPeopleArgs(_Args):
     topic: str | None = Field(default=None, min_length=1)
 
 
+class _SetSessionIconArgs(_Args):
+    path: str | None = None
+    file_id: str | None = Field(default=None, pattern=PRESENTED_FILE_ID_PATTERN)
+    clear: bool = False
+
+    @model_validator(mode="after")
+    def _one_source(self) -> _SetSessionIconArgs:
+        chosen = [self.path is not None, self.file_id is not None, self.clear]
+        if sum(chosen) != 1:
+            raise ValueError(
+                "pass exactly one of path (an image file), file_id (a presented image) "
+                "or clear: true"
+            )
+        if self.path is not None and not self.path.strip():
+            raise ValueError("path must not be blank")
+        return self
+
+
 # --------------------------------------------------------------------------- schemas
 
 _SESSION_ID_SCHEMA = {
@@ -671,6 +709,93 @@ _NOTIFY_SCHEMA = _object(
                 "records the intent; the user's phone decides whether and when to speak it."
             ),
         },
+        "attachments": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_ATTACHMENTS,
+            "description": (
+                "Documents the notification carries (the document is the notification): "
+                "files you presented with present-file, or https URLs Forge copies now. "
+                "Exactly one is primary, the tap target: the one you mark, else the first."
+            ),
+            "items": _object(
+                {
+                    "file_id": {
+                        "type": "string",
+                        "pattern": PRESENTED_FILE_ID_PATTERN,
+                        "description": "The file_id present-file returned.",
+                    },
+                    "url": {
+                        "type": "string",
+                        "pattern": "^https://",
+                        "maxLength": MAX_LINK_URL_CHARS,
+                        "description": "An https:// URL of a file already online.",
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": [role.value for role in AttachmentRole],
+                        "description": "primary (opened on tap) or supporting.",
+                    },
+                    "label": {
+                        "type": "string",
+                        "maxLength": MAX_ATTACHMENT_LABEL_CHARS,
+                        "description": "Short name shown on the chip, e.g. 'Digest 14:00'.",
+                    },
+                    "alt": {
+                        "type": "string",
+                        "maxLength": MAX_ATTACHMENT_ALT_CHARS,
+                        "description": "What the file shows, for an image.",
+                    },
+                }
+            ),
+        },
+        "details": {
+            "type": "string",
+            "description": (
+                "Longer Markdown (at most 32 KiB) shown when the notification is opened; "
+                "never on the lock screen."
+            ),
+        },
+        "sensitivity": {
+            "type": "string",
+            "enum": [value.value for value in NotificationSensitivity],
+            "description": (
+                "normal (default) or private: only when the content itself is sensitive. "
+                "Stored and shown in the app's feed. Push alerts do not act on it yet: the "
+                "lock screen still shows the title and body, so keep secrets out of both."
+            ),
+        },
+        "delivery": {
+            "type": "string",
+            "enum": [value.value for value in NotificationDeliveryLevel],
+            "description": (
+                "auto (default, from kind), alert, passive (routine reports, digests) or "
+                "silent. Stored and shown in the app's feed. Push alerts do not act on it "
+                "yet: a notification your push rules match still alerts as usual."
+            ),
+        },
+        "stream": {
+            "type": "string",
+            "pattern": STREAM_PATTERN,
+            "description": "Grouping key, e.g. 'digest'; this session when omitted.",
+        },
+        "supersedes": {
+            "type": "string",
+            "maxLength": MAX_CORRELATION_ID_CHARS,
+            "description": (
+                "The correlation_id of an earlier notification this one replaces "
+                "(the newer digest replaces the older)."
+            ),
+        },
+        "idempotency_key": {
+            "type": "string",
+            "pattern": _REQUEST_ID_PATTERN,
+            "description": (
+                "Optional: your own id for this notification (a cron run, a digest slot). "
+                "Sending again with the same key returns the notification already "
+                "recorded instead of a second one."
+            ),
+        },
         "question": {
             "type": "boolean",
             "description": (
@@ -724,13 +849,16 @@ Notify the user about THIS session. The notification appears inline in the \
 conversation, in the Forge Notifications feed across every session and host, and \
 may reach the user's phone or chat through their delivery rules.
 
-Link artifacts (PR URLs, files you presented with present-file via kind=file and \
-file_id, other sessions) in `links`. Attach an image with `image: {file_id}` from \
-present-file, or `image: {url}`, and add `alt` text.
+Link artifacts (PR URLs, other sessions) in `links`. Attach documents (a report, \
+digest, PDF, Markdown, HTML page, image) with `attachments` (see below); a single \
+picture may still go in `image: {file_id}` or `image: {url}` with `alt` text.
 
-Returns {notification_id, turn_id, session_seq, state}. state=committed means \
-Forge recorded it; state=pending means it is saved in this session's durable log \
-and will reach Forge automatically when Forge is reachable — do not resend it."""
+Returns {notification_id, turn_id, session_seq, state, attachments}. state=committed \
+means Forge recorded it; state=pending means it is saved in this session's durable \
+log and will reach Forge automatically when Forge is reachable — do not resend it; \
+state=duplicate means an earlier call with the same idempotency_key recorded it. \
+attachments lists each attached file as Forge keeps it: {index, file_id, kind, mime, \
+size, sha256, state}."""
 _NOTIFY_DESCRIPTION += (
     "\n\n"
     + NOTIFICATION_TRIGGER_GUIDANCE
@@ -740,6 +868,8 @@ _NOTIFY_DESCRIPTION += (
     + QUESTION_GUIDANCE
     + "\n\n"
     + COMPACT_NOTIFICATION_GUIDANCE
+    + "\n\n"
+    + NOTIFICATION_ATTACHMENT_GUIDANCE
     + "\n\n"
     + NOTIFICATION_IMAGE_GUIDANCE
 )
@@ -786,11 +916,11 @@ Record a notification in the Forge Notifications feed for a session you own \
 is not added to the session's transcript. It appears in the feed across every \
 host and may reach the owner's phone or chat through their delivery rules.
 
-Link artifacts in `links`. Attach an image with `image: {file_id}` from \
-present-file, or `image: {url}`, and add `alt` text.
+Link artifacts in `links`. Attach documents with `attachments` (see below); a single \
+picture may still go in `image: {file_id}` or `image: {url}` with `alt` text.
 
 idempotency_key is required: retrying with the same key returns the notification \
-already recorded. Returns {notification_id, seq, session_id, state}."""
+already recorded. Returns {notification_id, seq, session_id, state, attachments}."""
 _FEED_NOTIFY_DESCRIPTION += (
     "\n\n"
     + NOTIFICATION_TRIGGER_GUIDANCE
@@ -800,6 +930,8 @@ _FEED_NOTIFY_DESCRIPTION += (
     + QUESTION_GUIDANCE
     + "\n\n"
     + COMPACT_NOTIFICATION_GUIDANCE
+    + "\n\n"
+    + NOTIFICATION_ATTACHMENT_GUIDANCE
     + "\n\n"
     + NOTIFICATION_IMAGE_GUIDANCE
 )
@@ -920,6 +1052,37 @@ _DESCRIBE_SESSION_SCHEMA = _object(
             "type": ["string", "null"],
             "description": "Fuller status in markdown: progress, decisions, next steps. "
             "null clears it.",
+        },
+    }
+)
+
+
+_SET_SESSION_ICON_DESCRIPTION = (
+    "Register your own Forge session's icon, shown for the session on every device (the "
+    "phone shows pinned sessions as an icon grid). Set once when the session starts, if "
+    "it has a clear identity (a project, a person, a product). Never generate a new icon "
+    "every turn. Pass `path` (an image file in your workspace or home), or `file_id` (an "
+    f"image you already showed with present-file), or `clear: true` to remove it. The "
+    f"image must be a {ICON_INPUT_TYPES_TEXT}, square (1:1), {ICON_MIN_INPUT_PX} to "
+    f"{ICON_MAX_INPUT_PX} px on a side and at most 2 MiB; Forge stores it as a "
+    f"{ICON_SIZE}x{ICON_SIZE} PNG. Setting the same image again changes nothing. This is "
+    "not a notification and interrupts no one."
+)
+
+_SET_SESSION_ICON_SCHEMA = _object(
+    {
+        "path": {
+            "type": "string",
+            "description": "Absolute (or ~) path of a square image in your workspace or home.",
+        },
+        "file_id": {
+            "type": "string",
+            "pattern": PRESENTED_FILE_ID_PATTERN,
+            "description": "The file_id present-file returned for a square image.",
+        },
+        "clear": {
+            "type": "boolean",
+            "description": "true removes the session's icon.",
         },
     }
 )
@@ -1128,6 +1291,12 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         args_model=_AskPersonArgs,
     ),
     ToolSpec(
+        name="set_session_icon",
+        description=_SET_SESSION_ICON_DESCRIPTION,
+        input_schema=_SET_SESSION_ICON_SCHEMA,
+        args_model=_SetSessionIconArgs,
+    ),
+    ToolSpec(
         name="list_notifications",
         description=(
             "List Forge notifications you can see, newest first (bounded). Use it to check "
@@ -1242,7 +1411,9 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             "pass `urgent`. The recipient answers with its `reply` tool, so ask a question when "
             "you want one and tell it what you need. Reuse the same request_id when retrying so "
             "it is never delivered twice (one is generated and returned if you omit it); check "
-            "delivery with message_status. Who you can reach: any session your owner owns, on "
+            "delivery with message_status. A 409 'not delivered' means exactly that: the "
+            "session is starting, stopping or unreachable, and the same request_id may be sent "
+            "again. Who you can reach: any session your owner owns, on "
             "any node of your Guild (a message to another node is relayed by your node). "
             "Sessions of other owners are refused with the reason."
         ),
@@ -2001,6 +2172,40 @@ def _pending_note(request_id: str) -> str:
     )
 
 
+def _forge_error(exc: ForgeApiError) -> dict[str, Any]:
+    """The refusal as data, so a CLI can exit with Forge's status and code (LEX-3058)."""
+    return {"error": {"status": exc.status, "code": exc.code, "detail": exc.detail}}
+
+
+def _validation_error(exc: ValidationError) -> dict[str, Any]:
+    return {
+        "error": {
+            "status": VALIDATION_ERROR_STATUS,
+            "code": VALIDATION_ERROR_CODE,
+            "fields": [
+                {
+                    "field": ".".join(str(loc) for loc in error["loc"]) or "arguments",
+                    "message": error["msg"],
+                }
+                for error in exc.errors()
+            ],
+        }
+    }
+
+
+#: Tools whose refusals also come as data (``structuredContent.error``), for the
+#: forge-notify and present-file --notify commands. Only these: a client that reads
+#: ``structuredContent`` before the text keeps every other tool's guidance text.
+STRUCTURED_ERROR_TOOLS = frozenset({"notify"})
+
+
+def _refusal(tool: str, text: str, error: dict[str, Any]) -> ToolResult:
+    if tool not in STRUCTURED_ERROR_TOOLS:
+        return ToolResult.error(text)
+    # The text rides along, so a client that shows only the structure still shows it.
+    return ToolResult.error(text, structured={"error": {**error["error"], "message": text}})
+
+
 def _validation_text(tool: str, exc: ValidationError) -> str:
     problems = "; ".join(
         f"{'.'.join(str(loc) for loc in error['loc']) or 'arguments'}: {error['msg']}"
@@ -2068,6 +2273,7 @@ class ForgeMcpToolbox:
             "describe_session": self._describe_session,
             "find_people": self._find_people,
             "ask_person": self._ask_person,
+            "set_session_icon": self._set_session_icon,
             "report_artifact": self._report_artifact,
             "request_secret": self._request_secret,
             WORKFLOW_STEP_CLOSE_TOOL: self._workflow_step_close,
@@ -2102,6 +2308,10 @@ class ForgeMcpToolbox:
         gate = _HOST_GATES.get(spec.name)
         return gate is None or gate[0](self._host)
 
+    @property
+    def host(self) -> ForgeMcpHost:
+        return self._host
+
     def list_tools(self) -> list[dict[str, Any]]:
         """Every tool, granted or not, so the model learns why a denied one fails.
 
@@ -2126,11 +2336,11 @@ class ForgeMcpToolbox:
         try:
             args = spec.args_model.model_validate(arguments or {})
         except ValidationError as exc:
-            return ToolResult.error(_validation_text(name, exc))
+            return _refusal(name, _validation_text(name, exc), _validation_error(exc))
         try:
             return await self._handlers[name](args)
         except ForgeApiError as exc:
-            return ToolResult.error(_forge_error_text(name, exc))
+            return _refusal(name, _forge_error_text(name, exc), _forge_error(exc))
         except SecretRequestError as exc:
             return ToolResult.error(f"{name} failed: {exc}")
         except WorkflowStepCloseError as exc:
@@ -2159,8 +2369,34 @@ class ForgeMcpToolbox:
         return self._ok(environment)
 
     async def _notify(self, args: _NotifyArgs) -> ToolResult:
-        linted = lint_question(NotificationDraft.model_validate(args.model_dump()))
-        return self._ok(_with_lint(await self._host.notify(linted.draft), linted))
+        linted = lint_question(
+            NotificationDraft.model_validate(args.model_dump(exclude={"idempotency_key"}))
+        )
+        recorded = await self._host.notify(linted.draft, idempotency_key=args.idempotency_key)
+        return self._ok(_with_lint(recorded, linted))
+
+    async def notify_storage_full(self, arguments: dict[str, Any], *, detail: str) -> ToolResult:
+        """``notify`` with these arguments, sent text-only: staging its files was refused
+        because the store is full (the shell shims' path, LEX-3065 r2). Validated and
+        linted exactly as ``notify``; refusals come back as data, as they do there."""
+        if self._handlers["notify"] != self._notify:
+            return ToolResult.error(
+                "a text-only storage-full send needs the session's own broker (transcript mode)"
+            )
+        try:
+            args = _NotifyArgs.model_validate(arguments)
+        except ValidationError as exc:
+            return _refusal("notify", _validation_text("notify", exc), _validation_error(exc))
+        linted = lint_question(
+            NotificationDraft.model_validate(args.model_dump(exclude={"idempotency_key"}))
+        )
+        try:
+            recorded = await self._host.notify_storage_full(
+                linted.draft, detail=detail, idempotency_key=args.idempotency_key
+            )
+        except ForgeApiError as exc:
+            return _refusal("notify", _forge_error_text("notify", exc), _forge_error(exc))
+        return self._ok(_with_lint(recorded, linted))
 
     async def _feed_notify(self, args: _FeedNotifyArgs) -> ToolResult:
         session_id = args.session_id or self._host.session_id
@@ -2188,6 +2424,7 @@ class ForgeMcpToolbox:
                     "session_id": recorded.get("session_id"),
                     "source": recorded.get("source"),
                     "state": "committed",
+                    "attachments": recorded.get("attachment_receipts") or [],
                 },
                 linted,
             )
@@ -2252,6 +2489,29 @@ class ForgeMcpToolbox:
         if args.topic is not None:
             payload["topic"] = args.topic
         return self._ok(payload)
+
+    async def _set_session_icon(self, args: _SetSessionIconArgs) -> ToolResult:
+        session_id = self._host.session_id
+        if not session_id:
+            return ToolResult.error(
+                "set_session_icon sets your own Forge session's icon, and this agent is "
+                "not running in one."
+            )
+        if args.clear:
+            await self._client.clear_icon(session_id)
+            return self._ok({"session_id": session_id, "icon_etag": None, "cleared": True})
+        if args.path is not None:
+            data = await self._host.read_icon_file(args.path)
+        else:
+            data = await self._host.read_presented_file(str(args.file_id))
+        stored = await self._client.set_icon(session_id, data)
+        return self._ok(
+            {
+                "session_id": session_id,
+                "icon_etag": stored.get("icon_etag"),
+                "size": stored.get("size"),
+            }
+        )
 
     # -- reads
 

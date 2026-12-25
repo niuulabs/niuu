@@ -397,7 +397,8 @@ served on the read wire and the live event exactly as sent. The answer is an ord
 message to the asking session: `POST /sessions/{id}/messages` with a stable
 `request_id` (through the Guild facade, `?scope=local` pins the session's node): 200
 delivered, 202 pending, the same id with different content 409 (`request_id_conflict`;
-409 also when the pod is unreachable). Delivery is not resolution: the asking session confirms it later with
+409 also when it was not delivered because the session is starting, stopping or unreachable:
+`x-forge-error-code` says which, and the same `request_id` may be sent again). Delivery is not resolution: the asking session confirms it later with
 `about_question` (`resolved`).
 
 **One answer for every device (LEX-1932).** A client that knows the route answers through
@@ -405,7 +406,7 @@ delivered, 202 pending, the same id with different content 409 (`request_id_conf
 `{request_id, device_id, device_label, content, answers?}`. `device_id` is the install's
 opaque id (1–64 chars), `device_label` what the app shows (`iPhone`, `iPad`, `Mac`), `content`
 the message the asking session receives and `answers` the structured answer per ask item,
-kept as sent. The node that recorded the question keeps its state (migration 000097):
+kept as sent. The node that recorded the question keeps its state (migration 000129):
 
 | Case | Answer |
 |---|---|
@@ -414,6 +415,7 @@ kept as sent. The node that recorded the question keeps its state (migration 000
 | A different answer | `409 {detail: {code: "question_answered", question}}`; `question` carries the first answer and `answered_by: {device_id, device_label}`. Nothing is delivered. |
 | Resolved or withdrawn | `409 {detail: {code: "question_closed", question}}` (`question` null when the notice was resolved by hand, e.g. by an older client). |
 | Recorded, not delivered | The delivery status with `detail.code: "answer_not_delivered"`; retry with the same `request_id`. |
+| Recorded, delivery unconfirmed | `503` with `detail.code: "answer_unconfirmed"`: the session's broker may have it. `detail.message` says whether to check the conversation first (a broker that keeps no delivery record) or to retry with the same `request_id` (Forge could not record the outcome). |
 | Not a question, or a runtime question | 422 (a runtime question is answered on the session socket). |
 
 `question` is `{ref, notification_id, state, answered_by, at, answer}`. The asking session's
@@ -499,3 +501,182 @@ that repeats the rules above.
 `GET /sessions/{id}/notifications`, the submit response, and the
 `session_notification` live event (§5); `null` when the notification has none. The
 MCP `list_notifications` summary includes it when set.
+
+**Spoken (LEX-3067).** A voice client that spoke it reports
+`PUT /notifications/{id}/spoken` (owner only, idempotent, first report wins; contract in
+`docs/operator/forge-notifications.md`, "Spoken reports"). The item then carries
+`spoken_at` (ISO-8601, `null` until reported; one of the rich keys of §14, absent while
+they are off) and the phone alert goes out passive.
+
+## 14. Documents: attachments and the rich fields (shared, LEX-3057)
+
+The document is the notification: an agent attaches the file it made and one tap opens
+it. Every field below is optional, so every older call stays valid. The MCP `notify`
+tool (transcript and feed modes) and `POST /sessions/{id}/notifications` accept them.
+The fixture shared with the app is `tests/fixtures/notify-attachments-golden.json`.
+
+**Input.**
+
+| Field | Rule |
+|---|---|
+| `attachments` | 1-6 items, each `{"file_id": "pf_…"}` (a file **this session** presented) **or** `{"url": "https://…"}` (no credentials), plus optional `role` (`primary`/`supporting`), `label` (≤200) and `alt` (≤300). Exactly one is primary: the one marked, else the first; two marked is an error. Extra keys (a host `path`) are refused. |
+| `details` | Markdown, ≤32 KiB UTF-8. Shown in the app and the expanded notification; never sent to APNs. |
+| `sensitivity` | `normal` (default) or `private`: the agent marks content sensitive. The push alert (S3, LEX-3059) then reads "Lexi" / "New document from <agent>" (or "New notification from <agent>" without attachments), with no title, summary, file name or image URL in the payload; the ids and the deep link stay, so the tap still opens it. The Live Activity shows the same line and the StandBy show leaves it out. |
+| `delivery` | `auto` (default), `alert`, `passive` or `silent`. The push gateway (LEX-3059): `passive` sends `interruption-level: passive`, no sound, `apns-priority` 5; `silent` sends no alert (the feed, a running Live Activity, widget and background refresh still happen; it never push-starts an activity); `alert` and `auto` keep the kind rule (time-sensitive for attention, decision and error), except that `auto` makes an `info` notice with a ready attachment passive (`push.gateway.alerts.passive_document_kinds`). An explicit `passive`/`alert` passes `alerts.kinds`; quiet hours make a new-shape alert passive. |
+| `stream` | `[a-z0-9-]{1,40}`, a grouping key. Served as the session id when omitted. |
+| `supersedes` | A `correlation_id`. Every earlier notification of the same owner **in the same stream** with that correlation id gets `superseded_by` = this one, in the new notification's own transaction (and is re-sent on the live stream). Without an explicit `stream`, that is the sending session's earlier notifications only. |
+
+**Limits, checked when the notification is sent.** One file ≤50 MiB, all files ≤100
+MiB. A refusal fails the whole send and nothing is kept: `404 attachment_not_found`
+(a `file_id` this session never presented, or one Forge holds no durable copy of),
+`413 attachment_too_large` / `attachments_too_large`, `422 attachment_url_refused`
+(the URL could not be copied; the reason is in the message), `503
+attachments_unavailable` (this Forge has no presented-file store), `429
+attachment_rate_limited` (the session added more than
+`notifications.attachments.session_staging_bytes_per_hour` of new bytes in the last
+hour, 500 MiB by default), `507 storage_full` (the presented-file store's
+`presented_files.max_total_bytes` is reached). The hourly budget counts only bytes a
+send adds to the store: url copies, and pins that must be full copies (no hard
+links). Re-sending a file the session presented adds nothing and costs nothing. The
+bytes are reserved before the send goes on, so two concurrent sends of one session
+cannot both fit, and a send that fails gives them back. All url copies of one send share one
+deadline, `notifications.attachments.fetch_timeout_seconds` (every hop and byte; no
+proxy from the environment; https and no credentials on every redirect). HTTP answers
+carry `detail: {code, message}`; the MCP tool returns the message as its error. A
+send that fails **after** staging (the database is down when it is recorded) releases
+the url copies and the new pins it made.
+
+**Kind.** Detected from the bytes, never the name: `image` (png/jpeg/gif/webp/heic),
+`pdf`, `html`, `markdown` (text named `.md`), `text`, `media` (mp4/m4a/mov/mp3),
+`office` (docx/xlsx/pptx/key/pages/numbers), `other`. A `report.pdf` whose bytes are
+HTML is `html` and is served as `text/html` under `Content-Security-Policy: sandbox`.
+
+**Storage.** The bytes live in Forge's durable presented-file store (§F2), the same
+store `present-file` writes. A `url` is fetched once at send time (https on every hop;
+public hosts unless `notifications.attachments.allow_private_networks`) and stored as a
+new presented file of the session. Each attached file is **pinned**: a hard link at
+`{store}/_pinned/{sha256}`, so deleting the session removes only its own copy and the
+attachment stays. Where the filesystem has no hard links the pin is a full copy,
+admitted under `presented_files.max_total_bytes` like any other copy (`507
+storage_full` at send time; `state: missing`, counted, when a turn is recorded).
+Attachments a notification references are kept forever (D2); identical bytes are kept
+once; the quota counts pinned bytes too. A pin or url copy that **no** notification
+references (its send failed, or a broker staged and never wrote the turn) is freed by
+a sweep once it was last staged more than
+`notifications.attachments.unreferenced_grace_seconds` ago (24 h, at least 1 h;
+every `sweep_interval_seconds`, 1 h). Staging a file again, including a url copy by
+its returned `file_id`, renews it. Freeing never races a notification being recorded:
+the projection holds each digest it resolves until its transaction returns, and the
+sweep or a failed send's release decides each digest under its lock, reading the
+references again and re-checking that nothing renewed it since. A url copy a
+recorded notification references is never released, even when a later step of that
+send fails. The counters are on `GET /health` under
+`notification_attachments`. Rows live in
+`forge_notification_attachments` (migration `000131`, which also adds
+`forge_notifications.superseded_by_notification_id`).
+
+**Transcript notify.** The broker first makes sure Forge holds a durable copy of each
+`file_id` (uploading it now if the present-file upload has not landed), then calls
+`POST /sessions/{id}/notifications/attachments` (`forge:notify`, own session only; the
+Guild facade routes it to the session's node and passes its answer through whole).
+Both run under one deadline, `forge_mcp.attachments_timeout_s`; past it the call fails
+and no turn is written. The layers outwait each other, and a config that breaks the
+order is refused at start: node url copies (`fetch_timeout_seconds`, 60 s) < Guild
+facade (`guild_notification_attachment_timeout_seconds`, 90 s) < broker
+(`attachments_timeout_s`, 120 s) < the stdio tool call
+(`broker_request_timeout_s`, 150 s) < the engine (`tool_timeout_s`, 180 s), so a slow
+but legal send is never reported as a timeout while it still commits. An old-shape
+`notify` with `image.file_id` or file links gets the same durable upload first (within
+`presented_durable.inline_upload_timeout_seconds`); if that fails the send still goes,
+with `attachments_warning` naming the file. The broker first asks whether Forge lists
+those files as attachments, with an empty staging call (`{"attachments": []}` answers
+`{enabled, attachments: []}` and stages nothing); when it does not (the flag is off,
+or an older Forge has no such route), the old call behaves exactly as before: no wait
+and no warning.
+Forge checks, copies and pins, and answers `{enabled, attachments: [{index, file_id,
+role, kind, name, mime, size, sha256, label, alt, state}]}`. The turn then names only
+`file_id`s. With `enabled: false` the broker sends without them and says so in
+`attachments_warning`.
+
+**Legacy mapping (new rows).** A notification without `attachments` whose `image` is a
+`file_id` gets it as its primary attachment, and every `links[kind=file]` with a
+present-file id as a supporting one. `image` and `links` are served exactly as before.
+A legacy file Forge does not hold is recorded `state: missing` (and logged once),
+never dropped; old rows are backfilled later (S9). A replayed projection resolves
+nothing again.
+
+**Returned.** MCP `notify`: `{notification_id, …, state, attachments: [{index, file_id,
+kind, mime, size, sha256, state}]}`. A transcript `notify` may carry an optional
+`idempotency_key` (LEX-3058): the turn id is then derived from the session and the key,
+so a retry returns the notification Forge stored with `state: duplicate`, in the shape the
+first answer had (`session_seq`, full attachment receipts), and Forge's projection, keyed by
+the derived notification id, dedupes too. A key is a duplicate only when Forge stored its
+first send: a refused log entry is sent again, an unconfirmed one answers `pending`, and
+after a broker restart the broker asks Forge (`ids=`); a failed lookup fails the call. A
+refused `notify` call's MCP result carries `structuredContent: {"error": {status, code,
+detail | fields, message}}` (`message` is the text result), which the
+`present-file --notify` and `forge-notify` commands print and exit 1 on; other tools'
+refusals stay text only. The submit response is the item plus
+`attachment_receipts` in that shape.
+
+**Read.** Every item (feed, session list, submit, live event) carries `details`,
+`sensitivity`, `delivery`, `stream`, `supersedes`, `superseded_by`, `spoken_at` (§13) and
+`attachments: [{index, role, kind, name, mime, size, label, alt, content_url,
+thumb_url, poster, state, expires_at}]`. `thumb_url` and `poster` (`{w, h}`, the
+thumbnail's pixel size) are null until the attachment's thumbnail is rendered, and stay
+null for kinds without one (text, media, office, other) or when it failed (see
+**Thumbnails**); `expires_at` is always null. `state` is `ready` or `missing`.
+
+**Route.** `GET /api/v1/forge/notifications/{id}/attachments/{i}` serves the pinned
+bytes with the detected type (`; charset=utf-8` for text), `X-Content-Type-Options:
+nosniff`, `Content-Security-Policy: sandbox` (not for PDF), `Cache-Control: private,
+max-age=86400, immutable`, `ETag: "<sha256>"` and range requests. It works after the
+session is deleted and without its broker, for exactly those who may read the item;
+404 otherwise. `If-None-Match` naming the ETag answers 304. Through the Guild facade
+every `content_url` (and every non-null `thumb_url`) carries `instance_id=<owning
+node>`, and the facade streams the node's answer without holding it: `Range`,
+`If-Range` and `If-None-Match` go to the node, and its 200/206/304 come back with
+`Content-Range`, `Accept-Ranges`, `Content-Length` and the safety headers.
+
+**Thumbnails (LEX-3062).** Forge renders a thumbnail of each `image`, `pdf`, `html` and
+`markdown` attachment in the background after the notification is recorded (image: 1024
+px long side; PDF: page 1; HTML: the top 1024x1366 with JavaScript off and no network;
+Markdown: rendered in the Lexi preview style, then as HTML), at most 512 KiB, PNG or
+JPEG. The send never waits for it. When it is ready the item's `thumb_url` becomes
+`/api/v1/forge/notifications/{id}/attachments/{i}/thumb` and `poster` its `{w, h}`, and
+the item is sent again on the live stream (`session_notification`, same `id`) once
+the last of its pending thumbnails has settled, and not while its `image` is still
+`pending` (the image's own announcement then carries the thumbnails). A settle does not
+move `seq`: a client that missed the live event sees the thumbnail on its next read.
+`GET …/attachments/{i}/thumb` answers 200 with the bytes (read access as the
+attachment, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`,
+`Cache-Control: private, max-age=86400, immutable`, `ETag: "<sha256 of the
+thumbnail>"`, 304 on a matching `If-None-Match`) and 404 while it is pending, when it
+failed and for kinds without one. It works after the session is deleted.
+
+**Flag.** `notifications.attachments.enabled` (default `true`). Off: the fields above
+are accepted and ignored, nothing is pinned, and no item (feed, session list, submit,
+live event) carries any of the keys this section added: the old shape exactly. On without
+`presented_files.enabled`: sends with `attachments` are refused (503) with that remedy.
+
+**Push (S3, LEX-3059).** The Guild push gateway turns the rich fields into the alert:
+
+| Field | Alert |
+|---|---|
+| attachments | Only **ready** attachments count (a `missing` one opens to nothing): the primary is the ready one marked primary, else the first ready one; none ready → a text alert as before. `aps.category` `FORGE_ARTIFACT` (`alerts.artifact_category`), except a question or an attention kind (decision, attention, error), which keeps `alerts.category` and so its actions; `deepLink` `lexichat://artifact/<notification id>/<primary index>?inst=<instance>&session=<session>` (the app's `V2DeepLink.artifact`; no `turn`); `art: {n, primary: {i, k, name?, size?, thumb}}`; `mutable-content: 1` when the primary has a thumbnail. Text notices keep `FORGE_ACTIVITY` and the activity link. |
+| every alert | `aps.alert.subtitle` names the sender: the registered agent's first alias (`push.gateway.agent_directory`, else the StandBy registry), else a ticket key in the session name (`alerts.ticket_prefixes`, `lex-3048-x` → `LEX-3048`), else the session name. Left out when the title already names it. |
+| `stream` | `aps.thread-id` `stream:<stream>` when one was sent; else the session id, as before. |
+| `delivery` | see the table above and the rules below. |
+| `supersedes` | `apns-collapse-id` is the one the superseded notification's alert used (the newest earlier one of the same owner, node and stream with that `correlation_id`), so a whole chain shares one id and the newer alert replaces the older one. No earlier one recorded: its own id (counted in `supersedes_unmatched`). Questions keep their ref. An older alert of the chain not yet sent (pending, or waiting to retry) is settled `suppressed` once a newer one is recorded, so a retry never re-sends stale content over it (`alerts_superseded`). |
+| `sensitivity: private` | title `Lexi`, body `New document from <sender>` / `New notification from <sender>`, no subtitle, no `image_url`, no StandBy thumbnail, `art` without `name`, `private: true`, `mutable-content: 1`. |
+
+An old-shape notification (none of these fields set) gets the payload the gateway built
+before, byte for byte, apart from the subtitle naming the agent or ticket
+(`tests/fixtures/push-alert-old-shape-base-8050c5aa5.json`). The 4 KB cap, the 900 s
+age limit and the rate limit are unchanged (a passive alert counts as one). Quiet hours
+hold an old-shape alert back as before; a **new-shape** one (an explicit `delivery`, or
+attachments) that they would hold back is sent `passive` instead (`alerts_quiet_passive`).
+An explicit `delivery: passive` or `alert` passes `alerts.kinds` (severity, sources, age,
+rate limit and quiet hours still apply); `auto` keeps the kind filter. `silent` never
+push-starts a Live Activity and never becomes a StandBy slide; a running activity is
+still updated.

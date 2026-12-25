@@ -150,6 +150,7 @@ class InMemorySessionRepository(SessionRepository):
 
     def __init__(self):
         self._sessions: dict[UUID, Session] = {}
+        self._icons: dict[UUID, tuple[str, dict[int, bytes]]] = {}
 
     async def create(self, session: Session) -> Session:
         self._sessions[session.id] = session
@@ -195,11 +196,16 @@ class InMemorySessionRepository(SessionRepository):
             key=lambda s: s.created_at,
         )
 
-    async def update(self, session: Session) -> Session:
+    async def update(self, session: Session, *, opens_launch: bool = False) -> Session:
         current = self._sessions[session.id]
         config = dict(session.workload_config)
         if session.coordination_revision != current.coordination_revision:
             config.pop("project_context", None)
+        if not opens_launch:
+            # As Postgres: only a start opening a launch writes the forge_mcp block.
+            config.pop("forge_mcp", None)
+            if "forge_mcp" in (current.workload_config or {}):
+                config["forge_mcp"] = current.workload_config["forge_mcp"]
         updated = session.model_copy(
             update={
                 "coordination": current.coordination,
@@ -213,6 +219,7 @@ class InMemorySessionRepository(SessionRepository):
                 "startup": current.startup,
                 "hosted_by": current.hosted_by,
                 "hosted_port": current.hosted_port,
+                "icon_etag": current.icon_etag,
             }
         )
         self._sessions[session.id] = updated
@@ -257,6 +264,27 @@ class InMemorySessionRepository(SessionRepository):
         updated = current.model_copy(update=updates)
         self._sessions[session_id] = updated
         return updated
+
+    async def set_icon(self, session_id, icon, now):
+        current = self._sessions.get(session_id)
+        if current is None:
+            return None
+        etag = icon.etag if icon is not None else None
+        if icon is None:
+            self._icons.pop(session_id, None)
+        else:
+            self._icons[session_id] = (icon.etag, dict(icon.renditions))
+        if current.icon_etag == etag:
+            return current
+        updated = current.model_copy(update={"icon_etag": etag, "updated_at": now})
+        self._sessions[session_id] = updated
+        return updated
+
+    async def get_icon(self, session_id, size):
+        stored = self._icons.get(session_id)
+        if stored is None or size not in stored[1]:
+            return None
+        return stored[0], stored[1][size]
 
     async def update_forge_mcp_grants(self, session_id, grants, now):
         current = self._sessions.get(session_id)
@@ -337,6 +365,7 @@ class InMemorySessionRepository(SessionRepository):
     async def delete(self, session_id: UUID) -> bool:
         if session_id in self._sessions:
             del self._sessions[session_id]
+            self._icons.pop(session_id, None)
             return True
         return False
 
@@ -1193,3 +1222,56 @@ class MockEventBroadcaster(EventBroadcaster):
 def broadcaster() -> MockEventBroadcaster:
     """Create a mock event broadcaster."""
     return MockEventBroadcaster()
+
+
+# --------------------------------------------------------------------------- stall report
+# The Forge gate sets faulthandler_timeout (scripts/verify_forge.py STALL_REPORT_S). faulthandler
+# prints thread stacks but not which test, nor the asyncio task a loop teardown waits on (a task
+# that does not end when cancelled hangs pytest-asyncio's runner). This adds both, once, for a
+# test still running after that long. It only reports.
+
+
+def _report_stall(nodeid: str, fd: int) -> None:
+    import asyncio
+    import gc
+    import os
+
+    # pytest captures stderr down to fd 2; write where faulthandler writes (its dup of the
+    # real stderr), so the report reaches the job log.
+    out = os.fdopen(os.dup(fd), "w")
+    out.write(f"\n=== STALLED TEST: {nodeid}\n")
+    loops = [o for o in gc.get_objects() if isinstance(o, asyncio.AbstractEventLoop)]
+    for loop in loops:
+        if loop.is_closed():
+            continue
+        try:
+            tasks = asyncio.all_tasks(loop)
+        except RuntimeError:
+            continue
+        for task in tasks:
+            out.write(f"--- pending task {task!r}\n")
+            task.print_stack(file=out)
+    out.close()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    import threading
+
+    timeout = float(item.config.getini("faulthandler_timeout") or 0)
+    if timeout <= 0:
+        yield
+        return
+    from _pytest.faulthandler import fault_handler_stderr_fd_key
+
+    fd = item.config.stash.get(fault_handler_stderr_fd_key, None)
+    if fd is None:
+        yield
+        return
+    timer = threading.Timer(timeout, _report_stall, args=(item.nodeid, fd))
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
