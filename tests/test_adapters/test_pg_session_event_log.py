@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import asyncpg
+import pytest
 
 from volundr.adapters.outbound.pg_session_event_log import PostgresSessionEventLog
 from volundr.domain.models import SessionLogEntry
@@ -247,6 +248,28 @@ class TestReadAfter:
         _blob_sql, _sessions, hashes = pool.fetch.call_args_list[1][0]
         assert hashes == [kept_sha]
         assert [(row.seq, row.payload) for row in rows] == [(4, {"author": {"user_id": "u-ada"}})]
+
+    @pytest.mark.parametrize(
+        ("kinds", "keys", "indexed"),
+        [
+            ({"user", "user_confirmed"}, {"author"}, True),
+            ({"user"}, {"author"}, True),
+            # The index holds neither of these, so naming its predicate would drop rows.
+            ({"user", "conversation.turn"}, {"author"}, False),
+            ({"user"}, {"author", "type"}, False),
+            ({"result"}, {"type"}, False),
+        ],
+    )
+    async def test_only_a_read_of_human_authors_names_the_author_index(self, kinds, keys, indexed):
+        pool = AsyncMock()
+        pool.fetch.return_value = []
+
+        await PostgresSessionEventLog(pool).read_after_kinds(
+            uuid4(), kinds=frozenset(kinds), payload_keys=frozenset(keys)
+        )
+
+        sql = pool.fetch.call_args[0][0]
+        assert ("l.kind IN ('user', 'user_confirmed') AND l.payload ? 'author'" in sql) is indexed
 
 
 class TestLatestSeq:
