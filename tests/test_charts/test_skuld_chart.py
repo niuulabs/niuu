@@ -1102,6 +1102,8 @@ def test_forge_controls_render_into_valid_skuld_configuration():
             "--set",
             "broker.codexReceiveMaxBytes=123456",
             "--set",
+            "broker.resumeSessionId=01a2b5bc-564a-7012-af03-80d0816fe64b",
+            "--set",
             "broker.claudeSdkMaxMessageBytes=2097152",
             "--set",
             "broker.pi.binary=/opt/pi",
@@ -1120,6 +1122,7 @@ def test_forge_controls_render_into_valid_skuld_configuration():
     assert settings.session.reasoning_effort == "high"
     assert settings.history_hydration_enabled is False
     assert settings.codex_receive_max_bytes == 123456
+    assert settings.session.resume_session_id == "01a2b5bc-564a-7012-af03-80d0816fe64b"
     assert settings.claude_sdk_max_message_bytes == 2097152
     assert settings.pi.binary == "/opt/pi"
 

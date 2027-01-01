@@ -750,14 +750,14 @@ class TmuxInteractiveTransport(CLITransport):
         # and the saved conversation must outlive both. A container killed for memory, a
         # broker restart or a session restart then resumes the conversation instead of
         # opening an empty Claude (atlas engine, 2026-11-24: four OOM kills, four lost
-        # conversations). A resume id from the launch (an imported session) wins.
+        # conversations). It wins over the launch's resume id: an imported session has no
+        # file until it talks, and after that the file names the newer conversation.
         self._conversation_state_path = (
             self._runtime_root / f"{self._session_name}{_CONVERSATION_STATE_SUFFIX}"
         )
         self._conversation_transcript_path: str | None = None
         self._saved_conversation: tuple[str, str | None] | None = None
-        if self._resume_session_id is None:
-            self._restore_saved_conversation()
+        self._restore_saved_conversation()
         self._sweep_task: asyncio.Task[None] | None = None
         self._emit_raw_terminal_output = self._bool_env("SKULD__TMUX_EMIT_RAW_OUTPUT", False)
         self._hook_events_enabled = self._bool_env(
@@ -6515,6 +6515,7 @@ class TmuxInteractiveTransport(CLITransport):
             f"{self._claude_native_session_id} has no transcript at {transcript}; "
             "starting a new conversation",
         )
+        self._resume_session_id = None
         self._claude_native_session_id = None
         self._conversation_transcript_path = None
         self._saved_conversation = None

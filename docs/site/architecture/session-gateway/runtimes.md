@@ -61,6 +61,12 @@ Transports still in code but not offered as a session definition:
 | `sdk_websocket.SdkWebSocketTransport` | Deprecated Claude `--sdk-url` bridge; the CLI connects back to `/ws/cli/{session_id}` |
 | `codex.CodexSubprocessTransport` | One `codex exec` per message (`cli_type: codex`); no resume, no interrupt |
 
+Codex keeps its memory in a thread. `CodexWebSocketTransport` records the thread a session talks
+in under `.skuld/codex/` in its workspace, and a restarted session resumes it. Without a record
+it resumes the id Forge launches it with (`broker.resumeSessionId` in the chart). If Codex never
+stored that thread, the session starts a new one and says so in the conversation; any other
+failure to resume stops the start.
+
 The agent runtime has no transport on this branch. An agent runtime joins a session as a
 room participant instead (see [Channels, rooms and Forge tools](channels-and-tools.md)).
 

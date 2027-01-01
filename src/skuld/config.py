@@ -465,7 +465,7 @@ class SkuldSessionConfig(BaseModel):
         default="",
         description=(
             "Native CLI session/thread id to resume on first start. Set by "
-            "Volundr for sessions imported from an external harness."
+            "Volundr for restarted sessions and ones imported from an external harness."
         ),
     )
 

@@ -1984,12 +1984,21 @@ async def test_restart_in_the_same_broker_resumes_the_captured_conversation(
     await transport.stop()
 
 
-def test_launch_resume_id_wins_over_a_saved_conversation(tmp_path: Path) -> None:
+def test_saved_conversation_wins_over_the_launch_resume_id(tmp_path: Path) -> None:
+    """A container restart repeats the launch, whose id is older than the saved one."""
     state = tmp_path / ".skuld" / "tmux-interactive" / "skuld-test-session.conversation.json"
     state.parent.mkdir(parents=True)
     state.write_text(json.dumps({"session_id": _NATIVE_ID}), encoding="utf-8")
-    imported = "7f1f0c55-0000-4000-8000-000000000001"
+    launched = "7f1f0c55-0000-4000-8000-000000000001"
 
+    transport = FakeTmuxInteractiveTransport(str(tmp_path), resume_session_id=launched)
+
+    argv = transport._interactive_argv()
+    assert argv[argv.index("--resume") + 1] == _NATIVE_ID
+
+
+def test_launch_resume_id_opens_an_imported_conversation(tmp_path: Path) -> None:
+    imported = "7f1f0c55-0000-4000-8000-000000000001"
     transport = FakeTmuxInteractiveTransport(str(tmp_path), resume_session_id=imported)
 
     argv = transport._interactive_argv()
@@ -1997,8 +2006,9 @@ def test_launch_resume_id_wins_over_a_saved_conversation(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("launched", ["", _NATIVE_ID])
 async def test_saved_conversation_without_its_transcript_starts_fresh_and_is_degraded(
-    tmp_path: Path,
+    tmp_path: Path, launched: str
 ) -> None:
     """Claude deletes old transcripts itself; ``--resume`` of a missing one exits the
     pane, so the session starts a new conversation and says so loudly."""
@@ -2011,7 +2021,7 @@ async def test_saved_conversation_without_its_transcript_starts_fresh_and_is_deg
     await _capture_conversation(first, tmp_path / "gone.jsonl")
     await first.stop()
 
-    after = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8082)
+    after = FakeTmuxInteractiveTransport(str(tmp_path), sdk_port=8082, resume_session_id=launched)
     await _collect_events(after)
     await after.start()
 

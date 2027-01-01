@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -41,10 +42,12 @@ from niuu.adapters.cli.runtime import (
 from niuu.adapters.cli.runtime import (
     stop_subprocess as _stop_process,
 )
+from niuu.cap_telemetry import record_degraded
 from niuu.domain.reasoning import MODEL_EFFORTS, normalize_effort, validate_effort
 from niuu.domain.transcript_reducer import TOOL_ENDED_AT
 from niuu.ports.cli import CLITransport, McpServerOutcome, TransportCapabilities
 from skuld.codex_auth import CodexAuthProviderError, CodexAuthProviderPort, HostCodexAuthProvider
+from skuld.session_runtime import write_private_file
 from skuld.tool_images import image_payloads
 from skuld.transports.codex import (
     _codex_usage_components,
@@ -163,6 +166,10 @@ class _CodexTextItem:
 
 
 _MAX_WS_FRAME_BYTES = 1024 * 1024
+# app-server's answer to ``thread/resume`` for an id it has no conversation file for.
+_THREAD_NOT_STORED = "no rollout found for thread id"
+# The session's own record of its thread, in ``.skuld/codex`` (see ``_record_thread``).
+_THREAD_RECORD_SUFFIX = ".thread.json"
 _WS_FRAME_HEADROOM_BYTES = 8 * 1024
 _DEFAULT_MAX_WS_MESSAGE_BYTES = 8 * _MAX_WS_FRAME_BYTES
 _MIN_MAX_WS_MESSAGE_BYTES = _MAX_WS_FRAME_BYTES
@@ -441,7 +448,21 @@ class CodexWebSocketTransport(CLITransport):
         self._mcp_startup_timeout_seconds = mcp_startup_timeout_seconds
         self._mcp_servers = list(mcp_servers or [])
         self._mcp_overrides = build_codex_mcp_overrides(self._mcp_servers)
-        self._resume_session_id = (resume_session_id or "").strip() or None
+        # The thread this session last talked in, in its own record beside the workspace. A
+        # container restart repeats the launch, whose id can be older or absent, so the
+        # record wins over it. Without a session id two sessions could share one record.
+        self._thread_record_path = (
+            Path(workspace_dir)
+            / ".skuld"
+            / "codex"
+            / f"{re.sub(r'[^A-Za-z0-9_.-]', '-', session_id)}{_THREAD_RECORD_SUFFIX}"
+            if session_id
+            else None
+        )
+        self._recorded_thread_id = self._read_thread_record()
+        self._resume_session_id = (
+            self._recorded_thread_id or (resume_session_id or "").strip() or None
+        )
         self._env = session_process_env()
         self._codex_auth_provider = codex_auth_provider or HostCodexAuthProvider()
         self._process_owner = (
@@ -909,11 +930,14 @@ class CodexWebSocketTransport(CLITransport):
         await self._authenticate_codex()
         await self._register_session_skills()
 
+        missing_thread: str | None = None
         if self._resume_session_id:
-            # Imported/external session — reattach to the existing thread
-            # instead of starting a fresh one.
+            # Reattach to the existing thread instead of starting a fresh one.
             resume_params: dict = {
                 "threadId": self._resume_session_id,
+                # The turns of a long thread come back in one frame, over the receive limit.
+                # The broker rebuilds the visible conversation from Forge's log instead.
+                "excludeTurns": True,
             }
             if self._model:
                 resume_params["model"] = self._model
@@ -928,10 +952,23 @@ class CodexWebSocketTransport(CLITransport):
                 # Instructions do not persist on the thread: send them again on every resume.
                 resume_params["developerInstructions"] = instructions
 
-            result = await self._send_rpc("thread/resume", resume_params)
-            self._thread_id = self._thread_response_id(result, expected=self._resume_session_id)
-            logger.info("Codex thread resumed: %s", self._thread_id)
-        else:
+            try:
+                result = await self._send_rpc("thread/resume", resume_params)
+            except RuntimeError as exc:
+                if (
+                    _THREAD_NOT_STORED not in str(exc)
+                    or self._resume_session_id == self._recorded_thread_id
+                ):
+                    raise
+                # Codex stores a thread at its first turn, and Forge keeps the id of one
+                # that never had a turn. This session has no record of talking in it.
+                missing_thread, self._resume_session_id = self._resume_session_id, None
+            else:
+                self._thread_id = self._thread_response_id(result, expected=self._resume_session_id)
+                logger.info("Codex thread resumed: %s", self._thread_id)
+                self._record_thread(self._thread_id)
+
+        if not self._resume_session_id:
             thread_params: dict = {
                 # Native Codex tools such as ``exec`` are Responses API items
                 # that do not appear in the normal ThreadItem history.  Keep
@@ -975,6 +1012,8 @@ class CodexWebSocketTransport(CLITransport):
                 "tools": [],
             }
         )
+        if missing_thread:
+            await self._report_missing_thread(missing_thread)
 
     async def _verify_read_only_mcp_servers(self) -> None:
         """Fail before thread creation if Codex initialized an unapproved server."""
@@ -1026,6 +1065,44 @@ class CodexWebSocketTransport(CLITransport):
                 "Codex read-only MCP isolation failed; disconnected allowed servers "
                 f"{disconnected}, capability-bearing unexpected servers {exposed}"
             )
+
+    def _read_thread_record(self) -> str | None:
+        """Return the thread this session last talked in; None when it never talked.
+
+        A record that cannot be read raises, naming the file: starting without it would
+        leave the agent with an empty memory.
+        """
+        path = self._thread_record_path
+        if path is None or not path.exists():
+            return None
+        try:
+            thread_id = json.loads(path.read_text(encoding="utf-8"))["thread_id"]
+            if not isinstance(thread_id, str) or not thread_id.strip():
+                raise ValueError("it names no thread")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(
+                f"saved Codex thread {path} cannot be read ({exc}); fix or delete it "
+                "to start this session's Codex in a new conversation"
+            ) from exc
+        return thread_id.strip()
+
+    def _record_thread(self, thread_id: str) -> None:
+        """Remember the thread that holds this session's conversation."""
+        path = self._thread_record_path
+        if path is None or thread_id == self._recorded_thread_id:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_private_file(path, json.dumps({"thread_id": thread_id}))
+        self._recorded_thread_id = thread_id
+
+    async def _report_missing_thread(self, missing: str) -> None:
+        """Say in the log, the degraded counter and the conversation that a thread was new."""
+        message = (
+            f"Codex has no stored conversation {missing}, so this session's Codex started "
+            "a new one. If anything was said before, Codex does not remember it."
+        )
+        record_degraded("skuld.codex.resume", message)
+        await self._emit_runtime_notice("codex_thread_missing", message, missing_thread_id=missing)
 
     @staticmethod
     def _thread_response_id(result: dict, *, expected: str | None = None) -> str:
@@ -2841,6 +2918,7 @@ class CodexWebSocketTransport(CLITransport):
                 # A turn/started event may already have consumed this correlation.
                 pass
             raise
+        self._record_thread(params["threadId"])
 
     async def send_control_response(self, request_id: str, response: dict) -> None:
         async with self._answer_lock:
@@ -3432,6 +3510,7 @@ class CodexWebSocketTransport(CLITransport):
         """Resume a previous Codex thread."""
         params: dict = {
             "threadId": thread_id,
+            "excludeTurns": True,
         }
         if self._model:
             params["model"] = self._model
