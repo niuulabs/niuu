@@ -79,6 +79,9 @@ unit (see skuld.memberValues). Every line is indented four spaces, to sit under 
       {{- if .Values.session.initialPromptSender }}
       initial_prompt_sender: {{ .Values.session.initialPromptSender | toJson }}
       {{- end }}
+      {{- if .Values.broker.resumeSessionId }}
+      resume_session_id: {{ .Values.broker.resumeSessionId | quote }}
+      {{- end }}
       {{- if (.Values.team | default dict).conversational }}
       # A team's agent: it talks in its room and hands back no persona outcome.
       conversational: true

@@ -281,6 +281,9 @@ workflowSteps:
   orchestration: ""
 
 broker:
+  # -- The harness's own conversation (Claude session, Codex thread) a restarted session goes
+  # on in. Forge sets it from what the session last reported; empty starts a new one.
+  resumeSessionId: ""
   conversationRecentMaxTurns: 15
   conversationRecentMaxBytes: 262144
   conversationSnapshotMaxBytes: 921600
