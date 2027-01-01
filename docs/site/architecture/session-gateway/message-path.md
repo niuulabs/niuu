@@ -120,7 +120,7 @@ once with its error, so a waiting workflow run fails now, not on a timeout.
 | Store | What | Lifetime |
 |---|---|---|
 | Forge event log (`/sessions/{id}/log`) | Every raw runtime frame, numbered `seq`, stamped at emission | Durable; the source of truth |
-| `.skuld/conversation_<id>.json` in the workspace | The reduced conversation turns | Local cache, rebuilt from the log on start (`history_hydration`) |
+| `.skuld/conversation_<id>.json` in the workspace | The reduced conversation turns | Local cache, rebuilt from the log on start (`history_hydration`); a large tool result restored that way is a placeholder whose text is read from the log when opened |
 | Connect snapshot | Recent turns sent to a new WebSocket | Per connection; bounded by `conversation_snapshot_max_bytes` |
 
 A full buffer (`event_log_max_buffer`) drops the oldest frames and writes a

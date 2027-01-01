@@ -597,8 +597,8 @@ class TestRestart:
         Its ``user`` frames are mostly tool output (paint-locomotive-shed-and-shop held 94
         MiB of them on 2026-12-07, past the 64 MiB budget). The broker reads them only for
         their authors, projected by Forge, so the inbox, the authors and the open-question
-        fold restore however much output the session produced. The conversation fold,
-        which needs that output, still hits the budget loudly and on its own.
+        fold restore however much output the session produced. The conversation is read
+        with placeholders for the large results, so it restores too.
         """
         cap_telemetry.reset_cap_hits()
         before = _inbox_broker(tmp_path, activity="active")
@@ -648,8 +648,13 @@ class TestRestart:
         assert after._peer_inbox_restore_failure is None
         assert after._peer_messages_waiting() is True
         assert after._human_author_ids == {"u-ada", "u-bob"}
-        assert cap_telemetry.degraded_counts() == {"skuld.history.conversation": 1}
-        assert cap_telemetry.cap_hit_counts() == {"history_hydration_max_bytes": 1}
+        assert after._history_incomplete is False
+        assert [turn.content for turn in after._conversation_turns if turn.role == "user"] == [
+            "hello from ada",
+            "hello from bob",
+        ]
+        assert cap_telemetry.degraded_counts() == {}
+        assert cap_telemetry.cap_hit_counts() == {}
 
     async def test_an_inbox_that_could_not_be_restored_refuses_peers_loudly(
         self, tmp_path, monkeypatch

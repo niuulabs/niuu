@@ -49,6 +49,7 @@ from niuu.domain.presented_files import (
 )
 from niuu.domain.presented_placement import ANCHOR_KEY, NAMES_KEY, presenting_call_anchor
 from niuu.domain.text_projection import projection_revision
+from niuu.domain.tool_output import is_tool_output_placeholder, lacks_tool_output
 from niuu.forge_mcp.models import ForgeApiError
 from niuu.room_access import (
     ROOM_CALLER_SESSION_HEADER,
@@ -61,6 +62,7 @@ from skuld.conversation_models import ConversationTurn, turn_record
 from skuld.conversation_read import conversation_rows, wait_history_quiet
 from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, is_elided_input
 from skuld.conversation_snapshot import ConversationSnapshotTooLargeError, prepare_history_page
+from skuld.durable_tool_output import DurableToolOutput, ToolOutputUnavailableError
 from skuld.event_log import FORGE_SESSIONS_PATH
 from skuld.file_routes import register_file_routes
 from skuld.forge_mcp.host import BrokerForgeMcpHost, keyed_attachment_file_id
@@ -631,6 +633,8 @@ async def get_conversation_history(
         if target is None:
             raise HTTPException(404, "History item no longer exists in this projection")
         turns = [target]
+    if not shallow and history_protocol != 2:
+        turns = await _with_tool_output(turns)
     last_activity = json_text_safe(last_activity)
     build_ms = (time.perf_counter() - t_build) * 1000.0
 
@@ -712,6 +716,40 @@ async def get_conversation_history(
         raise HTTPException(400, "Malformed history cursor") from exc
 
 
+async def _with_tool_output(turns: list[dict]) -> list[dict]:
+    """*turns* with the tool result texts a restart left in the durable log."""
+    if not lacks_tool_output(turns):
+        return turns
+    try:
+        return await _durable_tool_output().fill(turns)
+    except ToolOutputUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+async def _whole_tool_result(result: dict) -> dict:
+    """*result* with its text, read from the durable log if a restart left it there."""
+    if not is_tool_output_placeholder(result):
+        return result
+    try:
+        return await _durable_tool_output().result(result)
+    except ToolOutputUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+def _durable_tool_output() -> DurableToolOutput:
+    """Where the placeholders of this conversation are resolved.
+
+    The local history file can hold some from an earlier restart while this one could not
+    read the log, so there may be nothing to resolve them with.
+    """
+    if broker._durable_tool_output is None:
+        raise ToolOutputUnavailableError(
+            "This conversation's tool results are in the durable log, which this session did "
+            "not restore from when it started"
+        )
+    return broker._durable_tool_output
+
+
 @app.get("/api/conversation/tool-result/{tool_use_id}")
 async def get_tool_result(tool_use_id: str) -> dict:
     """Return one full tool_result block by its tool_use_id.
@@ -750,6 +788,8 @@ async def get_tool_result(tool_use_id: str) -> dict:
         if found_result is not None and found_input is not None:
             break
 
+    if found_result is not None:
+        found_result = await _whole_tool_result(found_result)
     if found_result is not None or found_input is not None:
         out = {
             "tool_use_id": tool_use_id,
@@ -800,7 +840,7 @@ async def download_send_user_file(tool_use_id: str, file_uuid: str) -> FileRespo
     if call is None or result is None:
         raise HTTPException(status_code=404, detail="SendUserFile attachment not found")
 
-    payload = result.get("content", {})
+    payload = (await _whole_tool_result(result)).get("content", {})
     if isinstance(payload, str):
         try:
             payload = json.loads(payload)

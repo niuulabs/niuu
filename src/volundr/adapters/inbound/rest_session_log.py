@@ -26,6 +26,7 @@ is dropped entirely, exactly as on the streaming paths).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -43,6 +44,7 @@ from niuu.domain.services.token_scope import (
 from niuu.domain.transcript_rebuild import collapse_terminal_runs as collapse_terminal_runs_of
 from niuu.domain.transcript_reducer import is_per_connect_ephemeral, is_read_path_excluded
 from skuld.channels import filter_internal_blocks
+from skuld.log_tool_output import ToolOutput, only_tool, project_tool_output
 from volundr.adapters.inbound.forge_session_auth import require_bound_session
 from volundr.domain.artifact_ports import ArtifactStoreUnavailableError
 from volundr.domain.models import SessionLogEntry
@@ -80,6 +82,13 @@ LOG_CONFLICT_REASON = "distinct_payload_same_seq"
 # composition root passes ``settings.replay.default_show_internal`` so all three
 # read paths share ONE configured default.
 DEFAULT_SHOW_INTERNAL = False
+
+
+def _project_rows(rows: list[SessionLogEntry], tool_output: ToolOutput) -> list[SessionLogEntry]:
+    return [
+        replace(row, payload=project_tool_output(row.kind, row.payload, tool_output))
+        for row in rows
+    ]
 
 
 def _gate_entries(entries: list[SessionLogEntry], *, show_internal: bool) -> list[SessionLogEntry]:
@@ -550,6 +559,26 @@ def create_session_log_router(
                 "combined with collapse_terminal_runs, which reads whole frames."
             ),
         ),
+        tool_output: ToolOutput = Query(
+            default=ToolOutput.STORED,
+            description=(
+                "Rebuild read, with `kind`: how much tool output the rows carry. A result is "
+                "stored several times; `once` leaves out the copies the conversation rebuild "
+                "never reads, and `elided` also replaces each large result's text with a "
+                "placeholder (read it with `tool_use_id`). The rows fold to the same turns. "
+                "Cannot be combined with payload_key."
+            ),
+        ),
+        tool_use_id: str | None = Query(
+            default=None,
+            min_length=1,
+            description=(
+                "Read one tool call: every stored row that holds its tool_use or tool_result, "
+                "reduced to those blocks. The text behind an `elided` placeholder. Requires "
+                "show_internal=true, ignores the cursor and limit, and cannot be combined "
+                "with kind or include_seeds."
+            ),
+        ),
     ) -> list[SessionLogEntryResponse]:
         """Replay the session transcript from a cursor (full fidelity), gated by the
         same internal-visibility filter as the live and replay read paths."""
@@ -570,6 +599,24 @@ def create_session_log_router(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="payload_key requires kind and no collapse_terminal_runs",
             )
+        if tool_output is not ToolOutput.STORED and (not kind or payload_key):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="tool_output requires kind and no payload_key",
+            )
+        if tool_use_id is not None:
+            if not show_internal or include_seeds or kind:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="tool_use_id requires show_internal=true, no kind and no include_seeds",
+                )
+            rows = await log_repository.read_tool_frames(session_id, tool_use_id)
+            return [
+                SessionLogEntryResponse.from_entry(
+                    replace(row, payload=only_tool(row.kind, row.payload, tool_use_id))
+                )
+                for row in rows
+            ]
         if kind:
             if not show_internal or include_seeds:
                 raise HTTPException(
@@ -588,6 +635,9 @@ def create_session_log_router(
             if collapse_terminal_runs:
                 # The page keeps its last row, so a reader's cursor still advances by it.
                 rows = collapse_terminal_runs_of(rows)
+            if tool_output is not ToolOutput.STORED:
+                # Off the event loop: it measures and previews every result of the page.
+                rows = await asyncio.to_thread(_project_rows, rows, tool_output)
             return [SessionLogEntryResponse.from_entry(e) for e in rows]
         entries = await log_repository.read_after(session_id, after_seq=after, limit=limit)
         # Drop frames that were never on the canonical shared wire from the RAW

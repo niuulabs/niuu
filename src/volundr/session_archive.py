@@ -11,6 +11,7 @@ from typing import Any
 
 from niuu.domain.conversation_timeline import project_timeline
 from niuu.domain.text_projection import projection_revision
+from niuu.domain.tool_output import lacks_tool_output
 
 ARCHIVE_VERSION = 1
 DEFAULT_WORKSPACE_ARCHIVE_DIR = Path(".volundr") / "archive"
@@ -637,6 +638,18 @@ def _read_json(root: str | Path, path: str | Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}")
     return data
+
+
+def holds_whole_transcript(payload: Any) -> bool:
+    """True when an archived transcript can stand in for the event log.
+
+    A session that had restarted archives placeholders for the large tool results it left
+    in the log, so its transcript is read from the log for as long as there is one.
+    """
+    if not isinstance(payload, dict):
+        return False
+    turns = payload.get("turns")
+    return bool(turns) and not lacks_tool_output(turns)
 
 
 def _project_transcript_payload(data: dict[str, Any], session_id: str | None) -> dict[str, Any]:

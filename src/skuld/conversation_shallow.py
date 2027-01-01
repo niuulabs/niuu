@@ -24,7 +24,16 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from niuu.domain.transcript_reducer import TOOL_ENDED_AT
+from niuu.domain.tool_output import (
+    TOOL_OUTPUT_SUMMARY_KEYS,
+    is_tool_output_placeholder,
+    tool_output_summary,
+)
+from niuu.domain.transcript_reducer import (
+    TOOL_ENDED_AT,
+    is_cli_rejection,
+    is_question_closure,
+)
 from skuld.tool_images import image_metadata
 
 SHALLOW_DETAIL = "shallow"
@@ -111,12 +120,7 @@ def _content_image_info(content: Any) -> tuple[bool, str | None, int | None, int
 
 def is_elided_block(block: Any) -> bool:
     """True when ``block`` is a shallow tool_result placeholder (content dropped)."""
-    return (
-        isinstance(block, dict)
-        and block.get("type") == "tool_result"
-        and bool(block.get("truncated"))
-        and "content" not in block
-    )
+    return is_tool_output_placeholder(block)
 
 
 INPUT_PREVIEW_CHAR_LIMIT = 180
@@ -230,6 +234,31 @@ def elide_tool_use_block(block: Any, *, inline_limit: int = INLINE_BYTE_LIMIT) -
     return {**block, "input": placeholder}
 
 
+def _body_summary(content: Any, byte_size: int) -> dict[str, Any]:
+    """The ``TOOL_OUTPUT_SUMMARY_KEYS`` that stand for a result's ``content``.
+
+    IMAGE HINT: an image Read is always > 1 KB (base64) so it is ALWAYS elided, and the preview
+    (a truncated base64 blob) carries no type signal. Stamp is_image / mime_type / dimensions so
+    the client can hoist a thumbnail chip and size it by aspect ratio WITHOUT fetching the
+    payload. Additive — omitted entirely for non-images.
+    """
+    summary = {"truncated": True, "byte_size": byte_size, "preview": _content_preview(content)}
+    images = image_metadata(content)
+    if not images:
+        return summary
+    first = images[0]
+    mime, width, height = first.get("mime_type"), first.get("img_w"), first.get("img_h")
+    summary["is_image"] = True
+    summary["image_previews"] = images
+    if mime:
+        summary["mime_type"] = mime
+    if width is not None:
+        summary["img_w"] = width
+    if height is not None:
+        summary["img_h"] = height
+    return summary
+
+
 def elide_tool_result_block(block: Any, *, inline_limit: int = INLINE_BYTE_LIMIT) -> Any:
     """Return a placeholder for a heavy tool_result block, else the block unchanged.
 
@@ -238,17 +267,20 @@ def elide_tool_result_block(block: Any, *, inline_limit: int = INLINE_BYTE_LIMIT
     through untouched (cheap to ship, no round-trip worth saving)."""
     if not isinstance(block, dict) or block.get("type") != "tool_result":
         return block
-    content = block.get("content", "")
-    byte_size = _content_byte_size(content)
-    if byte_size <= inline_limit:
-        return block
+    if is_elided_block(block):
+        # A restarted broker holds results whose text stayed in the log: same placeholder.
+        summary = tool_output_summary(block)
+    else:
+        content = block.get("content", "")
+        byte_size = _content_byte_size(content)
+        if byte_size <= inline_limit:
+            return block
+        summary = _body_summary(content, byte_size)
     placeholder = {
         "type": "tool_result",
         "tool_use_id": block.get("tool_use_id", ""),
         "is_error": bool(block.get("is_error", False)),
-        "truncated": True,
-        "byte_size": byte_size,
-        "preview": _content_preview(content),
+        **summary,
     }
     # D1 TIMING: this placeholder is REBUILT from scratch (unlike elide_tool_use_block, which
     # spreads ``**block``), so any additive key must be copied across explicitly or shallow
@@ -257,22 +289,6 @@ def elide_tool_result_block(block: Any, *, inline_limit: int = INLINE_BYTE_LIMIT
     ended_at = block.get(TOOL_ENDED_AT)
     if ended_at:
         placeholder[TOOL_ENDED_AT] = ended_at
-    # IMAGE HINT: an image Read is always > 1 KB (base64) so it is ALWAYS elided, and the
-    # placeholder above carries no type signal (the preview is a truncated base64 blob). Stamp
-    # is_image / mime_type / dimensions so the client can hoist a thumbnail chip and size it by
-    # aspect ratio WITHOUT fetching the payload. Additive — omitted entirely for non-images.
-    images = image_metadata(content)
-    if images:
-        first = images[0]
-        mime, width, height = first.get("mime_type"), first.get("img_w"), first.get("img_h")
-        placeholder["is_image"] = True
-        placeholder["image_previews"] = images
-        if mime:
-            placeholder["mime_type"] = mime
-        if width is not None:
-            placeholder["img_w"] = width
-        if height is not None:
-            placeholder["img_h"] = height
     return placeholder
 
 
@@ -330,3 +346,57 @@ def elide_turn_deep(turn: Any) -> Any:
     if not isinstance(turn, dict) or not isinstance(turn.get("parts"), list):
         return turn
     return {**turn, "parts": [elide_part_deep(part) for part in turn["parts"]]}
+
+
+# ── leaving result texts in the log on a restart ─────────────────────
+#
+# ``elide_*`` above shapes what a CLIENT gets. These shape what a restarted BROKER keeps: the
+# same summary, but every other key of the part stays, because the rebuild, the merge with
+# the local cache and the question handling still read them.
+
+
+def strip_tool_result_body(block: Any) -> Any:
+    """``block`` without a large result's text; anything else unchanged."""
+    if not isinstance(block, dict) or block.get("type") != "tool_result":
+        return block
+    if is_elided_block(block):
+        return block
+    if is_question_closure(block) or is_cli_rejection(block):
+        return block  # the rebuild reads these by their text
+    content = block.get("content")
+    byte_size = _content_byte_size(content)
+    if byte_size <= INLINE_BYTE_LIMIT:
+        return block
+    kept = {key: value for key, value in block.items() if key != "content"}
+    return {**kept, **_body_summary(content, byte_size)}
+
+
+def strip_tool_result_bodies(turns: list[dict]) -> list[dict]:
+    """Every turn with :func:`strip_tool_result_body` applied to its parts."""
+    return [
+        {**turn, "parts": [strip_tool_result_body(part) for part in turn["parts"]]}
+        if isinstance(turn.get("parts"), list)
+        else turn
+        for turn in turns
+    ]
+
+
+def _body_key(stripped: dict[str, Any]) -> tuple:
+    return (stripped.get("tool_use_id"), stripped.get("byte_size"), stripped.get("preview"))
+
+
+def tool_result_texts(parts: list) -> dict[tuple, Any]:
+    """The text of every large result in ``parts``, by the placeholder it would leave."""
+    return {
+        _body_key(stripped): part["content"]
+        for part in parts
+        if (stripped := strip_tool_result_body(part)) is not part
+    }
+
+
+def restore_tool_result_body(block: Any, texts: dict[tuple, Any]) -> Any:
+    """A placeholder with its text back, when ``texts`` holds that very result's."""
+    if not is_elided_block(block) or _body_key(block) not in texts:
+        return block
+    kept = {key: value for key, value in block.items() if key not in TOOL_OUTPUT_SUMMARY_KEYS}
+    return {**kept, "content": texts[_body_key(block)]}

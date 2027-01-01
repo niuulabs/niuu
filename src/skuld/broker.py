@@ -118,6 +118,7 @@ from skuld.conversation_models import (  # noqa: F401
 from skuld.conversation_read import history_write
 from skuld.delivery_claims import claim_message, settle_message
 from skuld.delivery_errors import DeliveryNotAcceptedError, NativeControlPendingError
+from skuld.durable_tool_output import DurableToolOutput, LogReadLimits
 from skuld.effort import EffortControlMixin, effort_argument
 from skuld.event_log import EventLogMixin
 from skuld.file_routes import (  # noqa: F401
@@ -762,6 +763,9 @@ class Broker(
         # cache then holds only what this process saw, so reads say so and clients take the
         # durable history through Forge instead of this partial one.
         self._history_incomplete = False
+        # Set when a restart rebuilt the conversation: reads the large tool results it left
+        # in the durable log (their parts are placeholders in _conversation_turns).
+        self._durable_tool_output: DurableToolOutput | None = None
         # User ids of every person who has spoken in this session, restored from the
         # local history and the durable log. More than one means the model is told who
         # said each message (see _author_prefix).
@@ -5565,6 +5569,13 @@ class Broker(
                 "marked history_incomplete and clients load the durable history through Forge",
             )
             return
+        self._durable_tool_output = DurableToolOutput(
+            session_id=self.session_id,
+            path=path,
+            head=head,
+            limits=LogReadLimits(**budget),
+            get_client=self._get_session_http_client,
+        )
         # Direct cache replacement, never _append_turn: replayed frames are
         # already durable and must not be emitted/persisted a second time.
         self._conversation_turns = hydrated

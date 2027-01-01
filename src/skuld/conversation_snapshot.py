@@ -17,6 +17,7 @@ import logging
 from niuu.domain.history_paging import history_page_metadata, select_history_window
 from niuu.domain.json_text import json_text_safe
 from niuu.domain.text_projection import projection_revision
+from niuu.domain.tool_output import lacks_tool_output
 from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn_deep, elide_turns
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,9 @@ def prepare_conversation_snapshot(frame: dict, *, max_bytes: int) -> dict:
     if max_bytes <= 0:
         raise ValueError("Conversation snapshot byte budget must be positive")
     frame = json_text_safe(frame)
-    if snapshot_byte_size(frame) <= max_bytes:
+    # After a restart large tool results are placeholders already; only a frame marked
+    # shallow tells the client to load them.
+    if snapshot_byte_size(frame) <= max_bytes and not lacks_tool_output(frame["turns"]):
         return frame
     shallow = {**frame, "turns": elide_turns(frame["turns"]), "detail": SHALLOW_DETAIL}
     size = snapshot_byte_size(shallow)

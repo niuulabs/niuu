@@ -2216,8 +2216,9 @@ class SkuldSettings(BaseSettings):
         default=64 * 1024 * 1024,
         gt=0,
         description=(
-            "Bytes one durable-history read on restart may download (the state read and "
-            "the conversation fold are counted separately). Bounded by the broker's "
+            "Bytes one durable-history read may download (the state read, the conversation "
+            "read, which leaves large tool results in the log, and a later read of their "
+            "texts are counted separately). Bounded by the broker's "
             "memory; a hit raises, is counted on ravn.cap.hits and names this knob."
         ),
     )
