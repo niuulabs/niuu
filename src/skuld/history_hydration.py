@@ -2,14 +2,38 @@
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
+from typing import Any
 
 import httpx
 
 from niuu.cap_telemetry import record_cap_hit
-from niuu.domain.text_projection import REPAIR_KEY, projection_digest, repair_legacy_turn
-from niuu.domain.transcript_rebuild import REBUILD_KINDS, rebuild_turns
+from niuu.domain.settled_history import (
+    RESULT_KIND,
+    SETTLED_KINDS,
+    is_native_result,
+    settles_agent_turn,
+)
+from niuu.domain.text_projection import (
+    REPAIR_KEY,
+    REPAIR_KIND,
+    is_legacy_text_turn,
+    projection_digest,
+    repair_legacy_turn,
+)
+from niuu.domain.tool_output import lacks_tool_output
+from niuu.domain.transcript_rebuild import (
+    HISTORY_IMPORT_KIND,
+    REBUILD_KINDS,
+    TURN_ROW_KIND,
+    rebuild_turns,
+)
+from niuu.domain.transcript_reducer import assistant_turn_id
+from skuld.conversation_shallow import restore_tool_result_body, tool_result_texts
+from skuld.log_tool_output import ToolOutput, names_tool, tool_blocks_of
 
 
 @dataclass(frozen=True)
@@ -76,6 +100,26 @@ class HistoryDeadline:
         except TimeoutError as expired:
             # Raised only when this deadline passed; a TimeoutError of the body propagates.
             raise HistoryReadTimeoutError(self._timeout_seconds, self._what) from expired
+
+
+@dataclass
+class _ReadBudget:
+    """The byte and frame budget of one durable-history read, all its queries together."""
+
+    max_bytes: int
+    max_frames: int
+    what: str
+    bytes_read: int = 0
+    frames_read: int = 0
+
+    @property
+    def remaining(self) -> int:
+        return self.max_bytes - self.bytes_read
+
+    def count_frame(self) -> None:
+        self.frames_read += 1
+        if self.frames_read > self.max_frames:
+            raise HistoryBudgetExceededError(MAX_FRAMES_KNOB, self.what)
 
 
 async def _read_json(
@@ -146,7 +190,6 @@ async def fetch_durable_state_frames(
     page_size: int,
     max_frames: int,
     max_bytes: int,
-    collapse_terminal_runs: bool = False,
     payload_keys: frozenset[str] = frozenset(),
     what: str = "Durable session state",
 ) -> list[_HistoryFrame]:
@@ -164,45 +207,65 @@ async def fetch_durable_state_frames(
     sentinels (they carry none of the keys), so it is only ever made alongside a whole
     read of the same horizon that includes them.
     """
-    wanted = kinds if payload_keys else kinds | _GAP_KINDS
-    params = [("show_internal", "true"), *(("kind", k) for k in sorted(wanted))]
-    params.extend(("payload_key", key) for key in sorted(payload_keys))
-    if collapse_terminal_runs:
-        # A Forge without the option returns every terminal frame: the same turns, larger.
-        params.append(("collapse_terminal_runs", "true"))
     async with HistoryDeadline(timeout_seconds, what):
-        frames: list[_HistoryFrame] = []
-        consumed = 0
-        cursor = 0
-        while cursor < head:
-            page, size = await _read_json(
-                client,
-                path,
-                remaining=max_bytes - consumed,
-                params=[*params, ("after", cursor), ("limit", page_size)],
-                what=what,
-            )
-            consumed += size
-            if not isinstance(page, list):
-                raise ValueError("Durable history page must be an array")
-            if not page:
+        return await _read_frames(
+            client,
+            session_id=session_id,
+            path=path,
+            kinds=kinds if payload_keys else kinds | _GAP_KINDS,
+            head=head,
+            page_size=page_size,
+            budget=_ReadBudget(max_bytes, max_frames, what),
+            payload_keys=payload_keys,
+        )
+
+
+async def _read_frames(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    path: str,
+    kinds: frozenset[str],
+    head: int,
+    page_size: int,
+    budget: _ReadBudget,
+    after: int = 0,
+    payload_keys: frozenset[str] = frozenset(),
+    options: tuple[tuple[str, str], ...] = (),
+) -> list[_HistoryFrame]:
+    """The frames of *kinds* after *after* up to *head*. Call inside a HistoryDeadline."""
+    params = [("show_internal", "true"), *(("kind", k) for k in sorted(kinds)), *options]
+    params.extend(("payload_key", key) for key in sorted(payload_keys))
+    frames: list[_HistoryFrame] = []
+    cursor = after
+    while cursor < head:
+        page, size = await _read_json(
+            client,
+            path,
+            remaining=budget.remaining,
+            params=[*params, ("after", cursor), ("limit", page_size)],
+            what=budget.what,
+        )
+        budget.bytes_read += size
+        if not isinstance(page, list):
+            raise ValueError("Durable history page must be an array")
+        if not page:
+            return frames
+        for row in page:
+            cursor = _row_seq(row, session_id=session_id, previous=cursor)
+            if cursor > head:
                 return frames
-            for row in page:
-                cursor = _row_seq(row, session_id=session_id, previous=cursor)
-                if cursor > head:
-                    return frames
-                if row.get("kind") not in wanted:
-                    raise ValueError(
-                        f"Forge answered a kind-filtered log read with a {row.get('kind')!r} "
-                        "frame; it predates the kind filter. Upgrade Forge to this broker's "
-                        "release"
-                    )
-                if payload_keys:
-                    _require_projected(row, payload_keys)
-                frames.append(_history_frame(row, session_id=session_id))
-                if len(frames) > max_frames:
-                    raise HistoryBudgetExceededError(MAX_FRAMES_KNOB, what)
-        return frames
+            if row.get("kind") not in kinds:
+                raise ValueError(
+                    f"Forge answered a kind-filtered log read with a {row.get('kind')!r} "
+                    "frame; it predates the kind filter. Upgrade Forge to this broker's "
+                    "release"
+                )
+            if payload_keys:
+                _require_projected(row, payload_keys)
+            frames.append(_history_frame(row, session_id=session_id))
+            budget.count_frame()
+    return frames
 
 
 def _require_projected(row: dict, payload_keys: frozenset[str]) -> None:
@@ -227,31 +290,119 @@ async def fetch_durable_history(
     page_size: int,
     max_frames: int,
     max_bytes: int,
+    tool_output: ToolOutput = ToolOutput.ELIDED,
 ) -> list[dict]:
     """The conversation of the log up to a frozen *head*, folded with Forge's rebuild.
 
-    Reads only the kinds ``rebuild_turns`` folds (``REBUILD_KINDS``, the reducer seeds
-    included: a room participant's reply is stored only as a ``conversation.turn`` seed)
-    and asks Forge to drop the terminal frames the next row repaints over, which fold to
-    the same turns. An interactive session's log is mostly pane repaints, and reading
-    them all is what overran ``history_hydration_max_bytes`` on a restart. These are the
-    rows Forge folds for its own conversation reads, so a restarted broker and Forge
-    hold one history.
+    The same turns ``rebuild_turns`` makes of the whole log, from a read that follows the
+    size of the conversation instead of its tool output (117 of 128 MB on one session):
+
+    * ``SETTLED_KINDS`` first. Up to the last settled agent turn these rows are the whole
+      transcript, so its raw frames are never read.
+    * Then every frame the rebuild folds (``REBUILD_KINDS``) after that turn: the open one.
+      Terminal frames the next row repaints over are left out; they fold to the same turns.
+    * Each large tool result arrives as a placeholder. ``fetch_tool_result`` reads one
+      result's text, ``tool_output=ONCE`` reads them all.
+
+    A conversation with a text repair is read whole, texts included: a repair is bound to
+    the exact digest of the turn, and made from the raw frames of settled turns.
     """
-    frames = await fetch_durable_state_frames(
+    what = "Durable conversation history"
+    read = partial(
+        _read_frames,
         client,
         session_id=session_id,
         path=path,
-        kinds=REBUILD_KINDS,
-        head=head,
-        timeout_seconds=timeout_seconds,
         page_size=page_size,
-        max_frames=max_frames,
-        max_bytes=max_bytes,
-        collapse_terminal_runs=True,
-        what="Durable conversation history",
+        budget=_ReadBudget(max_bytes, max_frames, what),
     )
+
+    async def read_raw(output: ToolOutput, *, after: int, upto: int) -> list[_HistoryFrame]:
+        # A Forge without these options sends the rows as stored: the same turns, larger.
+        options = (("collapse_terminal_runs", "true"), ("tool_output", output.value))
+        return await read(kinds=REBUILD_KINDS, after=after, head=upto, options=options)
+
+    async with HistoryDeadline(timeout_seconds, what):
+        markers = await read(
+            kinds=SETTLED_KINDS, head=head, options=(("tool_output", tool_output.value),)
+        )
+        if _is_text_repaired(markers, session_id):
+            whole = await read_raw(ToolOutput.ONCE, after=0, upto=head)
+            return rebuild_turns(whole).turns
+        # An imported native history is raw frames only, up to its marker.
+        imported = _last_seq(markers, lambda row: row.kind == HISTORY_IMPORT_KIND)
+        settled = max(imported, _last_seq(markers, settles_agent_turn))
+        frames = await read_raw(tool_output, after=0, upto=imported)
+        frames += [
+            row for row in markers if imported < row.seq <= settled and row.kind != RESULT_KIND
+        ]
+        frames += await read_raw(tool_output, after=settled, upto=head)
     return rebuild_turns(frames).turns
+
+
+def _last_seq(rows: list[_HistoryFrame], wanted: Callable[[_HistoryFrame], bool]) -> int:
+    return max((row.seq for row in rows if wanted(row)), default=0)
+
+
+def _is_text_repaired(markers: list[_HistoryFrame], session_id: str) -> bool:
+    """True when the rebuild repairs a settled turn's text.
+
+    Either a repair is stored, or an aggregate-only turn has the id of a native result's
+    turn, so its text blocks can be recovered from that turn's raw frames.
+    """
+    if any(row.kind == REPAIR_KIND for row in markers):
+        return True
+    native = {
+        assistant_turn_id(session_id, row.seq)
+        for row in markers
+        if row.kind == RESULT_KIND and is_native_result(row.payload)
+    }
+    turns = (row.payload.get("turn") for row in markers if row.kind == TURN_ROW_KIND)
+    return any(
+        turn["id"] in native
+        for turn in turns
+        if isinstance(turn, dict) and is_legacy_text_turn(turn)
+    )
+
+
+async def fetch_tool_result(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    path: str,
+    placeholder: dict,
+    timeout_seconds: float,
+    max_bytes: int,
+) -> dict:
+    """The tool result *placeholder* stands for, with its text, read from the log."""
+    tool_use_id = placeholder["tool_use_id"]
+    what = f"Tool result {tool_use_id}"
+    async with HistoryDeadline(timeout_seconds, what):
+        rows, _ = await _read_json(
+            client,
+            path,
+            remaining=max_bytes,
+            params=[("show_internal", "true"), ("tool_use_id", tool_use_id)],
+            what=what,
+        )
+    if not isinstance(rows, list):
+        raise ValueError("Durable history page must be an array")
+    seq = 0
+    texts: dict[tuple, Any] = {}
+    for row in rows:
+        seq = _row_seq(row, session_id=session_id, previous=seq)
+        frame = _history_frame(row, session_id=session_id)
+        blocks = tool_blocks_of(frame.kind, frame.payload)
+        if not blocks or not all(names_tool(block, tool_use_id) for block in blocks):
+            raise ValueError(
+                f"Forge answered a read of tool result {tool_use_id} with other frames; it "
+                "predates that lookup. Upgrade Forge to this broker's release"
+            )
+        texts |= tool_result_texts(blocks)
+    found = restore_tool_result_body(placeholder, texts)
+    if found is placeholder:
+        raise ValueError(f"The session log holds no text for tool result {tool_use_id}")
+    return found
 
 
 def merge_history_turns(durable: list[dict], local: list[dict]) -> list[dict]:
@@ -293,6 +444,7 @@ def merge_history_turns(durable: list[dict], local: list[dict]) -> list[dict]:
 def _merge_matching_turn(durable: dict, local: dict) -> dict:
     if durable.get("role") != local.get("role"):
         raise ValueError("Matching history identities have different roles")
+    durable, local = _with_texts_of(durable, local), _with_texts_of(local, durable)
     replacement = repair_legacy_turn(local, durable)
     if replacement is not None:
         return replacement
@@ -320,6 +472,14 @@ def _merge_matching_turn(durable: dict, local: dict) -> dict:
         "parts": parts,
         "metadata": {**local.get("metadata", {}), **durable.get("metadata", {})},
     }
+
+
+def _with_texts_of(turn: dict, other: dict) -> dict:
+    """``turn`` with the tool result texts it left in the log and ``other`` still has."""
+    if not lacks_tool_output([turn]):
+        return turn
+    texts = tool_result_texts(other.get("parts") or [])
+    return {**turn, "parts": [restore_tool_result_body(part, texts) for part in turn["parts"]]}
 
 
 def _richer_prefix(durable, local):

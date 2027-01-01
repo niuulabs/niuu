@@ -37,6 +37,7 @@ from volundr.domain.tool_frames import tool_turns
 from volundr.log_aggregate import aggregate_workspace_logs
 from volundr.session_archive import (
     ArchivePathError,
+    holds_whole_transcript,
     load_workspace_transcript,
     resolve_contained_path,
 )
@@ -209,8 +210,12 @@ class SessionArchiveService:
         session_id: UUID,
         load_event_log: Callable[[], Awaitable[dict[str, Any] | None]],
     ) -> dict[str, Any]:
-        """The archived transcript, else the event log's, else the workspace's."""
+        """The archived transcript, else the event log's, else the workspace's.
+
+        An archive with placeholders for tool results is used only when the log is gone.
+        """
         session_id_str = str(session_id)
+        partial: dict[str, Any] | None = None
         _, candidates = await self._workspace_dir_candidates(session_id)
 
         for candidate in candidates:
@@ -218,16 +223,22 @@ class SessionArchiveService:
                 session_id=session_id_str,
                 workspace_dir=candidate,
             )
-            if _payload_has_turns(archived):
+            if holds_whole_transcript(archived):
                 return archived
+            if partial is None and _payload_has_turns(archived):
+                partial = archived
 
         archived = self._archive_store.load_transcript(session_id=session_id_str)
-        if _payload_has_turns(archived):
+        if holds_whole_transcript(archived):
             return archived
+        if partial is None and _payload_has_turns(archived):
+            partial = archived
 
         event_log_transcript = await load_event_log()
         if event_log_transcript is not None:
             return event_log_transcript
+        if partial is not None:
+            return partial
 
         for candidate in candidates:
             if not candidate.exists():

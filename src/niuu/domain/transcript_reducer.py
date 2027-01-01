@@ -62,6 +62,7 @@ from niuu.domain.conversation_timeline import TIMELINE_KEY, project_timeline, st
 from niuu.domain.history_control import is_history_control
 from niuu.domain.message_author import AUTHOR_KEY, MessageAuthor
 from niuu.domain.message_sender import SENDER_KEY, parse_recorded_sender
+from niuu.domain.tool_output import is_tool_output_placeholder, tool_output_summary
 
 # Deterministic namespace for folded-turn ids (stable across reloads AND across paths).
 _TURN_NAMESPACE = uuid.UUID("6f2d2e2a-7b1c-4e8a-9d3f-0a1b2c3d4e5f")
@@ -597,7 +598,7 @@ def apply_tool_result_blocks(
         part: dict[str, Any] = {
             "type": "tool_result",
             "tool_use_id": tool_use_id,
-            "content": block.get("content"),
+            **_result_body(block),
             "is_error": bool(block.get("is_error")),
         }
         marker = declined_question_marker(block, acc.parts)
@@ -610,6 +611,13 @@ def apply_tool_result_blocks(
         acc.parts.append(part)
         if block_ended:
             _close_tool_use(acc.parts, str(tool_use_id), block_ended)
+
+
+def _result_body(block: dict) -> dict[str, Any]:
+    """A result's text, or what stands for it when the log read left it out."""
+    if is_tool_output_placeholder(block):
+        return tool_output_summary(block)
+    return {"content": block.get("content")}
 
 
 #: How Claude's tool result for a declined call begins (Esc, or "Chat about this").
@@ -630,6 +638,13 @@ def _result_text(content: object) -> str:
     return ""
 
 
+def is_cli_rejection(block: dict) -> bool:
+    """True for the result of a call the person declined in Claude's own terminal."""
+    if not block.get("is_error"):
+        return False
+    return _result_text(block.get("content")).lstrip().startswith(CLI_REJECTION_PREFIX)
+
+
 def declined_question_marker(block: dict, parts: list) -> dict | None:
     """The dismissal marker a question's tool_result carries in history (LEX-3081).
 
@@ -641,9 +656,7 @@ def declined_question_marker(block: dict, parts: list) -> dict | None:
     metadata = block.get("metadata")
     if isinstance(metadata, dict) and metadata.get("dismissed"):
         return dict(metadata)
-    if not block.get("is_error"):
-        return None
-    if not _result_text(block.get("content")).lstrip().startswith(CLI_REJECTION_PREFIX):
+    if not is_cli_rejection(block):
         return None
     tool_use_id = str(block.get("tool_use_id") or "")
     asked = any(

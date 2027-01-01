@@ -829,6 +829,119 @@ class TestKindFilter:
             assert resp.status_code == 422
             assert "payload_key requires kind" in resp.json()["detail"]
 
+    def _with_tool_output(self, client) -> tuple[str, dict, dict]:
+        """One call as a Codex session stores it, settled."""
+        sid = str(uuid4())
+        use = {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "make"}}
+        result = {"type": "tool_result", "tool_use_id": "t", "content": "x" * 5000}
+        other = {"type": "tool_use", "id": "other", "name": "Read", "input": {}}
+        payloads = [
+            ("assistant", {"message": {"content": [use, other]}, "content": [use, other]}),
+            (
+                "user",
+                {
+                    "message": {"content": [result]},
+                    "content": [result],
+                    "tool_use_result": {"stdout": "x" * 5000},
+                },
+            ),
+            ("content_block_start", {"index": 1, "content_block": result}),
+            (
+                "conversation.turn",
+                {"turn": {"id": "a", "role": "assistant", "parts": [use, other, result]}},
+            ),
+        ]
+        entries = [
+            {"seq": seq, "kind": kind, "payload": {"type": kind, **payload}}
+            for seq, (kind, payload) in enumerate(payloads, 1)
+        ]
+        client.post(f"/api/v1/forge/sessions/{sid}/log", json={"entries": entries})
+        return sid, use, result
+
+    def _rebuild_read(self, client, sid, **params):
+        kinds = ["assistant", "user", "content_block_start", "conversation.turn"]
+        return client.get(
+            f"/api/v1/forge/sessions/{sid}/log",
+            params={"show_internal": "true", "kind": kinds, **params},
+        )
+
+    def test_tool_output_once_leaves_out_the_copies_no_rebuild_reads(self):
+        client, _ = _client()
+        sid, _, result = self._with_tool_output(client)
+
+        stored = self._rebuild_read(client, sid).json()
+        call, answer, start, turn = self._rebuild_read(client, sid, tool_output="once").json()
+
+        assert call["payload"]["message"] == stored[0]["payload"]["message"]
+        assert "content" not in call["payload"]
+        assert answer["payload"] == {"type": "user", "message": {"content": [result]}}
+        assert start["payload"]["content_block"] == {"type": "tool_result", "tool_use_id": "t"}
+        assert turn == stored[3]
+
+    def test_tool_output_elided_leaves_a_placeholder_for_each_text(self):
+        client, _ = _client()
+        sid, use, _ = self._with_tool_output(client)
+
+        resp = self._rebuild_read(client, sid, tool_output="elided")
+
+        placeholder = {
+            "type": "tool_result",
+            "tool_use_id": "t",
+            "truncated": True,
+            "byte_size": 5000,
+            "preview": "x" * 200,
+        }
+        call, answer, _, turn = resp.json()
+        assert call["payload"]["message"]["content"][0] == use  # inputs are not output
+        assert answer["payload"]["message"]["content"] == [placeholder]
+        assert turn["payload"]["turn"]["parts"][2] == placeholder
+        assert len(resp.content) < 5000
+
+    def test_a_message_without_an_envelope_keeps_its_only_copy(self):
+        client, _ = _client()
+        sid = str(uuid4())
+        blocks = [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]
+        entry = {"seq": 1, "kind": "user", "payload": {"type": "user", "content": blocks}}
+        client.post(f"/api/v1/forge/sessions/{sid}/log", json={"entries": [entry]})
+
+        for mode in ("once", "elided"):
+            [row] = self._rebuild_read(client, sid, tool_output=mode).json()
+            assert row["payload"]["content"] == blocks
+
+    def test_one_tool_call_is_read_by_its_id(self):
+        client, _ = _client()
+        sid, use, result = self._with_tool_output(client)
+
+        rows = client.get(
+            f"/api/v1/forge/sessions/{sid}/log",
+            params={"show_internal": "true", "tool_use_id": "t"},
+        ).json()
+
+        assert [(row["seq"], row["payload"]) for row in rows] == [
+            (1, {"message": {"content": [use]}}),
+            (2, {"message": {"content": [result]}}),
+            (4, {"turn": {"parts": [use, result]}}),
+        ]
+
+    def test_tool_reads_refuse_options_they_cannot_honour(self):
+        client, _ = _client()
+        sid = self._logged(client)
+        shown = {"show_internal": "true"}
+        refused = [
+            ({**shown, "tool_output": "once"}, "tool_output requires kind"),
+            (
+                {**shown, "tool_output": "elided", "kind": "user", "payload_key": "author"},
+                "tool_output requires kind",
+            ),
+            ({"tool_use_id": "t"}, "tool_use_id requires show_internal"),
+            ({**shown, "tool_use_id": "t", "kind": "user"}, "tool_use_id requires"),
+            ({**shown, "tool_use_id": "t", "include_seeds": "true"}, "tool_use_id requires"),
+        ]
+        for params, reason in refused:
+            resp = client.get(f"/api/v1/forge/sessions/{sid}/log", params=params)
+            assert resp.status_code == 422
+            assert reason in resp.json()["detail"]
+
     def test_cannot_be_combined_with_seeds(self):
         client, _ = _client()
         sid = self._logged(client)

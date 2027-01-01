@@ -34,10 +34,15 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from niuu.domain.conversation_timeline import TIMELINE_KEY
-from niuu.domain.presented_placement import is_present_file_turn, runs_present_file
+from niuu.domain.presented_placement import runs_present_file
+from niuu.domain.settled_history import (
+    RESULT_KIND,
+    SETTLED_KINDS,
+    is_native_result,
+    settles_agent_turn,
+)
 from niuu.domain.text_projection import REPAIR_KIND, is_legacy_text_turn
 from niuu.domain.transcript_rebuild import (
-    HISTORY_IMPORT_KIND,
     TURN_ROW_KIND,
     RebuildResult,
     rebuild_turns,
@@ -57,14 +62,7 @@ if TYPE_CHECKING:
 
 ElideTurn = Callable[[Any], Any]
 
-_RESULT_KIND = "result"
-_MARKER_KINDS = (
-    STEERING_FRAME_KINDS | GAP_KINDS | {HISTORY_IMPORT_KIND, REPAIR_KIND, QUESTION_RESOLVED_KIND}
-)
-
-SETTLED_KINDS = _MARKER_KINDS | {TURN_ROW_KIND, _RESULT_KIND}
-"""The rows before the last settled turn that can still change the transcript. ``result``
-rows are only looked at (see :meth:`ShallowTranscriptFold.needs_whole_log`), never kept."""
+__all__ = ["SETTLED_KINDS", "ElideTurn", "ShallowTranscriptFold"]
 
 _STEERING_KEYS = ("id", "uuid", "steering_state", "accepted_at")
 
@@ -121,7 +119,7 @@ class ShallowTranscriptFold:
         ]
         self.scanned_to = page[-1].seq
         boundary = next(
-            (i for i in range(len(rows) - 1, -1, -1) if _is_assistant_turn(rows[i])), -1
+            (i for i in range(len(rows) - 1, -1, -1) if settles_agent_turn(rows[i])), -1
         )
         self._pending = rows[boundary + 1 :]
         if boundary < 0:
@@ -151,7 +149,7 @@ class ShallowTranscriptFold:
         if row.kind == REPAIR_KIND:
             self._repaired = True
             return None
-        if row.kind == _RESULT_KIND and _is_native(payload):
+        if row.kind == RESULT_KIND and is_native_result(payload):
             self._native_turn_ids.add(assistant_turn_id(self.session_id, int(row.seq)))
         return None
 
@@ -161,24 +159,6 @@ class ShallowTranscriptFold:
         if is_legacy_text_turn(turn):
             self._legacy_ids.add(turn["id"])
         return replace(row, payload={"turn": _elide_stamped(turn, self.elide_turn)})
-
-
-def _is_assistant_turn(row: SessionLogEntry) -> bool:
-    if row.kind != TURN_ROW_KIND:
-        return False
-    turn = row.payload.get("turn")
-    # A present-file card is logged inside the agent's open turn, so it settles nothing.
-    return (
-        isinstance(turn, dict)
-        and turn.get("role") == "assistant"
-        and not is_present_file_turn(turn)
-    )
-
-
-def _is_native(payload: dict[str, Any]) -> bool:
-    return all(
-        isinstance(payload.get(key), str) and payload[key] for key in ("thread_id", "turn_id")
-    )
 
 
 def _elide_stamped(turn: dict[str, Any], elide_turn: ElideTurn) -> dict[str, Any]:
