@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -83,7 +84,6 @@ async def test_verified_orphan_is_reaped_before_lease_reuse(lease):
         "nonce",
         "workspace",
         "argv",
-        "reused_pid",
         "foreign_session",
         "foreign_lease_workspace",
         "invalid_json",
@@ -101,8 +101,6 @@ async def test_unproven_ownership_never_signals(lease, monkeypatch, corruption):
         child["workspace"] = "/unrelated/workspace"
     elif corruption == "argv":
         child["argv"] = ["user-server"]
-    elif corruption == "reused_pid":
-        child["start"] = "new-incarnation"
     elif corruption == "foreign_session":
         record["session_id"] = "unrelated-session"
     elif corruption == "foreign_lease_workspace":
@@ -115,7 +113,7 @@ async def test_unproven_ownership_never_signals(lease, monkeypatch, corruption):
     assert manager.path.exists()
 
 
-@pytest.mark.parametrize("state", ["gone", "previous_boot", "owner_pid_reused"])
+@pytest.mark.parametrize("state", ["gone", "previous_boot", "owner_pid_reused", "child_pid_reused"])
 async def test_stale_lease_handling(lease, monkeypatch, state):
     manager, record, child, _, signals, alive = lease
     if state == "gone":
@@ -123,6 +121,8 @@ async def test_stale_lease_handling(lease, monkeypatch, state):
     elif state == "previous_boot":
         record["boot_id"] = "previous-boot"
         manager.path.write_text(json.dumps(record))
+    elif state == "child_pid_reused":
+        child.update(start="new-incarnation", argv=["python", "-m", "skuld"])
     else:
         monkeypatch.setattr(
             owned,
@@ -133,10 +133,11 @@ async def test_stale_lease_handling(lease, monkeypatch, state):
         )
     await manager.acquire()
     assert signals == ([signal.SIGTERM] if state == "owner_pid_reused" else [])
+    assert not manager.path.exists()
     manager.release()
 
 
-async def test_process_race_after_pidfd_open_is_rejected(lease, monkeypatch):
+async def test_pid_reused_after_pidfd_open_is_never_signalled(lease, monkeypatch):
     manager, _, child, _, signals, _ = lease
 
     def anchor(pid):
@@ -144,9 +145,50 @@ async def test_process_race_after_pidfd_open_is_rejected(lease, monkeypatch):
         return os.open(os.devnull, os.O_RDONLY)
 
     monkeypatch.setattr(owned, "open_pidfd", anchor)
-    with pytest.raises(owned.OwnedProcessError, match="reused"):
-        await manager.acquire()
+    await manager.acquire()
     assert signals == []
+    assert not manager.path.exists()
+    manager.release()
+
+
+async def test_replaced_pod_starts_when_the_recorded_pid_is_a_live_thread(tmp_path):
+    """/proc/<tid> resolves for threads, so a small recorded PID can name one of this broker's."""
+    ready, done = threading.Event(), threading.Event()
+    tids = []
+
+    def wait():
+        tids.append(threading.get_native_id())
+        ready.set()
+        done.wait()
+
+    thread = threading.Thread(target=wait)
+    thread.start()
+    try:
+        await asyncio.to_thread(ready.wait)
+        manager = owned.OwnedCodexProcess("session-a", str(tmp_path), tmp_path)
+        assert owned.process_identity(tids[0]) is not None
+        manager.path.parent.mkdir(parents=True)
+        manager.path.write_text(
+            json.dumps(
+                {
+                    "session_id": "session-a",
+                    "workspace": manager.workspace,
+                    "boot_id": manager._boot_id(),
+                    "nonce": "previous-pod",
+                    "owner": {"pid": os.getpid(), "start": "previous-pod"},
+                    "child": {"pid": tids[0], "start": "previous-pod"},
+                    "command": ["codex", "app-server"],
+                    "wrapper_command": ["python", "wrapper"],
+                }
+            )
+        )
+        await manager.acquire()
+        assert not manager.path.exists()
+        manager.release()
+        assert thread.is_alive()
+    finally:
+        done.set()
+        thread.join()
 
 
 @pytest.mark.parametrize("exits", [True, False])

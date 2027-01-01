@@ -129,7 +129,9 @@ class OwnedCodexProcess:
             return None
         expected = record["child"]
         if child["start"] != expected["start"]:
-            raise OwnedProcessError("Recorded Codex PID has been reused; refusing to signal")
+            # Within one boot, another start time means the recorded process is gone and its PID
+            # belongs to something else, such as a thread of this broker in a replaced pod.
+            return None
         if child["workspace"] != self.workspace or child["argv"] not in (
             record["command"],
             record["wrapper_command"],
