@@ -337,6 +337,35 @@ async def test_new_running_session_with_no_turns_returns_empty_transcript(
     assert body["total_turns"] == 0
 
 
+@pytest.mark.parametrize("params", [{"history_protocol": 2, "limit": 1}, {}, {"tail": 5}])
+async def test_a_session_that_never_started_has_an_empty_conversation(params: dict) -> None:
+    """Nothing has run, so nothing is missing: an empty page, not the 503 clients retry."""
+    session = Session(id=uuid4(), name="never started", status=SessionStatus.CREATED)
+    client, repository = _build_client(session, InMemorySessionEventLog())
+    await repository.create(session)
+
+    response = client.get(
+        f"/api/v1/forge/sessions/{session.id}/conversation",
+        params={"detail": "shallow", **params},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["turns"] == []
+
+
+@pytest.mark.parametrize("status", [SessionStatus.STOPPED, SessionStatus.FAILED])
+async def test_a_session_that_ran_and_has_no_history_is_still_an_outage(
+    status: SessionStatus,
+) -> None:
+    session = Session(id=uuid4(), name="lost", status=status)
+    client, repository = _build_client(session, InMemorySessionEventLog())
+    await repository.create(session)
+
+    response = client.get(f"/api/v1/forge/sessions/{session.id}/conversation")
+
+    assert response.status_code == _NO_TRANSCRIPT_STATUS
+
+
 def _renderable_short_live_body() -> dict:
     """FAULT C: a RUNNING session whose resumed/restarted broker is DESYNCED from the
     durable log. The live pod returns a renderable body (it has an assistant turn, so

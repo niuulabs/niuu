@@ -7829,6 +7829,14 @@ def create_router(
                     _sanitize_log(session_id),
                 )
                 return _maybe_elide(empty_live[0], fetch_ms=empty_live[1])
+            if (
+                isinstance(e, SessionArchiveNotAvailableError)
+                and session.status == SessionStatus.CREATED
+            ):
+                # Never started, so no history is missing: a 503 here made clients retry forever.
+                return _maybe_elide(
+                    {"turns": [], "is_active": False, "last_activity": "", "head_seq": 0}
+                )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=str(e) or "Session archive service not available",
