@@ -6,13 +6,19 @@ import asyncio
 import logging
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from niuu.cap_telemetry import record_cap_hit
 from niuu.domain.text_projection import projection_revision
-from niuu.domain.transcript_rebuild import REBUILD_KINDS, collapse_terminal_runs, rebuild_turns
+from niuu.domain.transcript_rebuild import (
+    REBUILD_KINDS,
+    RebuildResult,
+    collapse_terminal_runs,
+    rebuild_turns,
+)
 from volundr.domain.models import LocalMountSource
 from volundr.domain.services.attachments_index import (
     FOLD_EXCLUDED_KINDS,
@@ -57,6 +63,22 @@ def _payload_has_turns(payload: Any) -> bool:
     durable-log reducer for the tmux/crash sessions we need to rebuild.
     """
     return isinstance(payload, dict) and bool(payload.get("turns"))
+
+
+LOG_STATE_KEY = "log_state"
+"""Where a transcript folded from the event log says how far it reads and whether it ends
+inside a turn. For the reader that pairs it with a live broker, never for a client."""
+
+
+def _event_log_payload(result: RebuildResult, head: int) -> dict[str, Any]:
+    """The transcript payload of the event log folded up to seq ``head``."""
+    return {
+        "turns": result.turns,
+        "projection_revision": projection_revision(result.turns),
+        "is_active": False,
+        "last_activity": "",
+        LOG_STATE_KEY: {"head_seq": head, "open_turn": result.open_turn},
+    }
 
 
 class SessionArchiveService:
@@ -651,12 +673,7 @@ class SessionArchiveService:
         result = rebuild_turns(all_entries)
         if not result.turns:
             return None  # preserve the existing None -> fall-through contract
-        return {
-            "turns": result.turns,
-            "projection_revision": projection_revision(result.turns),
-            "is_active": False,
-            "last_activity": "",
-        }
+        return _event_log_payload(result, after_seq)
 
     async def _load_event_log_tail(
         self, session_id: UUID, tail_turns: int, max_frames: int = 50_000
@@ -706,10 +723,7 @@ class SessionArchiveService:
         if not turns:
             return None
         return {
-            "turns": turns,
-            "projection_revision": projection_revision(turns),
-            "is_active": False,
-            "last_activity": "",
+            **_event_log_payload(replace(result, turns=turns), latest),
             "history_tail": True,
         }
 
@@ -730,26 +744,21 @@ class SessionArchiveService:
             # thread still folding, and the next read must not share that fold.
             self._shallow_cache.pop(sid, None)
             async with self._rebuild_slots:
-                turns = await self._refresh_shallow(session_id, fold, head)
+                result = await self._refresh_shallow(session_id, fold, head)
             self._shallow_cache[sid] = fold
             self._shallow_cache.move_to_end(sid)
             while len(self._shallow_cache) > self._shallow_sessions:
                 evicted, _ = self._shallow_cache.popitem(last=False)
                 self._shallow_locks.pop(evicted, None)
-        if turns is None:
+        if result is None:
             return await self._load_event_log_transcript(session_id)
-        if not turns:
+        if not result.turns:
             return None  # the same answer as the full rebuild
-        return {
-            "turns": turns,
-            "projection_revision": projection_revision(turns),
-            "is_active": False,
-            "last_activity": "",
-        }
+        return _event_log_payload(result, head)
 
     async def _refresh_shallow(
         self, session_id: UUID, fold: ShallowTranscriptFold, head: int
-    ) -> list[dict[str, Any]] | None:
+    ) -> RebuildResult | None:
         """Fold the log up to ``head``; ``None`` when only the whole log answers exactly."""
         await self._settle_shallow(session_id, fold, head)
         if fold.needs_whole_log:
@@ -768,7 +777,7 @@ class SessionArchiveService:
                     "conversation_durable_fold_max_pending",
                 )
         tail = await self._read_kinds_range(session_id, after, head, REBUILD_KINDS)
-        return await asyncio.to_thread(fold.turns, tail)
+        return await asyncio.to_thread(fold.rebuild, tail)
 
     async def _settle_shallow(
         self, session_id: UUID, fold: ShallowTranscriptFold, head: int

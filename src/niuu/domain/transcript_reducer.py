@@ -933,8 +933,11 @@ CONVERSATIONAL_KINDS = frozenset(
 
 @dataclass
 class ReduceResult:
+    """``open_turn``: the frames ended inside an assistant turn, the last one interrupted."""
+
     turns: list[dict[str, Any]]
     partial: bool = False
+    open_turn: bool = False
 
 
 def reduce_frames(
@@ -1159,8 +1162,10 @@ def reduce_frames(
             terminal_span_closed = True
             continue
 
+    closed = len(turns)
     if not acc.is_empty() or acc.pending_tmux_rows is not None:
         flush(status="interrupted")
+    open_turn = len(turns) > closed
 
     _apply_steering_states(turns, steering)
     turns = apply_steering_frames(turns, rows)
@@ -1172,7 +1177,9 @@ def reduce_frames(
         for t in turns
     )
     return ReduceResult(
-        turns=project_timeline(turns, session_id, place_cards=place_cards), partial=partial
+        turns=project_timeline(turns, session_id, place_cards=place_cards),
+        partial=partial,
+        open_turn=open_turn,
     )
 
 
