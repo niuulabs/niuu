@@ -16,7 +16,7 @@ content already elided, and nothing else:
   and each turn is elided as its page arrives.
 * Frames after the boundary are the live tail. They are read per request and not kept.
 
-``turns`` is ``rebuild_turns`` over those rows, so it is the same transcript as the whole
+``rebuild`` is ``rebuild_turns`` over those rows, so it is the same transcript as the whole
 rebuild (``tests/test_volundr/test_shallow_transcript.py`` compares the two), with the same
 absolute indices, and a refresh costs the frames since the last turn ended.
 
@@ -39,6 +39,7 @@ from niuu.domain.text_projection import REPAIR_KIND, is_legacy_text_turn
 from niuu.domain.transcript_rebuild import (
     HISTORY_IMPORT_KIND,
     TURN_ROW_KIND,
+    RebuildResult,
     rebuild_turns,
 )
 from niuu.domain.transcript_reducer import (
@@ -128,10 +129,13 @@ class ShallowTranscriptFold:
         self._rows += rows[: boundary + 1]
         self.resume_after = rows[boundary].seq
 
-    def turns(self, tail: list[SessionLogEntry]) -> list[dict[str, Any]]:
+    def rebuild(self, tail: list[SessionLogEntry]) -> RebuildResult:
         """The whole elided transcript; ``tail`` is every row after ``resume_after``."""
-        live = rebuild_turns([*self._rows, *tail]).turns
-        return [*self._imported, *(_unstamp(self.elide_turn(turn)) for turn in live)]
+        live = rebuild_turns([*self._rows, *tail])
+        return replace(
+            live,
+            turns=[*self._imported, *(_unstamp(self.elide_turn(turn)) for turn in live.turns)],
+        )
 
     def _compact(self, row: SessionLogEntry) -> SessionLogEntry | None:
         payload = row.payload if isinstance(row.payload, dict) else {}

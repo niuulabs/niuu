@@ -100,6 +100,7 @@ from niuu.domain.session_voice import (
     voice_endpoint_from_chat,
 )
 from niuu.domain.text_projection import projection_revision
+from niuu.domain.transcript_rebuild import mark_running_turn
 from niuu.forge_mcp.models import ForgeMcpGrant
 from niuu.room_access import ROOM_CALLER_SESSION_HEADER, ROOM_ROLE_HEADER
 from skuld.conversation_shallow import SHALLOW_DETAIL, elide_turn, elide_turns, is_elided_input
@@ -260,6 +261,7 @@ from volundr.domain.services.forge_session_launch import (
 )
 from volundr.domain.services.notifications import QuestionStoreUnavailableError
 from volundr.domain.services.permission_auto_approval import evaluate_permission_auto_approval
+from volundr.domain.services.session_archive import LOG_STATE_KEY
 from volundr.domain.services.session_bookmarks import SessionBookmarkService
 from volundr.domain.services.session_mcp_reconnect import (
     BrokerCall,
@@ -687,6 +689,15 @@ class BrokerHistoryIncompleteError(ValueError):
     """
 
 
+def _broker_history_error(response: httpx.Response) -> HTTPException:
+    """A broker's refusal of a history page, as Forge passes it on."""
+    try:
+        detail = response.json().get("detail", "History unavailable")
+    except (ValueError, AttributeError):
+        detail = "History unavailable"
+    return HTTPException(response.status_code, detail)
+
+
 def _live_transcript_is_renderable(payload: object) -> bool:
     """True if a live-pod conversation result is worth returning verbatim.
 
@@ -733,6 +744,42 @@ def _live_body_has_in_progress_turn(payload: object) -> bool:
         return True
     metadata = last.get("metadata")
     return isinstance(metadata, dict) and metadata.get("status") == "in_progress"
+
+
+def _live_body_runs_a_turn(live: dict) -> bool:
+    """The broker's own word on a running turn: a page's flag, else the turns themselves."""
+    return bool(live.get("history_has_in_progress")) or _live_body_has_in_progress_turn(live)
+
+
+_LIVE_STATE_KEYS = (
+    "is_active",
+    "last_activity",
+    "activity_state",
+    "activity_state_since",
+    "turn_started_at",
+)
+
+
+def _durable_transcript(transcript: dict, live: dict | None = None) -> dict:
+    """The durable ``transcript`` as a client reads it, on behalf of the broker that sent ``live``.
+
+    A broker whose own turns are behind the log still knows what the session is doing and
+    which turn runs; the log knows neither. ``head_seq`` is the position both have reached:
+    the page holds every frame up to it, and the broker never answers with a lower one. With
+    no broker the page states none of this.
+    """
+    payload = {key: value for key, value in transcript.items() if key != LOG_STATE_KEY}
+    if live is None:
+        return payload
+    payload.update({key: live[key] for key in _LIVE_STATE_KEYS if key in live})
+    log_state = transcript.get(LOG_STATE_KEY)
+    if log_state is None:
+        return payload  # a stored document, not the log: it has no position
+    if type(live.get("head_seq")) is int:
+        payload["head_seq"] = min(live["head_seq"], log_state["head_seq"])
+    if log_state["open_turn"] and _live_body_runs_a_turn(live):
+        payload["turns"] = mark_running_turn(payload["turns"])
+    return payload
 
 
 _session_proxy_url = session_proxy_url
@@ -7511,6 +7558,9 @@ def create_router(
         principal = await _optional_principal(request)
         await _ensure_transcript_access(session, principal)
 
+        # The answer of a broker whose turns are incomplete: the log's turns are served with
+        # the live state it reports.
+        incomplete_live: dict | None = None
         # The broker's answer when it holds no turns, kept while the durable rebuild is tried.
         empty_live: tuple[dict, float] | None = None
         try:
@@ -7556,12 +7606,22 @@ def create_router(
                         params["cursor"] = cursor
                 if turn_id is not None:
                     params["turn_id"] = turn_id
+                refused: HTTPException | None = None
                 async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=3.0)) as client:
                     response = await client.get(
                         proxy_url,
                         headers=headers,
                         params=params,
                     )
+                    if cursor and response.status_code == status.HTTP_409_CONFLICT:
+                        # The broker does not know this cursor. It is the durable log's when
+                        # the log serves this session's first page, so ask for that page: the
+                        # source it picks is the one that answers the cursor.
+                        refused = _broker_history_error(response)
+                        del params["cursor"]
+                        response = await client.get(proxy_url, headers=headers, params=params)
+                        if response.status_code != 200:
+                            raise refused
                     if history_protocol == 2 and response.status_code != 200:
                         unavailable = response.headers.get(BROKER_UNAVAILABLE_HEADER)
                         if unavailable and not cursor:
@@ -7579,11 +7639,7 @@ def create_router(
                             )
                         # A typed stale/busy response must not silently select a
                         # different history source and pretend its cursor worked.
-                        try:
-                            error = response.json().get("detail", "History unavailable")
-                        except (ValueError, AttributeError):
-                            error = "History unavailable"
-                        raise HTTPException(response.status_code, error)
+                        raise _broker_history_error(response)
                     response.raise_for_status()
                     live = response.json()
                     # Broker round-trip: build + (source) elide + serialize + localhost transfer +
@@ -7593,6 +7649,7 @@ def create_router(
                         # The broker restarted without rebuilding its conversation from the
                         # durable log, so its turns are only what it saw since. The durable
                         # log is the whole history: every client is served that one.
+                        incomplete_live = live
                         raise BrokerHistoryIncompleteError(
                             "the session's broker restarted without its full history"
                         )
@@ -7621,10 +7678,7 @@ def create_router(
                             and (live.get("is_active") or (live.get("last_activity") or ""))
                         )
                         if not (
-                            is_streaming
-                            or live.get("history_has_in_progress")
-                            or _live_body_has_in_progress_turn(live)
-                            or turn_id is not None
+                            is_streaming or _live_body_runs_a_turn(live) or turn_id is not None
                         ):
                             live_turns = live.get("turns") if isinstance(live, dict) else None
                             live_count = len(live_turns) if isinstance(live_turns, list) else 0
@@ -7710,7 +7764,7 @@ def create_router(
                                         rebuilt,
                                         _sanitize_log(rebuilt_tail),
                                     )
-                                    return _maybe_elide(durable)
+                                    return _maybe_elide(_durable_transcript(durable, live))
                                 if durable is not None:
                                     # The rebuild says the live body is not behind: do not
                                     # rebuild again for this pair of tails.
@@ -7719,6 +7773,8 @@ def create_router(
                                 # Warm + live complete (durable not ahead, or same settled
                                 # tail = segmentation-only difference) — no rebuild, serve live.
                                 timings["fault_c_cached"] = 1.0
+                        if refused is not None:
+                            raise refused  # the broker's own history, and a stale cursor
                         # A freshly-restarted broker already elided at the source;
                         # re-eliding here is idempotent (placeholders have no
                         # content) and lets a long-running broker that predates
@@ -7749,12 +7805,15 @@ def create_router(
         try:
             # tail=N reads only the end of the log (bounded windows), so it is not cached.
             if tail:
-                return _maybe_elide(await forge.get_transcript(session_id, tail_turns=tail))
+                durable = await forge.get_transcript(session_id, tail_turns=tail)
+                return _maybe_elide(_durable_transcript(durable, incomplete_live))
             # Reads that answer elided turns (every client poll) come from the incremental
             # shallow fold, never from a rebuild of the whole log. Full reads share one rebuild.
             if elided_page and turn_id is None:
-                return _maybe_elide(await durable_transcripts.shallow(forge, session_id))
-            return _maybe_elide(await durable_transcripts.full(forge, session_id))
+                durable = await durable_transcripts.shallow(forge, session_id)
+            else:
+                durable = await durable_transcripts.full(forge, session_id)
+            return _maybe_elide(_durable_transcript(durable, incomplete_live))
         except RuntimeError as e:
             fallback = _fallback_workspace_transcript(session)
             if fallback is not None:
@@ -8531,7 +8590,7 @@ def create_router(
         """Return the persisted session transcript directly from workspace storage."""
         await _authorize_transcript_read(request, session_id)
         try:
-            return await durable_transcripts.full(forge, session_id)
+            return _durable_transcript(await durable_transcripts.full(forge, session_id))
         except LookupError:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

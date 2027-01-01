@@ -61,6 +61,9 @@ TURN_ROW_KIND = "conversation.turn"
 HISTORY_IMPORT_KIND = "history_import"
 """The boundary after an imported native history."""
 
+IN_PROGRESS_TURN_ID = "in-progress"
+"""The id a running turn is served under until it ends."""
+
 TERMINAL_FRAME_KINDS = frozenset({"terminal_frame", "terminal_snapshot"})
 """Pane repaints of an interactive session: the last-resort source of a reply."""
 
@@ -114,10 +117,45 @@ def _plain_repaint(row: Frame) -> bool:
 
 @dataclass
 class RebuildResult:
-    """Outcome of a log replay. ``partial`` is True if any turn was interrupted/errored."""
+    """Outcome of a log replay. ``partial`` is True if any turn was interrupted/errored.
+
+    ``open_turn`` is True when the log ends inside an assistant turn. The log cannot tell a
+    turn that still runs from one that died there, so it is rebuilt as interrupted; a reader
+    that knows the session is running it passes the turns to :func:`mark_running_turn`.
+    """
 
     turns: list[dict[str, Any]]
     partial: bool = False
+    open_turn: bool = False
+
+
+def mark_running_turn(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``turns`` of a log with an ``open_turn``, that turn shown as the broker shows it.
+
+    The broker serves the turn it runs as ``in_progress``, under the id ``in-progress`` until
+    it ends, unless the timeline gives its row an id of its own. The rebuilt id comes from
+    the turn's newest frame, so it changes with every one. Only the turn's last row carries
+    its status; ``turns`` and its rows are left as they are.
+    """
+    index = next(
+        (
+            i
+            for i in range(len(turns) - 1, -1, -1)
+            if turns[i].get("role") == "assistant"
+            and (turns[i].get("metadata") or {}).get("status") == "interrupted"
+        ),
+        None,
+    )
+    if index is None:
+        return turns
+    row = turns[index]
+    running = {
+        **row,
+        "id": row["id"] if timeline(row["metadata"]) is not None else IN_PROGRESS_TURN_ID,
+        "metadata": {**row["metadata"], "status": "in_progress"},
+        "in_progress": True,
+    }
+    return [*turns[:index], running, *turns[index + 1 :]]
 
 
 def rebuild_turns(entries: list[Frame]) -> RebuildResult:
@@ -129,7 +167,9 @@ def rebuild_turns(entries: list[Frame]) -> RebuildResult:
     # Present-file cards are placed once, after every repair (LEX-2929): a repair binds a
     # stored turn's digest, which splitting the turn around a card would change.
     return RebuildResult(
-        turns=project_timeline(result.turns, str(rows[0].session_id)), partial=result.partial
+        turns=project_timeline(result.turns, str(rows[0].session_id)),
+        partial=result.partial,
+        open_turn=result.open_turn,
     )
 
 
@@ -150,6 +190,7 @@ def _rebuild_unplaced(rows: list[Frame]) -> RebuildResult:
         return RebuildResult(
             turns=apply_repair_markers([*imported.turns, *live.turns], rows),
             partial=imported.partial or live.partial or bool(metadata.get("partial")),
+            open_turn=live.open_turn,
         )
 
     sdk_turn_rows = [r for r in rows if r.kind == TURN_ROW_KIND]
@@ -239,6 +280,7 @@ def _rebuild_unplaced(rows: list[Frame]) -> RebuildResult:
     return RebuildResult(
         turns=project_timeline(turns, str(rows[0].session_id), place_cards=False),
         partial=result.partial,
+        open_turn=result.open_turn,
     )
 
 

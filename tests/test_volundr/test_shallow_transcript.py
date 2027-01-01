@@ -672,7 +672,7 @@ async def test_a_read_that_fails_midway_does_not_leave_its_fold_behind(monkeypat
         raise RuntimeError("fold failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(archive_mod.ShallowTranscriptFold, "turns", broken)
+        patch.setattr(archive_mod.ShallowTranscriptFold, "rebuild", broken)
         with pytest.raises(RuntimeError, match="fold failed"):
             await _shallow(service, log.sid)
     assert str(log.sid) not in service._shallow_cache

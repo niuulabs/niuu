@@ -231,7 +231,7 @@ class TestResults:
             about="projects/booking-cutover",
             kind="commitment",
             evidence=[URL],
-            valid_until="2027-01-01T00:00:00+00:00",
+            valid_until="2999-01-01T00:00:00+00:00",
         )
         fact_id = remembered["structuredContent"]["fact_id"]
         recalled = await _call(tools, session, "memory_recall", about="projects/booking-cutover")

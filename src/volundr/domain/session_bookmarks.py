@@ -28,11 +28,10 @@ from niuu.domain.bookmark_cursor import (  # noqa: F401 (re-exported for Forge c
     BookmarkCursorError,
 )
 from niuu.domain.conversation_timeline import timeline
+from niuu.domain.transcript_rebuild import IN_PROGRESS_TURN_ID
 
 BookmarkRole = Literal["user", "assistant"]
 
-#: The id the live broker gives the turn it is still writing (skuld.broker).
-IN_PROGRESS_TURN_ID = "in-progress"
 #: Where present-file placement (LEX-2929) records the row a fragment was cut from.
 PRESENT_FILE_FRAGMENT_KEY = "present_file_fragment"
 

@@ -1165,6 +1165,13 @@ rule for the byte budget is:
   and a `continuation_cursor` for the rest. Cursors with a part range are the
   six-element protocol-2 cursor plus `[part_start, part_end]`; existing cursors
   are unchanged.
+- **A page of the durable log carries the live session's state.** When a restarted
+  broker could not rebuild its conversation, Forge serves its history from the event
+  log (`history_source: "archive"`). The page still has the broker's `activity_state`,
+  `activity_state_since` and `turn_started_at`, the running turn is `in_progress` as on
+  a broker page, and `head_seq` is the newest position that both the page and the broker
+  have reached. Its cursors page the same log. Without a broker (stopped, or not
+  answering) none of the live fields are set and `head_seq` is null.
 - **`history_preview` is legacy.** The server no longer sets it (or
   `history_ref`, `preview_omitted_parts`, `history_metadata_preview`): nothing is
   cut, so there is no preview. Old clients treat its absence as a complete turn.
